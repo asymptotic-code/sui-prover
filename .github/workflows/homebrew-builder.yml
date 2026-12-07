@@ -38,7 +38,9 @@ jobs:
           fi
 
           sed -i.bak "s/version \"$CURRENT_VERSION\"/version \"$NEW_VERSION\"/" "$FORMULA_FILE"
+          sed -i.bak "/sui-prover.git\", revision:/s/revision: \"[0-9a-f]*\"/revision: \"$GITHUB_SHA\"/" "$FORMULA_FILE"
           rm -f "$FORMULA_FILE.bak"
+          grep -q "sui-prover.git\", revision: \"$GITHUB_SHA\"" "$FORMULA_FILE"
           echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "Updated formula version: $CURRENT_VERSION → $NEW_VERSION"
 
