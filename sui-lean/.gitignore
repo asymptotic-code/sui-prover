@@ -27,3 +27,7 @@ prover-results-legacy/
 crates/sui-lean/tests/packages/*/build/
 crates/sui-lean/tests/packages/*/output/
 crates/sui-lean/tests/packages/*/Move.lock
+
+# Vendored trees are checked by source digest: keep every file the
+# repository-wide ignores would drop.
+!/vendor/**/.vscode/
