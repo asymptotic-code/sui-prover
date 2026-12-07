@@ -4,7 +4,7 @@ authors = ["Asymptotic <info@asymptotic.tech>"]
 license = "Apache-2.0"
 publish = false
 edition = "2021"
-version = "1.8.6"
+version = "3.1.0"
 
 [lints]
 workspace = true

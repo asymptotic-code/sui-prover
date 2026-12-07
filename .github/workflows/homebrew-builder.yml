@@ -10,6 +10,8 @@ jobs:
     runs-on: [self-hosted, macOS]
     permissions:
       contents: write
+    outputs:
+      changed: ${{ steps.bump.outputs.changed }}
 
     steps:
       - name: Checkout Source Repository
@@ -20,19 +22,28 @@ jobs:
           git clone https://github.com/asymptotic-code/homebrew-sui-prover.git
 
       - name: Make Changes in Target Repo
+        id: bump
         run: |
-          cd homebrew-sui-prover/Formula
-          
-          FORMULA_FILE="sui-prover.rb"
+          NEW_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/sui-prover/Cargo.toml | head -n 1)
+          test -n "$NEW_VERSION"
 
+          cd homebrew-sui-prover/Formula
+          FORMULA_FILE="sui-prover.rb"
           CURRENT_VERSION=$(sed -n 's/version "\(.*\)"/\1/p' "$FORMULA_FILE" | sed 's/^ *//;s/ *$//' | head -n 1)
-          NEW_VERSION=$(echo "$CURRENT_VERSION" | awk -F. '{print $1"."$2"."$3+1}')
+
+          if [ "$NEW_VERSION" = "$CURRENT_VERSION" ]; then
+            echo "Formula already at $CURRENT_VERSION; no release."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           sed -i.bak "s/version \"$CURRENT_VERSION\"/version \"$NEW_VERSION\"/" "$FORMULA_FILE"
           rm -f "$FORMULA_FILE.bak"
-
+          echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "Updated formula version: $CURRENT_VERSION → $NEW_VERSION"
 
       - name: Push Changes
+        if: steps.bump.outputs.changed == 'true'
         run: |
           cd homebrew-sui-prover
           git config --global user.name "github-actions[bot]"
@@ -43,8 +54,14 @@ jobs:
           git push -f https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/asymptotic-code/homebrew-sui-prover.git sui-prover
 
       - name: Create Pull Request
+        if: steps.bump.outputs.changed == 'true'
         run: |
           gh auth login --with-token <<< "${{ secrets.PAT_TOKEN }}"
+          OPEN=$(gh pr list --repo asymptotic-code/homebrew-sui-prover --head sui-prover --state open --json number --jq length)
+          if [ "$OPEN" != "0" ]; then
+            echo "A PR from sui-prover is already open; the push above updated it."
+            exit 0
+          fi
           gh pr create --repo asymptotic-code/homebrew-sui-prover \
             --base main \
             --head sui-prover \
@@ -53,6 +70,7 @@ jobs:
 
   wait-for-checks:
     needs: create-pr
+    if: needs.create-pr.outputs.changed == 'true'
     runs-on: [self-hosted, macOS]
     permissions:
       contents: write
