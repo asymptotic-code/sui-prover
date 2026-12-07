@@ -223,7 +223,9 @@ jobs:
         run: |
           git clone --depth 1 -b fix/prover_specs https://github.com/asymptotic-code/sui-smart-contracts.git sui-smart-contracts
           cd sui-smart-contracts/token-distribution-specs
-          sui-prover --ci
+          # These specs prove in seconds on a free machine; on the shared runner the
+          # default 45 s limit timed out a different spec on each run since September.
+          sui-prover --ci --timeout 300
 
   trigger-and-wait:
     runs-on: [self-hosted, macOS]
