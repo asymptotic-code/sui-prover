@@ -149,6 +149,35 @@ pub fn is_spec_mode(attrs: &Attributes) -> bool {
     )
 }
 
+/// The `loop_inv` target of a spec-only item, in either syntax, without
+/// reporting diagnostics (`spec_annotations` reports them once per item).
+pub fn spec_only_loop_inv_target(attrs: &Attributes) -> Option<ModuleAccess> {
+    if let Some(KnownAttribute::Verification(VerificationAttribute::SpecOnly {
+        loop_inv: Some(info),
+        ..
+    })) = attrs
+        .get_(&AttributeKind_::SpecOnly)
+        .map(|attr| &attr.value)
+    {
+        return Some(info.target);
+    }
+    let spec_only = find_ext_entry(attrs, EXT_SPEC_ONLY)?;
+    let loop_inv = entries_of(spec_only)
+        .into_iter()
+        .find(|entry| entry.name().value.as_str() == "loop_inv")?;
+    entries_of(loop_inv)
+        .into_iter()
+        .find_map(|entry| match entry {
+            ExternalAttributeEntry_::Assigned(name, value) if name.value.as_str() == "target" => {
+                match &value.value {
+                    ExternalAttributeValue_::ModuleAccess(ma) => Some(*ma),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+}
+
 /// Collects the prover flags from an `#[ext(...)]` attribute.
 pub fn get_ext_flags(attrs: &Attributes) -> ExtFlags {
     let mut flags = ExtFlags::default();

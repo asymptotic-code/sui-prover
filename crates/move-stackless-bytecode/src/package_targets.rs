@@ -4,7 +4,13 @@ use crate::attr_query::{
 use crate::target_filter::TargetFilterOptions;
 use codespan_reporting::diagnostic::Severity;
 use move_binary_format::file_format::FunctionHandleIndex;
-use move_compiler::expansion::ast::{ModuleAccess, ModuleAccess_, ModuleIdent_};
+use move_compiler::{
+    expansion::ast::{ModuleAccess, ModuleAccess_, ModuleIdent_, Value_},
+    shared::known_attributes::{
+        AttributeKind_, ExternalAttribute, ExternalAttributeEntry_, ExternalAttributeValue_,
+        KnownAttribute,
+    },
+};
 use move_ir_types::location::Spanned;
 use move_model::{
     ast::ModuleName,
@@ -17,7 +23,31 @@ use std::{
 };
 
 /// Valid values for the `run_on` attribute in `#[spec(prove, run_on="...")]`.
-pub const VALID_RUN_ON_VALUES: &[&str] = &["local", "cloud", "boogie", "lean"];
+pub const VALID_RUN_ON_VALUES: &[&str] = &["local", "cloud"];
+/// Valid values for the `backend` attribute in `#[ext(backend = b"...")]`.
+pub const VALID_BACKEND_VALUES: &[&str] = &["lean", "boogie", "both"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecBackend {
+    Lean,
+    Boogie,
+    Both,
+}
+
+impl SpecBackend {
+    pub fn includes(self, selected: SpecBackend) -> bool {
+        self == SpecBackend::Both || self == selected
+    }
+
+    /// The spelling accepted by `#[ext(backend = b"...")]`.
+    pub fn name(self) -> &'static str {
+        match self {
+            SpecBackend::Lean => "lean",
+            SpecBackend::Boogie => "boogie",
+            SpecBackend::Both => "both",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ModuleExternalSpecAttribute {
@@ -40,12 +70,19 @@ pub struct PackageTargets {
     focus_specs: BTreeSet<QualifiedId<FunId>>,
     scenario_specs: BTreeSet<QualifiedId<FunId>>,
     globally_uninterpreted_functions: BTreeSet<QualifiedId<FunId>>,
+    /// Pure functions whose definition belongs to another backend (e.g.
+    /// `#[ext(pure)] #[ext(backend=b"lean")]` under a Boogie run). Their body
+    /// is never modelled here: they are declared as uninterpreted Boogie
+    /// functions and exempt from the pure-function body checks.
+    backend_uninterpreted_functions: BTreeSet<QualifiedId<FunId>>,
     // functions that should be uninterpreted when verifying a specific spec function.
     spec_uninterpreted_functions: BTreeMap<QualifiedId<FunId>, BTreeSet<QualifiedId<FunId>>>,
     spec_interpreted_functions: BTreeMap<QualifiedId<FunId>, BTreeSet<QualifiedId<FunId>>>,
     spec_boogie_options: BTreeMap<QualifiedId<FunId>, String>,
     spec_timeouts: BTreeMap<QualifiedId<FunId>, u64>,
     spec_run_on: BTreeMap<QualifiedId<FunId>, String>,
+    spec_backend: BTreeMap<QualifiedId<FunId>, SpecBackend>,
+    backend_excluded_specs: BTreeSet<QualifiedId<FunId>>,
     loop_invariant_candidates: BTreeMap<QualifiedId<FunId>, Vec<(QualifiedId<FunId>, usize)>>,
     module_external_attributes: BTreeMap<ModuleId, BTreeSet<ModuleExternalSpecAttribute>>,
     function_external_attributes:
@@ -83,11 +120,14 @@ impl PackageTargets {
             focus_specs: BTreeSet::new(),
             scenario_specs: BTreeSet::new(),
             globally_uninterpreted_functions: BTreeSet::new(),
+            backend_uninterpreted_functions: BTreeSet::new(),
             spec_uninterpreted_functions: BTreeMap::new(),
             spec_interpreted_functions: BTreeMap::new(),
             spec_boogie_options: BTreeMap::new(),
             spec_timeouts: BTreeMap::new(),
             spec_run_on: BTreeMap::new(),
+            spec_backend: BTreeMap::new(),
+            backend_excluded_specs: BTreeSet::new(),
             loop_invariant_candidates: BTreeMap::new(),
             module_external_attributes: BTreeMap::new(),
             function_external_attributes: BTreeMap::new(),
@@ -268,6 +308,7 @@ impl PackageTargets {
         let mut specs = vec![];
         for module_env in env.get_modules() {
             for func_env in module_env.get_functions() {
+                self.collect_spec_backend(&func_env);
                 let annotations = func_env.spec_annotations();
                 if let Some(spec) = annotations.spec {
                     self.check_spec_scope(&func_env, &spec);
@@ -458,14 +499,21 @@ impl PackageTargets {
             self.spec_timeouts.insert(qid, timeout);
         }
         if let Some(run_on_value) = &spec.run_on {
-            if !spec.prove || spec.skip.is_some() {
+            if VALID_RUN_ON_VALUES.contains(&run_on_value.as_str()) {
+                self.spec_run_on.insert(qid, run_on_value.clone());
+            } else if VALID_BACKEND_VALUES.contains(&run_on_value.as_str()) {
                 env.diag(
                     Severity::Error,
                     &func_env.get_loc(),
-                    "`run_on` requires `prove` (it is meaningless on a non-prove / skipped spec)",
+                    &format!(
+                        "\"{}\" is a verification backend, not a run location. \
+                         Use #[ext(backend = b\"{}\")] to select the backend. \
+                         Valid run_on values are: {}",
+                        run_on_value,
+                        run_on_value,
+                        VALID_RUN_ON_VALUES.join(", ")
+                    ),
                 );
-            } else if VALID_RUN_ON_VALUES.contains(&run_on_value.as_str()) {
-                self.spec_run_on.insert(qid, run_on_value.clone());
             } else {
                 env.diag(
                     Severity::Error,
@@ -544,6 +592,251 @@ impl PackageTargets {
                 self.scenario_specs.insert(qid);
             }
         }
+    }
+
+    fn collect_spec_backend(&mut self, func_env: &FunctionEnv) {
+        let Some(KnownAttribute::External(ExternalAttribute { attrs })) = func_env
+            .get_toplevel_attributes()
+            .get_(&AttributeKind_::External)
+            .map(|attr| &attr.value)
+        else {
+            return;
+        };
+
+        for (_, _, entry) in attrs {
+            let ExternalAttributeEntry_::Assigned(name, value) = &entry.value else {
+                continue;
+            };
+            if name.value.as_str() != "backend" {
+                continue;
+            }
+            let ExternalAttributeValue_::Value(value) = &value.value else {
+                func_env.module_env.env.diag(
+                    Severity::Error,
+                    &func_env.module_env.env.to_loc(&entry.loc),
+                    "backend must be a byte string: b\"lean\", b\"boogie\", or b\"both\"",
+                );
+                continue;
+            };
+            let bytes = match &value.value {
+                Value_::Bytearray(bytes) | Value_::InferredString(bytes) => bytes,
+                _ => {
+                    func_env.module_env.env.diag(
+                        Severity::Error,
+                        &func_env.module_env.env.to_loc(&entry.loc),
+                        "backend must be a byte string: b\"lean\", b\"boogie\", or b\"both\"",
+                    );
+                    continue;
+                }
+            };
+            let Ok(backend) = std::str::from_utf8(bytes) else {
+                func_env.module_env.env.diag(
+                    Severity::Error,
+                    &func_env.module_env.env.to_loc(&entry.loc),
+                    "backend must be valid UTF-8",
+                );
+                continue;
+            };
+            let backend = match backend {
+                "lean" => SpecBackend::Lean,
+                "boogie" => SpecBackend::Boogie,
+                "both" => SpecBackend::Both,
+                other if VALID_RUN_ON_VALUES.contains(&other) => {
+                    func_env.module_env.env.diag(
+                        Severity::Error,
+                        &func_env.module_env.env.to_loc(&entry.loc),
+                        &format!(
+                            "\"{}\" is a run location, not a verification backend. \
+                             Use #[spec(prove, run_on = b\"{}\")] to select where \
+                             verification runs. Valid backend values are: {}",
+                            other,
+                            other,
+                            VALID_BACKEND_VALUES.join(", ")
+                        ),
+                    );
+                    continue;
+                }
+                other => {
+                    func_env.module_env.env.diag(
+                        Severity::Error,
+                        &func_env.module_env.env.to_loc(&entry.loc),
+                        &format!(
+                            "invalid backend value \"{}\". Valid values are: {}",
+                            other,
+                            VALID_BACKEND_VALUES.join(", ")
+                        ),
+                    );
+                    continue;
+                }
+            };
+            self.spec_backend
+                .insert(func_env.get_qualified_id(), backend);
+        }
+    }
+
+    pub fn select_backend(mut self, backend: SpecBackend) -> Self {
+        let excluded: Vec<_> = self
+            .target_specs
+            .iter()
+            .copied()
+            .filter(|qid| {
+                let owner = self.backend_for(qid);
+                !owner.includes(backend)
+                    // Lean must translate Boogie-owned specs in order to emit
+                    // their correctness faces as explicit trusted axioms.
+                    && !(backend == SpecBackend::Lean && owner == SpecBackend::Boogie)
+            })
+            .collect();
+        for qid in excluded {
+            self.target_specs.remove(&qid);
+            self.focus_specs.remove(&qid);
+            self.target_no_abort_check_functions.remove(&qid);
+            self.no_verify_specs.insert(qid);
+            self.backend_excluded_specs.insert(qid);
+        }
+        if backend == SpecBackend::Boogie {
+            // A pure function owned by another backend has no definition here.
+            // Keep it in `pure_functions` so call sites still resolve to its
+            // `$pure` name, but declare it uninterpreted: same arguments give
+            // the same value and nothing else is assumed about it. Its no-abort
+            // obligation belongs to the owning backend too.
+            let foreign: Vec<_> = self
+                .pure_functions
+                .iter()
+                .copied()
+                .filter(|qid| !self.backend_for(qid).includes(backend))
+                .collect();
+            for qid in foreign {
+                self.backend_uninterpreted_functions.insert(qid);
+                self.globally_uninterpreted_functions.insert(qid);
+                self.target_no_abort_check_functions.remove(&qid);
+            }
+        }
+        self
+    }
+
+    pub fn backend_for(&self, qid: &QualifiedId<FunId>) -> SpecBackend {
+        self.spec_backend
+            .get(qid)
+            .copied()
+            .unwrap_or(SpecBackend::Both)
+    }
+
+    /// Report specs verified on `backend` that depend on definitions owned by a
+    /// different one. Two shapes, two severities:
+    ///
+    /// * ERROR -- the spec's own conditions reach a function pinned elsewhere:
+    ///   a foreign `#[ext(pure)]` helper, or a native modelled only there. Here
+    ///   it is uninterpreted, so the condition mentioning it carries no content
+    ///   and the spec silently proves less than it reads.
+    /// * WARNING -- the target's body calls a function whose own spec is pinned
+    ///   elsewhere. Only that one summary is missing, which weakens the proof
+    ///   rather than voiding it, and is often deliberate.
+    pub fn check_backend_mixing(&self, env: &GlobalEnv, backend: SpecBackend) {
+        for spec in &self.target_specs {
+            if self.is_system_spec(spec) {
+                continue;
+            }
+            let spec_env = env.get_function(*spec);
+            let target = self.find_target_spec(spec);
+
+            for foreign in
+                self.foreign_condition_deps(env, spec_env.get_qualified_id(), target, backend)
+            {
+                let owner = self.backend_for(&foreign);
+                env.diag(
+                    Severity::Error,
+                    &spec_env.get_loc(),
+                    &format!(
+                        "spec {} uses {}-owned {}; pin it with #[ext(backend=b\"{}\")] \
+                         or remove the dependency",
+                        spec_env.get_full_name_str(),
+                        owner.name(),
+                        env.get_function(foreign).get_full_name_str(),
+                        owner.name(),
+                    ),
+                );
+            }
+
+            let Some(target) = target else {
+                continue;
+            };
+            for (fun, foreign_spec) in self.foreign_summary_deps(env, target) {
+                env.diag(
+                    Severity::Warning,
+                    &spec_env.get_loc(),
+                    &format!(
+                        "spec {} calls {}, whose spec {} is {}-owned; its summary is \
+                         not available here",
+                        spec_env.get_full_name_str(),
+                        env.get_function(fun).get_full_name_str(),
+                        env.get_function(foreign_spec).get_full_name_str(),
+                        self.backend_for(&foreign_spec).name(),
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Functions reachable from a spec's conditions -- its body minus the call
+    /// to the target -- whose definition belongs to another backend.
+    fn foreign_condition_deps(
+        &self,
+        env: &GlobalEnv,
+        spec: QualifiedId<FunId>,
+        target: Option<QualifiedId<FunId>>,
+        backend: SpecBackend,
+    ) -> BTreeSet<QualifiedId<FunId>> {
+        let mut foreign = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut queue: Vec<_> = env
+            .get_function(spec)
+            .get_called_functions()
+            .into_iter()
+            .collect();
+        while let Some(qid) = queue.pop() {
+            if Some(qid) == target || self.is_spec(&qid) || !seen.insert(qid) {
+                continue;
+            }
+            if !self.backend_for(&qid).includes(backend) {
+                foreign.insert(qid);
+                continue;
+            }
+            queue.extend(env.get_function(qid).get_called_functions());
+        }
+        foreign
+    }
+
+    /// Functions the target reaches whose own spec is owned by another backend,
+    /// paired with that spec. A function carrying a spec is not descended into:
+    /// its summary stands in for the body.
+    fn foreign_summary_deps(
+        &self,
+        env: &GlobalEnv,
+        target: QualifiedId<FunId>,
+    ) -> BTreeSet<(QualifiedId<FunId>, QualifiedId<FunId>)> {
+        let mut foreign = BTreeSet::new();
+        let mut seen = BTreeSet::new();
+        let mut queue: Vec<_> = env
+            .get_function(target)
+            .get_called_functions()
+            .into_iter()
+            .collect();
+        while let Some(qid) = queue.pop() {
+            if !seen.insert(qid) {
+                continue;
+            }
+            if let Some(specs) = self.all_specs.get(&qid) {
+                for spec in specs {
+                    if self.backend_excluded_specs.contains(spec) {
+                        foreign.insert((qid, *spec));
+                    }
+                }
+                continue;
+            }
+            queue.extend(env.get_function(qid).get_called_functions());
+        }
+        foreign
     }
 
     fn check_abort_check_scope(&mut self, func_env: &FunctionEnv) {
@@ -893,7 +1186,7 @@ impl PackageTargets {
     pub fn spec_abort_check_verify_modules(&self) -> BTreeSet<ModuleId> {
         self.no_verify_specs
             .iter()
-            .filter(|qid| !self.is_system_spec(*qid))
+            .filter(|qid| !self.is_system_spec(*qid) && !self.backend_excluded_specs.contains(*qid))
             .map(|qid| qid.module_id)
             .collect()
     }
@@ -954,22 +1247,13 @@ impl PackageTargets {
         &self.spec_run_on
     }
 
-    /// Specs marked `#[spec(prove, run_on="boogie")]`. The Lean backend
-    /// emits these obligations as trusted axioms (the hybrid Boogie+Lean
-    /// flow proves them on the Boogie side).
-    pub fn boogie_proven_specs(&self) -> BTreeSet<QualifiedId<FunId>> {
-        self.spec_run_on
+    /// Specs explicitly assigned to the Boogie backend. A Lean run renders
+    /// their correctness obligations as trusted axioms so other Lean proofs
+    /// can compose with contracts established by Boogie.
+    pub fn boogie_backend_specs(&self) -> BTreeSet<QualifiedId<FunId>> {
+        self.spec_backend
             .iter()
-            .filter(|(_, value)| value.as_str() == "boogie")
-            .map(|(qid, _)| *qid)
-            .collect()
-    }
-
-    /// Mirror of `boogie_proven_specs` for `run_on="lean"` (proven only by Lean).
-    pub fn lean_proven_specs(&self) -> BTreeSet<QualifiedId<FunId>> {
-        self.spec_run_on
-            .iter()
-            .filter(|(_, value)| value.as_str() == "lean")
+            .filter(|(_, backend)| **backend == SpecBackend::Boogie)
             .map(|(qid, _)| *qid)
             .collect()
     }
@@ -1027,84 +1311,17 @@ impl PackageTargets {
         &self.globally_uninterpreted_functions
     }
 
+    pub fn is_backend_uninterpreted(&self, func_id: &QualifiedId<FunId>) -> bool {
+        self.backend_uninterpreted_functions.contains(func_id)
+    }
+
+    pub fn backend_uninterpreted_functions(&self) -> &BTreeSet<QualifiedId<FunId>> {
+        &self.backend_uninterpreted_functions
+    }
+
     pub fn spec_uninterpreted_functions(
         &self,
     ) -> &BTreeMap<QualifiedId<FunId>, BTreeSet<QualifiedId<FunId>>> {
         &self.spec_uninterpreted_functions
-    }
-
-    /// Empty `PackageTargets` carrying just `spec_run_on`, for filter tests.
-    #[cfg(test)]
-    fn for_test_with_run_on(spec_run_on: BTreeMap<QualifiedId<FunId>, String>) -> Self {
-        Self {
-            target_specs: BTreeSet::new(),
-            abort_check_functions: BTreeSet::new(),
-            pure_functions: BTreeSet::new(),
-            pure_callees: BTreeSet::new(),
-            axiom_functions: BTreeSet::new(),
-            target_no_abort_check_functions: BTreeSet::new(),
-            skipped_specs: BTreeMap::new(),
-            no_verify_specs: BTreeSet::new(),
-            ignore_aborts: BTreeSet::new(),
-            omit_opaque_specs: BTreeSet::new(),
-            focus_specs: BTreeSet::new(),
-            scenario_specs: BTreeSet::new(),
-            globally_uninterpreted_functions: BTreeSet::new(),
-            spec_uninterpreted_functions: BTreeMap::new(),
-            spec_interpreted_functions: BTreeMap::new(),
-            spec_boogie_options: BTreeMap::new(),
-            spec_timeouts: BTreeMap::new(),
-            spec_run_on,
-            loop_invariant_candidates: BTreeMap::new(),
-            module_external_attributes: BTreeMap::new(),
-            function_external_attributes: BTreeMap::new(),
-            module_extra_bpl: BTreeMap::new(),
-            function_extra_bpl: BTreeMap::new(),
-            prelude_extra_exists: false,
-            all_specs: BTreeMap::new(),
-            all_datatypes_invs: BTreeMap::new(),
-            system_specs: BTreeSet::new(),
-            filter: TargetFilterOptions::default(),
-            allow_focus_attr: false,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use move_model::symbol::SymbolPool;
-
-    fn qid(pool: &SymbolPool, name: &str) -> QualifiedId<FunId> {
-        ModuleId::new(0).qualified(FunId::new(pool.make(name)))
-    }
-
-    #[test]
-    fn lean_is_a_valid_run_on_value() {
-        assert!(VALID_RUN_ON_VALUES.contains(&"lean"));
-    }
-
-    #[test]
-    fn lean_and_boogie_proven_specs_partition_by_run_on_value() {
-        let pool = SymbolPool::new();
-        let lean_spec = qid(&pool, "lean_spec");
-        let boogie_spec = qid(&pool, "boogie_spec");
-        let local_spec = qid(&pool, "local_spec");
-
-        let mut spec_run_on = BTreeMap::new();
-        spec_run_on.insert(lean_spec, "lean".to_string());
-        spec_run_on.insert(boogie_spec, "boogie".to_string());
-        spec_run_on.insert(local_spec, "local".to_string());
-
-        let targets = PackageTargets::for_test_with_run_on(spec_run_on);
-
-        let lean = targets.lean_proven_specs();
-        assert_eq!(lean, BTreeSet::from([lean_spec]));
-
-        let boogie = targets.boogie_proven_specs();
-        assert_eq!(boogie, BTreeSet::from([boogie_spec]));
-
-        assert!(!lean.contains(&boogie_spec));
-        assert!(!boogie.contains(&lean_spec));
     }
 }

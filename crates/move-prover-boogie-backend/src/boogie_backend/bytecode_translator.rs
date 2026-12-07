@@ -183,11 +183,6 @@ impl<'env> BoogieTranslator<'env> {
             })
     }
 
-    /// Like `is_verified_spec`, minus `run_on="lean"` specs (Boogie trusts those).
-    fn is_boogie_verified_spec(&self, qid: &QualifiedId<FunId>) -> bool {
-        self.targets.is_verified_spec(qid) && !self.targets.lean_proven_specs().contains(qid)
-    }
-
     /// Generate a Boogie variable name for a per-spec ignore_aborts flag.
     fn asserts_of_var_name(spec_env: &FunctionEnv) -> String {
         format!(
@@ -274,7 +269,19 @@ impl<'env> BoogieTranslator<'env> {
                     boogie_type(self.env, ty.skip_reference())
                 )
             })
-            .join(", ");
+            .collect::<Vec<_>>();
+
+        // Boogie functions return a single value, so a multi-return signature is
+        // wrapped in the same tuple datatype the call sites expect.
+        let rets = if rets.len() > 1 {
+            let dt_name = format!("{}_opaque_return_type", func_name);
+            emitln!(self.writer, "datatype {} {{", dt_name);
+            emitln!(self.writer, "    {}({})", dt_name, rets.join(", "));
+            emitln!(self.writer, "}\n");
+            format!("$ret: {}", dt_name)
+        } else {
+            rets.join(", ")
+        };
 
         emitln!(
             self.writer,
@@ -746,7 +753,7 @@ impl<'env> BoogieTranslator<'env> {
             .scenario_specs()
             .contains(&fun_env.get_qualified_id())
         {
-            if self.is_boogie_verified_spec(&fun_env.get_qualified_id())
+            if self.targets.is_verified_spec(&fun_env.get_qualified_id())
                 && self.targets.has_target(
                     fun_env,
                     &FunctionVariant::Verification(VerificationFlavor::Regular),
@@ -784,7 +791,7 @@ impl<'env> BoogieTranslator<'env> {
         self.translate_function_style(fun_env, FunctionTranslationStyle::Aborts);
         self.translate_function_style(fun_env, FunctionTranslationStyle::Opaque);
 
-        if self.is_boogie_verified_spec(&fun_env.get_qualified_id()) {
+        if self.targets.is_verified_spec(&fun_env.get_qualified_id()) {
             self.translate_function_style(fun_env, FunctionTranslationStyle::Default);
             self.translate_function_style(fun_env, FunctionTranslationStyle::Asserts);
             self.translate_function_style(fun_env, FunctionTranslationStyle::SpecNoAbortCheck);
@@ -2363,12 +2370,7 @@ impl<'env> FunctionTranslator<'env> {
 
         let attribs = match &fun_target.data.variant {
             FunctionVariant::Baseline => {
-                if emit_pure_in_place
-                    && self
-                        .parent
-                        .targets
-                        .is_uninterpreted(&self.fun_target.func_env.get_qualified_id())
-                {
+                if emit_pure_in_place && self.pure_is_uninterpreted() {
                     // Uninterpreted functions have no body, so no inline attribute
                     "".to_string()
                 } else if emit_pure_in_place {
@@ -2452,6 +2454,14 @@ impl<'env> FunctionTranslator<'env> {
             args,
             rets,
         )
+    }
+
+    /// A `$pure` declaration is emitted without a body when the function is
+    /// marked uninterpreted, or when its definition belongs to another backend.
+    fn pure_is_uninterpreted(&self) -> bool {
+        let qid = self.fun_target.func_env.get_qualified_id();
+        self.parent.targets.is_uninterpreted(&qid)
+            || self.parent.targets.is_backend_uninterpreted(&qid)
     }
 
     fn wrap_return_datatype_name(&self) -> String {
@@ -2597,15 +2607,9 @@ impl<'env> FunctionTranslator<'env> {
         writer.set_location(&fun_target.get_loc().at_start());
 
         // For pure functions marked as uninterpreted, emit uninterpreted (no body)
-        if emit_pure_in_place {
-            if self
-                .parent
-                .targets
-                .is_uninterpreted(&self.fun_target.func_env.get_qualified_id())
-            {
-                emitln!(writer, ";");
-                return;
-            }
+        if emit_pure_in_place && self.pure_is_uninterpreted() {
+            emitln!(writer, ";");
+            return;
         }
 
         emitln!(writer, "{");
