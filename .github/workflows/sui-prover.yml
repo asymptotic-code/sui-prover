@@ -241,7 +241,9 @@ jobs:
           sui-prover --ci --timeout 300
 
   trigger-and-wait:
-    runs-on: [self-hosted, macOS]
+    # Only calls gh and waits; on the macOS pool it held a VM the dispatched
+    # client runs needed, and with one VM up nothing could ever finish.
+    runs-on: ubuntu-latest
     needs:
       - build-prover
       - kit-specs
@@ -326,7 +328,7 @@ jobs:
       - token-distribution-specs
       - trigger-and-wait
     if: always()
-    runs-on: [self-hosted, macOS]
+    runs-on: ubuntu-latest
     steps:
       - name: Summarize
         run: |
