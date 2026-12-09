@@ -47,8 +47,21 @@ jobs:
       - name: Install z3 and build prover + boogie
         run: |
           set -euo pipefail
-          brew install z3
-          Z3_PREFIX="$(brew --prefix z3)"
+          # z3 is pinned: every 5.x release so far (5.1.0, 5.4.2, 5.5.0) times out on
+          # token-distribution specs that 4.15.4 proves in seconds.
+          Z3_VERSION=4.15.4
+          case "$(uname -m)" in
+            arm64) asset="z3-${Z3_VERSION}-arm64-osx-13.7.6"; sum=8bb3439772cafd75240d61abf255e89122850bab93563d1283b048359ab4e88f ;;
+            x86_64) asset="z3-${Z3_VERSION}-x64-osx-13.7.6"; sum=2e36c8128781f3222099ef629a7aeb694dcc9b49531d4195128f610bd2d135c9 ;;
+            *) echo "unsupported arch $(uname -m)" >&2; exit 1 ;;
+          esac
+          Z3_DIR="$RUNNER_TEMP/z3"
+          rm -rf "$Z3_DIR" && mkdir -p "$Z3_DIR"
+          curl -fsSL --retry 5 -o "$Z3_DIR/z3.zip" "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VERSION}/${asset}.zip"
+          echo "${sum}  $Z3_DIR/z3.zip" | shasum -a 256 -c -
+          unzip -q "$Z3_DIR/z3.zip" -d "$Z3_DIR"
+          Z3_PREFIX="$Z3_DIR/$asset"
+          "$Z3_PREFIX/bin/z3" --version | grep -q "Z3 version ${Z3_VERSION}"
           echo "Z3_PREFIX=$Z3_PREFIX" >> "$GITHUB_ENV"
 
           cargo build --release --locked -p sui-prover
@@ -223,10 +236,14 @@ jobs:
         run: |
           git clone --depth 1 -b fix/prover_specs https://github.com/asymptotic-code/sui-smart-contracts.git sui-smart-contracts
           cd sui-smart-contracts/token-distribution-specs
-          sui-prover --ci
+          # withdraw_all_spec proves in 5-14 s alone but passes 45 s when the whole
+          # package runs in parallel.
+          sui-prover --ci --timeout 300
 
   trigger-and-wait:
-    runs-on: [self-hosted, macOS]
+    # Only calls gh and waits; on the macOS pool it held a VM the dispatched
+    # client runs needed, and with one VM up nothing could ever finish.
+    runs-on: ubuntu-latest
     needs:
       - build-prover
       - kit-specs
@@ -311,7 +328,7 @@ jobs:
       - token-distribution-specs
       - trigger-and-wait
     if: always()
-    runs-on: [self-hosted, macOS]
+    runs-on: ubuntu-latest
     steps:
       - name: Summarize
         run: |

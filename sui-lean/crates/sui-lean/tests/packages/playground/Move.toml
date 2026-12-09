@@ -1,0 +1,8 @@
+[package]
+name = "playground"
+edition = "2024.beta"
+
+[addresses]
+playground = "0x0"
+
+[dependencies]

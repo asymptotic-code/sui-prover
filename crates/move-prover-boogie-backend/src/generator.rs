@@ -22,7 +22,7 @@ use move_model::{
     model::{FunId, GlobalEnv, Loc, ModuleId, QualifiedId},
     ty::Type,
 };
-use move_stackless_bytecode::package_targets::PackageTargets;
+use move_stackless_bytecode::package_targets::{PackageTargets, SpecBackend};
 use move_stackless_bytecode::{
     escape_analysis::EscapeAnalysisProcessor,
     function_target_pipeline::{
@@ -110,7 +110,12 @@ pub async fn run_move_prover_with_model<W: WriteColor>(
         options.filter.clone(),
         !options.prover.ci,
         options.backend.prelude_extra.as_deref(),
-    );
+    )
+    .select_backend(SpecBackend::Boogie);
+
+    // Diagnostics only: reported by the bytecode-transformation error check
+    // downstream, together with everything else collect_targets found.
+    targets.check_backend_mixing(&env, SpecBackend::Boogie);
 
     // Until this point, prover and docgen have same code. Here we part ways.
     if options.run_docgen {
@@ -124,7 +129,7 @@ pub async fn run_move_prover_with_model<W: WriteColor>(
         };
     }
 
-    if options.remote.is_none() {
+    if options.remote.is_none() && !options.prover.check_only {
         // Check correct backend versions.
         options.backend.check_tool_versions()?;
     }
@@ -132,6 +137,10 @@ pub async fn run_move_prover_with_model<W: WriteColor>(
     // Check Filter Correctness
     if let Some(err) = options.filter.check_filter_correctness(env) {
         return Err(anyhow!(err));
+    }
+
+    if options.prover.check_only {
+        return run_check_only(env, &options, &targets, error_writer);
     }
 
     let output_path = std::path::Path::new(&options.output_path);
@@ -179,6 +188,33 @@ pub async fn run_move_prover_with_model<W: WriteColor>(
     }
 
     Ok(("Verification successful").to_string())
+}
+
+/// The package-wide transformation a verification starts with, and nothing after it: what
+/// it refuses, the package cannot generate past. Needs no solver. A spec's own transformation
+/// errors are not covered; they only appear when that spec is generated. `All` and per-module
+/// holders are no substitute: both refuse packages that generate fine.
+fn run_check_only<W: WriteColor>(
+    env: &GlobalEnv,
+    opt: &Options,
+    targets: &PackageTargets,
+    error_writer: &mut W,
+) -> anyhow::Result<String> {
+    let mut options = opt.clone();
+    options.backend.func_abort_check_only = true;
+    create_and_process_bytecode(
+        &options,
+        env,
+        targets,
+        FunctionHolderTarget::FunctionsAbortCheck,
+    );
+    check_errors(
+        env,
+        &options,
+        error_writer,
+        "exiting with bytecode transformation errors",
+    )?;
+    Ok("Package-wide transformation passed".to_owned())
 }
 
 async fn run_prover_spec_no_abort_check<W: WriteColor>(
@@ -803,7 +839,11 @@ pub async fn verify_boogie(
     run_on: Option<String>,
     loc: Loc,
 ) -> anyhow::Result<()> {
-    let file_name = format!("{}/{}.bpl", options.output_path, target_name);
+    // Qualified Move names contain `::`, which is not legal in Windows file
+    // names. Keep the logical target name unchanged, but use a portable name
+    // for the generated Boogie artifact and its adjacent `.log` file.
+    let artifact_name = portable_artifact_name(&target_name);
+    let file_name = format!("{}/{}.bpl", options.output_path, artifact_name);
 
     debug!("writing boogie to `{}`", &file_name);
 
@@ -816,6 +856,7 @@ pub async fn verify_boogie(
             writer: &writer,
             options: &options.backend,
             types: &types,
+            spec_timeout: timeout,
         };
         // Determine run location based on per-spec run_on attribute and global config
         let use_remote = match run_on.as_deref() {
@@ -863,6 +904,28 @@ pub async fn verify_boogie(
     }
 
     Ok(())
+}
+
+fn portable_artifact_name(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            _ => c,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod artifact_name_tests {
+    use super::portable_artifact_name;
+
+    #[test]
+    fn qualified_move_name_is_portable() {
+        assert_eq!(
+            portable_artifact_name("basic::increment_spec"),
+            "basic__increment_spec"
+        );
+    }
 }
 
 /// Write spec hierarchy log files for all specs in the given targets.

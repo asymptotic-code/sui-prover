@@ -327,6 +327,13 @@ impl FunctionTargetsHolder {
         self.package_targets.pure_callees().contains(id)
     }
 
+    /// A pure function whose definition lives in another backend. The body is
+    /// not modelled here, so it is neither checked for purity nor translated:
+    /// only an uninterpreted declaration is emitted.
+    pub fn is_backend_uninterpreted(&self, id: &QualifiedId<FunId>) -> bool {
+        self.package_targets.is_backend_uninterpreted(id)
+    }
+
     pub fn add_pure_callee(&mut self, id: QualifiedId<FunId>) {
         self.package_targets.add_pure_callee(id);
     }
@@ -351,12 +358,14 @@ impl FunctionTargetsHolder {
         self.is_spec(id) && !self.no_verify_specs().contains(id)
     }
 
-    pub fn lean_proven_specs(&self) -> BTreeSet<QualifiedId<FunId>> {
-        self.package_targets.lean_proven_specs()
-    }
-
     pub fn is_scenario_spec(&self, id: &QualifiedId<FunId>) -> bool {
         self.package_targets.scenario_specs().contains(id)
+    }
+
+    /// Whether this run proves the spec (`prove` / `focus`, not skipped), in
+    /// any pass, as opposed to only assuming it.
+    pub fn is_proved_spec(&self, id: &QualifiedId<FunId>) -> bool {
+        self.package_targets.is_verified_spec(id)
     }
 
     pub fn omits_opaque(&self, id: &QualifiedId<FunId>) -> bool {
