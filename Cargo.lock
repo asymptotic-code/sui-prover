@@ -1762,18 +1762,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bb03732005da905c88227371639bf1ad885cc712789c011c31c5fb3ab3ccf02"
 
 [[package]]
-name = "intermediate-theorem-format"
-version = "0.1.0"
-dependencies = [
- "ethnum",
- "indexmap 2.14.0",
- "log",
- "move-model",
- "num",
- "petgraph",
-]
-
-[[package]]
 name = "internment"
 version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1967,6 +1955,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4dab4f1d99e0dd8008da0d3452bb71ce08e1645465c2accc124bcb599c6b3143"
 dependencies = [
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "lean-pipeline"
+version = "0.1.0"
+dependencies = [
+ "ethnum",
+ "fs4",
+ "indexmap 2.14.0",
+ "libc",
+ "move-binary-format",
+ "move-compiler",
+ "move-model",
+ "move-stackless-bytecode",
+ "num",
+ "petgraph",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "stacker",
+ "tempfile",
+ "toml 0.7.8",
 ]
 
 [[package]]
@@ -2580,22 +2590,6 @@ dependencies = [
  "tokio",
  "toml 0.7.8",
  "wait-timeout",
-]
-
-[[package]]
-name = "move-prover-lean-backend"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "ethnum",
- "intermediate-theorem-format",
- "log",
- "move-compiler",
- "move-model",
- "move-stackless-bytecode",
- "stackless-to-intermediate",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -4369,22 +4363,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "stackless-to-intermediate"
-version = "0.1.0"
-dependencies = [
- "ethnum",
- "indexmap 2.14.0",
- "intermediate-theorem-format",
- "log",
- "move-binary-format",
- "move-compiler",
- "move-model",
- "move-stackless-bytecode",
- "petgraph",
- "toml 0.7.8",
-]
-
-[[package]]
 name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4404,18 +4382,20 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sui-prover"
-version = "3.1.0"
+version = "3.1.1"
 dependencies = [
  "anyhow",
  "bcs",
  "clap",
+ "codespan",
  "codespan-reporting",
  "colored",
  "dir-test",
+ "futures",
  "glob",
  "insta",
- "intermediate-theorem-format",
  "itertools 0.13.0",
+ "lean-pipeline",
  "libc",
  "log",
  "move-binary-format",
@@ -4425,7 +4405,6 @@ dependencies = [
  "move-model",
  "move-package",
  "move-prover-boogie-backend",
- "move-prover-lean-backend",
  "move-stackless-bytecode",
  "move-symbol-pool",
  "move-unit-test",
@@ -4436,7 +4415,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "stackless-to-intermediate",
  "telemetry-subscribers",
  "tempfile",
  "termcolor",

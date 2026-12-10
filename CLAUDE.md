@@ -4,9 +4,11 @@ This file provides guidance to Claude Code when working with the sui-prover code
 
 ## Project Overview
 
-Sui Prover is a formal verification tool for Move smart contracts on the Sui blockchain. It uses the Boogie verification engine and the Z3 SMT solver.
+Sui Prover is a formal verification tool for Move smart contracts on the Sui blockchain. It has two backends: Boogie with the Z3 SMT solver (the default), and Lean 4 (`--backend lean`).
 
 **Pipeline**: Move Source → GlobalEnv (move-model) → Stackless Bytecode → Analysis Passes → Boogie Code → Z3 → Verification Result
+
+**Lean**: the same stackless bytecode → `lean-pipeline` (numbered IR stages) → a Lean project → `lake build` and the proof audit
 
 ## Versioning Scheme
 
@@ -29,13 +31,16 @@ crates/
 ├── move-model/                    # Semantic model of Move code (GlobalEnv, types, AST)
 ├── move-stackless-bytecode/       # Bytecode transformation and 30+ analysis passes
 ├── move-prover-boogie-backend/    # Boogie code generation and solver execution
+├── lean-pipeline/                 # Lean 4 translation (IR stages, renderer) and its lemma library
 └── lambda-boogie-handler/         # AWS Lambda wrapper for remote verification
+vendor/                            # Vendored Lean dependencies (batteries, aesop, lean-auto)
 ```
 
 ### sui-prover (CLI)
 - Entry point: `src/main.rs` → `src/prove.rs::execute()`
 - Handles CLI args, model building, pipeline orchestration
 - Key files: `prove.rs`, `build_model.rs`, `remote_config.rs`
+- `src/lean/`: the Lean backend (`--backend lean`): generation, the generation cache, the proof audit, `--test`
 
 ### move-model
 - Builds semantic model from Move source
@@ -52,6 +57,11 @@ crates/
 - Translates stackless bytecode to Boogie verification conditions
 - Key files: `src/boogie_backend/bytecode_translator.rs`, `spec_translator.rs`
 - Prelude templates in `src/boogie_backend/prelude/`
+
+### lean-pipeline
+- Translates stackless bytecode to Lean 4 through numbered stages (`src/stage_*`), then renders a Lake project (`src/render/`)
+- Lemma library and natives in `lemmas/`; `build.rs` in sui-prover pins its digest into the binary
+- Needs elan with Lean `v4.32.2` to build or audit
 
 ## Essential Commands
 
@@ -78,6 +88,11 @@ sui-prover --generate-only        # Generate Boogie without verifying
 sui-prover --keep-temp            # Keep temporary .bpl files
 sui-prover --skip-spec-no-abort   # Skip spec no-abort checking
 sui-prover --skip-fun-no-abort    # Skip fun no-abort checking (`#[ext(no_abort)]` or `#[ext(pure)]`)
+
+# Lean backend
+sui-prover --backend lean --generate-only                     # Generate the Lean project into output/
+sui-prover --backend lean --audit-proofs --audit-clean-room   # Rebuild from scratch and audit every obligation
+sui-prover --backend lean --test                              # Run the package's Move unit tests in Lean
 ```
 
 ### Testing
@@ -90,6 +105,11 @@ cargo test -p sui-prover -- axioms
 
 # Run a specific test file (tests are named move_test__{filename without .move})
 cargo test -p sui-prover -- move_test__axioms_simple_ok
+
+# Lean backend (needs lake on PATH; the lake tests skip without it)
+cargo test -p lean-pipeline --lib
+cargo test -p sui-prover --lib lean::
+cargo test -p sui-prover --test lean_translate
 ```
 
 ### Snapshot Testing (Important!)

@@ -7,8 +7,8 @@ Run the commands from the repository root.
 # SMT verification through Boogie and Z3
 cargo run -p sui-prover -- --path examples/backend-comparison --backend boogie
 
-# Generate Lean, compile the generated semantics, and check the hand-written proofs
-cargo run -p sui-prover -- --path examples/backend-comparison --backend lean
+# Generate Lean, build it, and audit the hand-written proofs
+cargo run -p sui-prover -- --path examples/backend-comparison --backend lean --audit-proofs
 ```
 
 The Boogie backend requires `BOOGIE_EXE` and `Z3_EXE` to name installed
@@ -20,8 +20,9 @@ $env:Z3_EXE = "C:\path\to\z3.exe"
 ```
 
 The Lean backend writes generated files to `examples/backend-comparison/output/`.
-The maintained Lean proofs live in `sources/lean/Proofs/`; generated output is
-disposable and is ignored by Git.
+The maintained Lean proofs live in `lean/BackendComparison/<Module>_Proofs/`, one
+file per proof obligation; generated output is disposable and is ignored by Git.
+The audit writes `output/proof_status.toml`.
 
 Use `--generate-only` to inspect either backend's generated artifacts without
 running Boogie or `lake build`.
@@ -52,7 +53,7 @@ does not accept `lean` or `boogie`; use the `backend` attribute for those.
 The specifications cover a conditional result, bounded addition with an exact
 abort precondition, and a standard-library `Option` value. Boogie discharges
 the Move contracts with SMT. Lean checks the corresponding kernel-checked
-theorems in `sources/lean/Proofs/BasicProofs.lean`.
+theorems in `lean/BackendComparison/Basic_Proofs/`.
 
 ## Lean-only demonstration
 
@@ -71,7 +72,7 @@ bounds and then checks the four possible residues modulo 4:
 
 ```powershell
 cargo run -p sui-prover -- --path examples/backend-comparison `
-  --backend lean
+  --backend lean --audit-proofs
 ```
 
 The `#[ext(backend=b"lean")]` annotation makes this a real Lean-only proof:

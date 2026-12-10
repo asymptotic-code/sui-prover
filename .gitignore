@@ -51,12 +51,6 @@ docs/content/references/framework/**
 lcov.info
 
 output/
-!examples/lean_demo/output/
-examples/lean_demo/output/**
-!examples/lean_demo/output/lean_demo/
-!examples/lean_demo/output/lean_demo/Math.lean
-!examples/lean_demo/output/Correctness/
-!examples/lean_demo/output/Correctness/Math.lean
 *.bpl.log
 .sparse
 
@@ -65,4 +59,11 @@ settings.local.json
 
 # prover telemetry logs
 sui-prover.log*
-sui-lean.log*
+
+# Lean build artifacts
+.lake/
+.sui-lean-proof-directory.lock
+
+# Vendored Lean trees are checked by source digest: keep every file the
+# ignores above would drop.
+!/vendor/**/.vscode/

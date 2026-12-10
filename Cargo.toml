@@ -6,9 +6,7 @@ members = [
   "crates/move-stackless-bytecode",
   "crates/move-prover-boogie-backend",
   "crates/lambda-boogie-handler",
-  "crates/intermediate-theorem-format",
-  "crates/stackless-to-intermediate",
-  "crates/move-prover-lean-backend",
+  "crates/lean-pipeline",
 ]
 
 default-members = ["crates/sui-prover"]
@@ -24,7 +22,6 @@ publish = false
 debug = 1
 split-debuginfo = 'packed'
 strip = 'debuginfo'
-panic = 'abort'
 
 [profile.release-lto]
 inherits = "release"
@@ -44,11 +41,9 @@ mismatched_lifetime_syntaxes = "allow"
 
 [workspace.dependencies]
 move-model = { path = "crates/move-model" }
-intermediate-theorem-format = { path = "crates/intermediate-theorem-format" }
-stackless-to-intermediate = { path = "crates/stackless-to-intermediate" }
-move-prover-lean-backend = { path = "crates/move-prover-lean-backend" }
 move-stackless-bytecode = { path = "crates/move-stackless-bytecode" }
 move-prover-boogie-backend = { path = "crates/move-prover-boogie-backend" }
+lean-pipeline = { path = "crates/lean-pipeline" }
 
 anyhow = "1.0.71"
 clap = { version = "4.4", features = ["derive", "wrap_help", "env"] }
@@ -92,6 +87,8 @@ datatest-stable = "0.3.2"
 sha2 = "0.10.9"
 dir-test = "0.4.1"
 indexmap = "2.12.0"
+fs4 = "0.13.1"
+stacker = "0.1.24"
 
 move-stdlib = { git = "https://github.com/asymptotic-code/sui", branch = "next" }
 move-docgen = { git = "https://github.com/asymptotic-code/sui", branch = "next" }

@@ -1,10 +1,11 @@
 use crate::build_model::build_model;
+use crate::lean::LeanConfig;
 use crate::llm_explain::explain_err;
 use crate::remote_config::RemoteConfig;
 use clap::{Args, ValueEnum};
 
 /// Which verification backend to run. Boogie is the SMT/Boogie pipeline; Lean
-/// translates to Lean 4 and (unless `--generate-only`) invokes `lake build`.
+/// translates to Lean 4 and (unless `--generate-only`) checks the proofs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum Backend {
     #[default]
@@ -224,11 +225,10 @@ pub struct TestConfig {
 
     /// Per-test wall-clock timeout in seconds for the
     /// `lake env lean --run` invocation. When a single test driver
-    /// exceeds this, the subprocess is killed and the test is
-    /// reported as an abort with `code = 0` (same shape the harness
-    /// uses for assertion failures) so the runner continues with
-    /// the rest of the package. `0` (the default) disables the
-    /// timeout. Has no effect without `--test`.
+    /// exceeds this, the subprocess is killed and the test is reported
+    /// as an infrastructure failure rather than a Move abort; the runner
+    /// continues with the rest of the package. `0` (the default) disables
+    /// the timeout. Has no effect without `--test`.
     #[clap(
         name = "test-timeout",
         long = "test-timeout",
@@ -236,6 +236,11 @@ pub struct TestConfig {
         default_value_t = 0u64
     )]
     pub per_test_timeout_secs: u64,
+
+    /// Write a structured TOML result artifact while retaining the normal
+    /// human-readable test output. Requires `--test`.
+    #[clap(name = "test-results-toml", long = "test-results-toml", global = true)]
+    pub results_toml: Option<PathBuf>,
 }
 
 pub const DEFAULT_EXECUTION_TIMEOUT_SECONDS: usize = 45;
@@ -248,26 +253,36 @@ pub async fn execute(
     boogie_config: Option<String>,
     filter: TargetFilterOptions,
     test_config: TestConfig,
+    lean_config: LeanConfig,
 ) -> anyhow::Result<()> {
-    if build_config.test && general_config.backend != Backend::Lean {
-        anyhow::bail!("`--test` is only supported with `--backend lean`");
+    if general_config.backend == Backend::Lean {
+        anyhow::ensure!(
+            !general_config.check_only,
+            "--check-only runs the Boogie backend's transformation only"
+        );
+        let output_dir = general_config.output_dir.clone();
+        return crate::lean::execute(
+            path,
+            lean_config.with_general(&general_config),
+            build_config,
+            filter,
+            test_config,
+            output_dir.as_deref(),
+        )
+        .await;
     }
+    anyhow::ensure!(
+        !build_config.test,
+        "`--test` is only supported with `--backend lean`"
+    );
+    anyhow::ensure!(
+        lean_config == LeanConfig::default(),
+        "the Lean options are only supported with `--backend lean`"
+    );
 
     let model = build_model(path, Some(build_config.clone()))?;
-    if general_config.backend == Backend::Lean && model.has_errors() {
-        let mut buffer = Buffer::no_color();
-        model.report_diag(&mut buffer, codespan_reporting::diagnostic::Severity::Error);
-        return Err(anyhow::anyhow!(
-            "Move model compiled with errors.\n{}",
-            String::from_utf8_lossy(buffer.as_slice())
-        ));
-    }
-    let selected_backend = match general_config.backend {
-        Backend::Boogie => SpecBackend::Boogie,
-        Backend::Lean => SpecBackend::Lean,
-    };
     let package_targets = PackageTargets::new(&model, filter.clone(), !general_config.ci, None)
-        .select_backend(selected_backend);
+        .select_backend(SpecBackend::Boogie);
 
     general_config.skip_spec_no_abort = general_config.skip_spec_no_abort
         || package_targets.has_focus_specs()
@@ -278,40 +293,7 @@ pub async fn execute(
         return Ok(());
     }
 
-    if build_config.test {
-        return crate::lean_driver::execute_backend_lean_test(
-            model,
-            &package_targets,
-            &build_config,
-            &test_config,
-            general_config.generate_only,
-            general_config.output_dir.as_deref(),
-        )
-        .await;
-    }
-
-    if general_config.check_only && matches!(general_config.backend, Backend::Lean) {
-        return Err(anyhow::anyhow!(
-            "--check-only runs the Boogie backend's transformation only"
-        ));
-    }
-
-    match general_config.backend {
-        Backend::Boogie => {
-            execute_backend_boogie(model, &general_config, remote_config, boogie_config, filter)
-                .await
-        }
-        Backend::Lean => {
-            crate::lean_driver::execute_backend_lean(
-                model,
-                &package_targets,
-                /*include_all=*/ false,
-                general_config.generate_only,
-                general_config.output_dir.as_deref(),
-            )
-            .await
-        }
-    }
+    execute_backend_boogie(model, &general_config, remote_config, boogie_config, filter).await
 }
 
 async fn execute_backend_boogie(

@@ -176,7 +176,57 @@ jobs:
 
       - name: Run
         working-directory: crates/sui-prover
-        run: cargo test
+        run: |
+          cargo test --lib -- --skip lean::
+          cargo test --bins --test integration --test backend_selection --test check_only
+
+  lean-tests:
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout sui-prover
+        uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: sui-prover-cross-repo-macos
+          save-if: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: false
+
+      - name: Install Lean 4.32.2 and Z3 4.16.0
+        run: |
+          set -euo pipefail
+          if ! command -v elan >/dev/null; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+            export PATH="$HOME/.elan/bin:$PATH"
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          elan toolchain install leanprover/lean4:v4.32.2
+          elan default leanprover/lean4:v4.32.2
+          uv tool install --force z3-solver==4.16.0.0
+          z3 --version
+
+      - name: Lean pipeline and backend unit tests
+        run: |
+          cargo test --locked -p lean-pipeline --lib
+          cargo test --locked -p lean-pipeline --test render_smoke
+          cargo test --locked -p lean-pipeline --test lake_compile_smoke move_auto -- --nocapture
+          cargo test --locked -p sui-prover --lib lean::
+
+      - name: Build the generated Lean playground
+        run: cargo test --locked -p sui-prover --test lean_translate playground_lake_builds -- --nocapture
+
+      - name: Exercise proof seeding and the proof audit
+        run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture proof_audit_rejects_seeded_sorries unmodelled
+
+      - name: Exercise the generation cache
+        run: cargo test --locked -p sui-prover --test lean_translate generation_cache -- --nocapture
 
   internal-tests-stackless-bytecode:
     needs: build-prover
@@ -325,6 +375,7 @@ jobs:
       - kit-specs
       - internal-tests-prover
       - internal-tests-stackless-bytecode
+      - lean-tests
       - token-distribution-specs
       - trigger-and-wait
     if: always()
@@ -345,6 +396,7 @@ jobs:
           needs.kit-specs.result != 'success' ||
           needs.internal-tests-prover.result != 'success' ||
           needs.internal-tests-stackless-bytecode.result != 'success' ||
+          needs.lean-tests.result != 'success' ||
           needs.token-distribution-specs.result != 'success' ||
           needs.trigger-and-wait.result != 'success'
         run: |

@@ -135,15 +135,22 @@ Run against the specification package:
 sui-prover --path ./specs
 ```
 
-### Generate Lean
+### Lean
+
+The Lean 4 backend translates the package and its specifications to Lean and
+checks the proof of every generated obligation. It needs
+[elan](https://github.com/leanprover/elan) with Lean `v4.32.2`.
 
 ```bash
+# Generate the Lean project into output/
 sui-prover --backend lean --generate-only
+
+# Generate, rebuild from scratch and audit every proof obligation
+sui-prover --backend lean --audit-proofs --audit-clean-room
 ```
 
-Output is written to `output/`.
-
-See the [Lean generation example](examples/lean_demo/README.md).
+Proofs live in `lean/<Package>/<Module>_Proofs/<obligation>.lean` beside the
+package's `Move.toml`. The audit writes `output/proof_status.toml`.
 
 ### Select a backend per specification
 
