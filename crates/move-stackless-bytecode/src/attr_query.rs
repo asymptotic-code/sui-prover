@@ -149,6 +149,20 @@ pub fn is_spec_mode(attrs: &Attributes) -> bool {
     )
 }
 
+/// Whether the item is a spec, in either syntax, without reporting
+/// diagnostics (`spec_annotations` reports them once per item).
+pub fn is_spec_attr(attrs: &Attributes) -> bool {
+    attrs.get_(&AttributeKind_::Spec).is_some()
+        || (is_spec_mode(attrs) && find_ext_entry(attrs, EXT_SPEC).is_some())
+}
+
+/// Whether the item is spec-only code, in either syntax, without reporting
+/// diagnostics (`spec_annotations` reports them once per item).
+pub fn is_spec_only_attr(attrs: &Attributes) -> bool {
+    attrs.get_(&AttributeKind_::SpecOnly).is_some()
+        || (is_spec_mode(attrs) && find_ext_entry(attrs, EXT_SPEC_ONLY).is_some())
+}
+
 /// The `loop_inv` target of a spec-only item, in either syntax, without
 /// reporting diagnostics (`spec_annotations` reports them once per item).
 pub fn spec_only_loop_inv_target(attrs: &Attributes) -> Option<ModuleAccess> {

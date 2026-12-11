@@ -4,7 +4,7 @@ CLI entry point and orchestration for the Sui Prover formal verification tool.
 
 ## Overview
 
-This crate provides the command-line interface for verifying Move smart contracts. It orchestrates model building, analysis pipeline execution, and Boogie backend verification.
+This crate provides the command-line interface for verifying Move smart contracts. It orchestrates model building, analysis pipeline execution, and verification with the Boogie backend (default) or the Lean backend (`--backend lean`).
 
 **Entry point**: `main.rs` → `prove.rs::execute()`
 
@@ -20,9 +20,12 @@ src/
 ├── system_dependencies.rs # Implicit framework dependencies
 ├── legacy_builder.rs      # Legacy model builder wrapper
 ├── llm_explain.rs         # Optional LLM-based error explanation
-└── prompts.rs             # LLM prompt templates
+├── prompts.rs             # LLM prompt templates
+└── lean/                  # Lean backend: generation, cache, proof audit, --test
 tests/
 ├── integration.rs         # Snapshot test framework
+├── lean_translate.rs      # Lean backend end-to-end tests
+├── lean_packages/         # Move packages the Lean tests generate from
 ├── inputs/                # Test .move files (32 categories)
 └── snapshots/             # Expected test outputs
 ```
@@ -39,6 +42,7 @@ sui-prover --skip-spec-no-abort # Skip spec no-abort checking
 sui-prover --skip-fun-no-abort  # Skip function no-abort checking
 sui-prover --cloud              # Use remote cloud verification
 sui-prover --dump-bytecode      # Output bytecode to file
+sui-prover --backend lean       # Lean backend (Lean Options in --help)
 ```
 
 ## Key Functions

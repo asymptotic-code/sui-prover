@@ -3,20 +3,10 @@ use std::path::PathBuf;
 use clap::*;
 use colored::Colorize;
 use move_stackless_bytecode::target_filter::TargetFilterOptions;
-use prove::{execute, BuildConfig, GeneralConfig, TestConfig};
-use remote_config::RemoteConfig;
+use sui_prover::lean::LeanConfig;
+use sui_prover::prove::{execute, BuildConfig, GeneralConfig, TestConfig};
+use sui_prover::remote_config::RemoteConfig;
 use tracing::debug;
-
-mod build_model;
-mod lean_driver;
-mod lean_pipeline_overrides;
-mod lean_test;
-mod legacy_builder;
-mod llm_explain;
-mod prompts;
-mod prove;
-mod remote_config;
-mod system_dependencies;
 
 #[derive(Parser)]
 #[clap(
@@ -54,6 +44,10 @@ pub struct Args {
     /// Lean `--test` options
     #[clap(flatten)]
     pub test_config: TestConfig,
+
+    /// Lean backend options
+    #[clap(flatten)]
+    pub lean_config: LeanConfig,
 }
 
 #[tokio::main]
@@ -83,6 +77,7 @@ async fn main() {
             args.boogie_config,
             args.filter_config,
             args.test_config,
+            args.lean_config,
         )
         .await
     };
