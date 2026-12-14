@@ -1046,6 +1046,30 @@ fn tc_handle_call(
     }
 }
 
+/// The constructors of a generated code universe; `code_ty` is the universe
+/// that codes a wrapping's type arguments. Wrappings come first: Lean's
+/// runtime rejects a constructor that carries fields at an index above 243,
+/// and has no limit on one that carries none.
+pub(crate) fn universe_constructors(
+    leaves: &[Type],
+    wrappings: &[WrappingStruct],
+    code_ty: &str,
+    program: &Program,
+) -> String {
+    let mut out = String::new();
+    for w in wrappings {
+        let args: String = (0..w.arity)
+            .map(|i| format!(" (a{} : {})", i, code_ty))
+            .collect();
+        out.push_str(&format!("  | {}{}\n", wrapping_ctor_name(w, program), args));
+    }
+    out.push_str("  | dummy\n");
+    for leaf in leaves {
+        out.push_str(&format!("  | {}\n", mangle(leaf, program)));
+    }
+    out
+}
+
 pub fn write_ty_code_file(
     universe: &DynTypeUniverse,
     program: &Program,
@@ -1061,17 +1085,12 @@ pub fn write_ty_code_file(
     out.push_str("-- Bare inductive only. Interp + Universe + HasCode instances\n");
     out.push_str("-- live in Generated/TyCodeInterp.lean.\n\n");
     out.push_str("inductive TyCode where\n");
-    out.push_str("  | dummy\n");
-    for leaf in &universe.leaves {
-        out.push_str(&format!("  | {}\n", mangle(leaf, program)));
-    }
-    for w in &universe.wrappings {
-        let stem = wrapping_ctor_name(w, program);
-        let args: String = (0..w.arity)
-            .map(|i| format!(" (a{} : TyCode)", i))
-            .collect();
-        out.push_str(&format!("  | {}{}\n", stem, args));
-    }
+    out.push_str(&universe_constructors(
+        &universe.leaves,
+        &universe.wrappings,
+        "TyCode",
+        program,
+    ));
     out.push_str("  deriving DecidableEq, Repr\n");
     fs::write(&path, &out)?;
     Ok(())

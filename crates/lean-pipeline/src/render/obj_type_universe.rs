@@ -16,7 +16,8 @@ use crate::ir::visit::{walk_expr_default, Visitor};
 use crate::ir::{Program, StructId, Type};
 
 use super::dyn_type_universe::{
-    classify, leaf_fqn, mangle, struct_base_fqn, wrapping_ctor_name, WrappingStruct,
+    classify, leaf_fqn, mangle, struct_base_fqn, universe_constructors, wrapping_ctor_name,
+    WrappingStruct,
 };
 use super::escape;
 
@@ -576,18 +577,12 @@ pub fn write_obj_type_file(
     out.push_str("-- Bare inductive. Interp + Universe + HasCode in ObjTypeInterp.\n\n");
     out.push_str("import Generated.TyCode\n\n");
     out.push_str("inductive ObjType where\n");
-    out.push_str("  | dummy\n");
-    for leaf in &universe.leaves {
-        let stem = mangle(leaf, program);
-        out.push_str(&format!("  | {}\n", stem));
-    }
-    for w in &universe.wrappings {
-        let stem = wrapping_ctor_name(w, program);
-        let params: String = (0..w.arity)
-            .map(|i| format!(" (a{} : _root_.TyCode)", i))
-            .collect();
-        out.push_str(&format!("  | {}{}\n", stem, params));
-    }
+    out.push_str(&universe_constructors(
+        &universe.leaves,
+        &universe.wrappings,
+        "_root_.TyCode",
+        program,
+    ));
     out.push_str("  deriving DecidableEq, Repr\n");
     fs::write(&path, &out)?;
     Ok(())
