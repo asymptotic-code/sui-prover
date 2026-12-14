@@ -153,6 +153,13 @@ pub enum Stage7Error {
     /// A loop jump occurs inside an operand whose remaining evaluation
     /// context cannot yet be represented without changing evaluation order.
     JumpInOperand,
+    /// `return` (out of the function) inside a labeled block that has another
+    /// exit. The block becomes a helper function, whose `return` leaves the
+    /// block only.
+    ReturnInsideLabeledBlock {
+        function: FunId,
+        function_name: String,
+    },
     /// Catch-all for `type_of` failures inside loop extraction's
     /// `map_type_err`.
     UnexpectedWhile,
@@ -229,8 +236,8 @@ pub fn run_with_payload_mode(
     // branch-distributed predicates keep their `if`/`match` guards
     // (`if c { ensures!(A) } else { ensures!(B) }` -> `if c then A else
     // B`, not the over-constrained `A && B`). These bodies must enter the
-    // same labeled-block and loop lowering as their source: predicate
-    // computations can bind escaping temps inside labeled blocks.
+    // same labeled-block and loop lowering as their source: a predicate
+    // can read what a labeled block computed.
     spec_companion::emit_requires_ensures(
         program,
         &predicates,

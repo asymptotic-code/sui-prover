@@ -335,20 +335,6 @@ fn collect_struct(
                     contribs.push(c);
                 }
             }
-            // Labeled blocks carry escaping result temps (e.g. vector search).
-            // Keep their computation until the shared control-flow lowering.
-            // Predicates inside them remain unsupported: the consumed-count
-            // check rejects those rather than dropping their control flow.
-            Stmt::Eval(e @ Expr::LabeledBlock { .. }) => {
-                let mut cleaned = e.clone();
-                let mut throwaway = Predicates::default();
-                PredicateCollector {
-                    ids,
-                    out: &mut throwaway,
-                }
-                .visit_expr_mut(&mut cleaned)?;
-                retained.push(Stmt::Eval(cleaned));
-            }
             // Everything else evaluated for effect -- a `prover::*` of a
             // different kind (belongs to another companion) or a pure
             // side-effect stmt -- contributes nothing to this companion.

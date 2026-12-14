@@ -4546,6 +4546,436 @@ fn abort_loop_carrying_a_dereferenced_copy_lake_builds() {
     );
 }
 
+const GATE_SOURCE: &str = r#"module shelf::gate;
+
+use sui::dynamic_field as df;
+
+public struct Shelf has key { id: UID, version: u64 }
+public struct Cell has copy, drop, store { hits: u64, open: vector<u64> }
+
+/// Upgrades the inner record on first use, then lends it out.
+fun cell_mut(self: &mut Shelf): &mut Cell {
+    if (self.version == 0) {
+        self.version = 1;
+        df::add(&mut self.id, 1u64, Cell { hits: 0, open: vector[] });
+    };
+    df::borrow_mut(&mut self.id, self.version)
+}
+
+/// Counts the visit and answers whether `key` is open.
+fun probe(self: &mut Shelf, key: u64): Option<u64> {
+    let cell = self.cell_mut();
+    cell.hits = cell.hits + 1;
+    if (cell.open.contains(&key)) option::some(key) else option::none()
+}
+
+public fun hits(self: &mut Shelf): u64 { self.cell_mut().hits }
+
+public fun close(self: &mut Shelf, gone: bool, keys: vector<u64>, key: u64): u64 {
+    assert!(
+        gone
+            || !keys.contains(&key)
+            || (self.probe(key).is_none()
+                && keys.any!(|other| self.probe(*other).is_some())),
+        7,
+    );
+    self.hits()
+}
+
+/// Writes in a loop that stands in a branch.
+public fun sweep(self: &mut Shelf, n: u64, go: bool): u64 {
+    let mut i = 0;
+    if (go) {
+        while (i < n) { self.probe(i); i = i + 1; };
+    };
+    self.hits() + i
+}
+
+#[spec(prove, target = shelf::gate::close, ignore_abort)]
+fun close_spec(self: &mut Shelf, gone: bool, keys: vector<u64>, key: u64): u64 {
+    close(self, gone, keys, key)
+}
+
+#[spec(prove, target = shelf::gate::sweep, ignore_abort)]
+fun sweep_spec(self: &mut Shelf, n: u64, go: bool): u64 { sweep(self, n, go) }
+"#;
+
+const GATE_EVAL: &str = r#"import shelf.Gate
+
+open shelf.Gate
+
+abbrev N := BoundedNat (2^64)
+
+/-- A shelf already upgraded, whose cell has only key 3 open. -/
+abbrev shelf : Mutation Shelf :=
+  Prover.Mutation.Mutation.ofLocal 0 { id := default, version := 1 }
+abbrev world : World := Dynamic_field.add N Cell default 1 { hits := 0, open_ := [3] } default
+
+-- The expected values and verdicts are the Move VM's for the same calls.
+
+-- `gone` holds, or the key is not listed: nothing is probed.
+example : (close shelf true [7, 3, 9] 7 world).1 = 0 := rfl
+example : (close shelf false [7, 3, 9] 4 world).1 = 0 := rfl
+-- 7 is closed, so the scan starts: 7, then 3, which is open, and never 9.
+example : (close shelf false [7, 3, 9] 7 world).1 = 3 := by
+  simp (decide := true) only [close, close.labeled_0, close.labeled_0.while_0.eq_def, ↓reduceIte]
+
+example : (sweep shelf 2 false world).1 = 0 := rfl
+example : (sweep shelf 2 true world).1 = 4 := by
+  simp (decide := true) only [sweep, sweep.while_0.eq_def, ↓reduceIte]
+
+-- The shelf and World after probing 7, 7 again, and then 3 or 9.
+def one := probe shelf 7 world
+def two := probe one.2.1 7 one.2.2
+def hit := probe two.2.1 3 two.2.2
+def miss := probe two.2.1 9 two.2.2
+
+theorem one_ok : probe.aborts shelf 7 world = .NoAbort := rfl
+theorem one_eq : probe shelf 7 world = (MoveOption.none N, one.2.1, one.2.2) := rfl
+theorem two_ok : probe.aborts one.2.1 7 one.2.2 = .NoAbort := rfl
+theorem two_eq : probe one.2.1 7 one.2.2 = (MoveOption.none N, two.2.1, two.2.2) := rfl
+theorem hit_ok : probe.aborts two.2.1 3 two.2.2 = .NoAbort := rfl
+theorem hit_eq : probe two.2.1 3 two.2.2 = (MoveOption.some N 3, hit.2.1, hit.2.2) := rfl
+theorem miss_ok : probe.aborts two.2.1 9 two.2.2 = .NoAbort := rfl
+theorem miss_eq : probe two.2.1 9 two.2.2 = (MoveOption.none N, miss.2.1, miss.2.2) := rfl
+
+theorem is_none_ok (o : MoveOption.MoveOption N) : MoveOption.is_none.aborts N o = .NoAbort := rfl
+theorem is_some_ok (o : MoveOption.MoveOption N) : MoveOption.is_some.aborts N o = .NoAbort := rfl
+
+-- 3 is open: the scan stops there with `true`.
+example : close.aborts shelf false [7, 3, 9] 7 world = .NoAbort := by
+  have length : MoveVector.length N [7, 3, 9] = 3 := rfl
+  have zero : MoveVector.borrow N [7, 3, 9] 0 = 7 := rfl
+  have one : MoveVector.borrow N [7, 3, 9] (BoundedNat.add 0 1) = 3 := rfl
+  have hits : hits.aborts hit.2.1 hit.2.2 = .NoAbort := rfl
+  simp (decide := true) only [close.aborts, close.aborts.cont_0, close.aborts.cont_1,
+    close.aborts.cont_2, close.aborts.labeled_0.verdict,
+    close.aborts.labeled_0.verdict.while_0.eq_def, close.aborts.labeled_0.verdict.while_0_step,
+    close.aborts.labeled_0, close.aborts.labeled_0.while_0.eq_def,
+    close.aborts.labeled_0.while_0_step, length, zero, one, hits,
+    one_ok, one_eq, two_ok, two_eq, hit_ok, hit_eq, is_none_ok, is_some_ok, ↓reduceIte]
+
+-- Nothing is open: the scan ends with `false`, and the assert fails.
+example : close.aborts shelf false [7, 9] 7 world = .Aborted { code := 7 } := by
+  have length : MoveVector.length N [7, 9] = 2 := rfl
+  have zero : MoveVector.borrow N [7, 9] 0 = 7 := rfl
+  have one : MoveVector.borrow N [7, 9] (BoundedNat.add 0 1) = 9 := rfl
+  simp (decide := true) only [close.aborts, close.aborts.cont_0, close.aborts.cont_1,
+    close.aborts.cont_2, close.aborts.labeled_0.verdict,
+    close.aborts.labeled_0.verdict.while_0.eq_def, close.aborts.labeled_0.verdict.while_0_step,
+    close.aborts.labeled_0.verdict.while_0.after, close.aborts.labeled_0.while_0.after,
+    close.aborts.labeled_0, close.aborts.labeled_0.while_0.eq_def,
+    close.aborts.labeled_0.while_0_step, length, zero, one,
+    one_ok, one_eq, two_ok, two_eq, miss_ok, miss_eq, is_none_ok, is_some_ok, ↓reduceIte]
+
+-- 3 itself is open.
+example : close.aborts shelf false [3, 9] 3 world = .Aborted { code := 7 } := rfl
+
+example : sweep.aborts shelf 2 true world = .NoAbort := by
+  repeat (first
+    | rfl
+    | ((try conv => lhs; whnf)
+       (first | unfold sweep.aborts.while_1 | unfold sweep.aborts.while_0)))
+"#;
+
+/// A block whose exits leave different Worlds: `close` calls a World-writing
+/// `probe` from inside a short-circuiting `any!`, which stands in the right
+/// operand of `&&`. The block handed on no World, so the code after it read
+/// one that only exists inside (`StaleWorldToken`), and one such function
+/// stopped the generation of its whole package. `sweep` writes World in a loop
+/// in a branch, whose `.aborts` loop failed the same check. The evaluation
+/// pins which operands ran: every probe counts itself.
+#[test]
+fn labeled_block_hands_on_the_world_of_the_taken_exit() {
+    generate_and_evaluate("shelf", "gate", GATE_SOURCE, "shelf.Gate", GATE_EVAL);
+}
+
+const BLOCK_EXITS_SOURCE: &str = r#"module exits::m;
+
+/// A hit leaves before `other` is written, after `seen`, which nothing after
+/// the block reads.
+public fun tail_only(v: &vector<u64>, x: u64): u64 {
+    let mut seen = 0;
+    let mut other = 1;
+    'a: {
+        let mut i = 0;
+        while (i < v.length()) {
+            if (v[i] == x) { seen = 5; return 'a };
+            i = i + seen + 1;
+        };
+        other = 7;
+    };
+    other
+}
+
+/// Each exit writes another name.
+public fun two(v: &vector<u64>, x: u64): (u64, u64) {
+    let mut found = 0;
+    let mut other = 0;
+    'a: {
+        let mut i = 0;
+        while (i < v.length()) {
+            if (v[i] == x) { found = 5; return 'a };
+            i = i + 1;
+        };
+        other = 7;
+    };
+    (found, other)
+}
+
+/// The block's own value and a local leave together.
+public fun pair(v: &vector<u64>, x: u64): (u64, bool) {
+    let mut n = 0;
+    let (a, b) = 'a: {
+        let mut i = 0;
+        while (i < v.length()) {
+            n = n + 10;
+            if (v[i] == x) return 'a (i, true);
+            i = i + 1;
+        };
+        (99, false)
+    };
+    (a + n, b)
+}
+
+/// Counts the elements looked at through a reference.
+public fun all_count(n: &mut u64, v: &vector<u64>, x: u64): bool {
+    v.all!(|e| { *n = *n + 1; *e < x })
+}
+
+/// The right operand runs only when the left one is false.
+public fun either(n: &mut u64, v: &vector<u64>, w: &vector<u64>, x: u64): bool {
+    all_count(n, v, x) || w.any!(|e| { *n = *n + 100; *e == x })
+}
+
+/// A block inside a loop: `sum` goes around.
+public fun rows(v: &vector<u64>, x: u64, k: u64): u64 {
+    let mut sum = 0;
+    let mut j = 0;
+    while (j < k) {
+        if (v.any!(|e| { sum = sum + 1; *e == x + j })) { sum = sum + 100 };
+        j = j + 1;
+    };
+    sum
+}
+
+/// A block inside a block's loop.
+public fun nested(n: &mut u64, v: &vector<u64>, w: &vector<u64>): bool {
+    v.any!(|a| w.all!(|b| { *n = *n + 1; *a > *b }))
+}
+
+/// The block stands in a branch and its value is a callee's.
+public fun find_in_branch(v: &vector<u64>, x: u64, go: bool): u64 {
+    let mut at = 50;
+    if (go) {
+        let found = v.find_index!(|e| *e == x);
+        at = if (found.is_some()) found.destroy_some() else 9;
+    };
+    at + 1
+}
+
+public fun borrowed(v: &vector<u64>, x: u64): &u64 {
+    let mut r = &v[0];
+    let mut i = 0;
+    'a: {
+        while (i < v.length()) {
+            if (v[i] > x) { r = &v[i]; return 'a };
+            i = i + 1;
+        };
+        i = 50;
+    };
+    assert!(i > 0, 3);
+    r
+}
+
+#[spec(prove, target = exits::m::tail_only, ignore_abort)]
+fun tail_only_spec(v: &vector<u64>, x: u64): u64 { tail_only(v, x) }
+
+#[spec(prove, target = exits::m::two, ignore_abort)]
+fun two_spec(v: &vector<u64>, x: u64): (u64, u64) { two(v, x) }
+
+#[spec(prove, target = exits::m::pair, ignore_abort)]
+fun pair_spec(v: &vector<u64>, x: u64): (u64, bool) { pair(v, x) }
+
+#[spec(prove, target = exits::m::either, ignore_abort)]
+fun either_spec(n: &mut u64, v: &vector<u64>, w: &vector<u64>, x: u64): bool { either(n, v, w, x) }
+
+#[spec(prove, target = exits::m::rows, ignore_abort)]
+fun rows_spec(v: &vector<u64>, x: u64, k: u64): u64 { rows(v, x, k) }
+
+#[spec(prove, target = exits::m::nested, ignore_abort)]
+fun nested_spec(n: &mut u64, v: &vector<u64>, w: &vector<u64>): bool { nested(n, v, w) }
+
+#[spec(prove, target = exits::m::find_in_branch, ignore_abort)]
+fun find_in_branch_spec(v: &vector<u64>, x: u64, go: bool): u64 { find_in_branch(v, x, go) }
+
+#[spec(prove, target = exits::m::borrowed, ignore_abort)]
+fun borrowed_spec(v: &vector<u64>, x: u64): &u64 { borrowed(v, x) }
+"#;
+
+const BLOCK_EXITS_EVAL: &str = r#"import exits.M
+
+open exits.M
+
+set_option linter.unusedSimpArgs false
+
+abbrev N := BoundedNat (2^64)
+abbrev v : List N := [4, 6, 8]
+abbrev n : Mutation N := Prover.Mutation.Mutation.ofLocal 0 0
+
+/-- Unrolls the loops, deciding each guard, and compares what is left. -/
+syntax "run" "[" Lean.Parser.Tactic.simpLemma,* "]" : tactic
+macro_rules
+  | `(tactic| run [$loops,*]) =>
+    `(tactic| (simp (decide := true) only [$loops,*, ↓reduceIte] <;> rfl))
+
+-- The expected values are what the Move VM returns for the same calls.
+
+-- A hit leaves `other` at 1, whatever was assigned last before it.
+example : tail_only v 4 = 1 := by
+  run [tail_only, tail_only.labeled_0, tail_only.labeled_0.while_0.eq_def]
+example : tail_only v 6 = 1 := by
+  run [tail_only, tail_only.labeled_0, tail_only.labeled_0.while_0.eq_def]
+example : tail_only v 9 = 7 := by
+  run [tail_only, tail_only.labeled_0, tail_only.labeled_0.while_0.eq_def]
+
+example : two v 6 = (5, 0) := by
+  run [two, two.labeled_0, two.labeled_0.while_0.eq_def]
+example : two v 9 = (0, 7) := by
+  run [two, two.labeled_0, two.labeled_0.while_0.eq_def, two.labeled_0.while_0.after]
+
+example : pair v 8 = (32, true) := by
+  run [pair, pair.labeled_0, pair.labeled_0.while_0.eq_def]
+example : pair v 9 = (129, false) := by
+  run [pair, pair.labeled_0, pair.labeled_0.while_0.eq_def]
+
+-- The left operand looks at 3 and holds: the right one does not run.
+example : ((either n v v 9).1, (either n v v 9).2.val) = (true, 3) := by
+  run [either, either.labeled_0, either.labeled_0.while_0.eq_def,
+    all_count, all_count.labeled_0, all_count.labeled_0.while_0.eq_def]
+example : ((either n v v 6).1, (either n v v 6).2.val) = (true, 202) := by
+  run [either, either.labeled_0, either.labeled_0.while_0.eq_def,
+    all_count, all_count.labeled_0, all_count.labeled_0.while_0.eq_def]
+example : ((either n v v 5).1, (either n v v 5).2.val) = (false, 302) := by
+  run [either, either.labeled_0, either.labeled_0.while_0.eq_def,
+    all_count, all_count.labeled_0, all_count.labeled_0.while_0.eq_def]
+
+example : rows v 4 3 = 206 := by
+  run [rows, rows.while_0.eq_def, rows.labeled_0, rows.labeled_0.while_0.eq_def]
+example : rows v 9 2 = 6 := by
+  run [rows, rows.while_0.eq_def, rows.labeled_0, rows.labeled_0.while_0.eq_def]
+
+example : ((nested n v [3, 5]).1, (nested n v [3, 5]).2.val) = (true, 4) := by
+  run [nested, nested.labeled_0, nested.labeled_0.while_0.eq_def,
+    nested.labeled_1, nested.labeled_1.while_0.eq_def]
+example : ((nested n v [3, 9]).1, (nested n v [3, 9]).2.val) = (false, 6) := by
+  run [nested, nested.labeled_0, nested.labeled_0.while_0.eq_def,
+    nested.labeled_1, nested.labeled_1.while_0.eq_def]
+
+example : find_in_branch v 8 true = 3 := by
+  run [find_in_branch, find_in_branch.labeled_0, find_in_branch.labeled_0.while_0.eq_def]
+example : find_in_branch v 9 true = 10 := by
+  run [find_in_branch, find_in_branch.labeled_0, find_in_branch.labeled_0.while_0.eq_def]
+example : find_in_branch v 8 false = 51 := by run [find_in_branch]
+
+example : borrowed v 5 = 6 := by
+  run [borrowed, borrowed.labeled_0, borrowed.labeled_0.while_0.eq_def]
+example : borrowed v 9 = 4 := by
+  run [borrowed, borrowed.labeled_0, borrowed.labeled_0.while_0.eq_def]
+
+-- `assert!` after the block reads the version the taken exit handed on.
+example : borrowed.aborts [4, 6] 1 = .Aborted { code := 3 } := by
+  run [borrowed.aborts, borrowed.aborts.labeled_0, borrowed.aborts.labeled_0.while_0.eq_def,
+    borrowed.aborts.labeled_0.while_0_step, borrowed.aborts.labeled_0.verdict,
+    borrowed.aborts.labeled_0.verdict.while_0.eq_def,
+    borrowed.aborts.labeled_0.verdict.while_0_step]
+example : borrowed.aborts v 5 = .NoAbort := by
+  run [borrowed.aborts, borrowed.aborts.labeled_0, borrowed.aborts.labeled_0.while_0.eq_def,
+    borrowed.aborts.labeled_0.while_0_step, borrowed.aborts.labeled_0.verdict,
+    borrowed.aborts.labeled_0.verdict.while_0.eq_def,
+    borrowed.aborts.labeled_0.verdict.while_0_step]
+example : find_in_branch.aborts v 9 true = .NoAbort := by
+  run [find_in_branch.aborts, find_in_branch.aborts.labeled_0,
+    find_in_branch.aborts.labeled_0.while_0.eq_def, find_in_branch.aborts.labeled_0.while_0_step,
+    find_in_branch.aborts.labeled_0.verdict, find_in_branch.aborts.labeled_0.verdict.while_0.eq_def,
+    find_in_branch.aborts.labeled_0.verdict.while_0_step]
+"#;
+
+/// What the exits of a labeled block assign. `tail_only` is the silent half:
+/// it generated, and the Lean returned the last local written before the exit
+/// (5) where Move returns `other` (1).
+#[test]
+fn labeled_block_hands_on_what_the_taken_exit_assigned() {
+    generate_and_evaluate(
+        "exits",
+        "m",
+        BLOCK_EXITS_SOURCE,
+        "exits.M",
+        BLOCK_EXITS_EVAL,
+    );
+}
+
+/// Generate the one module, build it as `target` and check `proofs` over it.
+fn generate_and_evaluate(package: &str, module: &str, source: &str, target: &str, proofs: &str) {
+    let _cwd = lock_process_cwd();
+    let temp = TempDir::new().expect("tempdir");
+    let (out, generated) = generate_one_module_package(&temp, package, module, source);
+    generated.unwrap_or_else(|error| panic!("strict render of {package}::{module}: {error:?}"));
+
+    if std::env::var("FOXY_SKIP_LAKE_TEST").is_ok() || which("lake").is_none() {
+        eprintln!("lake unavailable or FOXY_SKIP_LAKE_TEST set; skipping the Lean half");
+        return;
+    }
+    lake_build(&out, target);
+    let check = lean_check(&out, "Evaluation.lean", proofs);
+    assert!(
+        check.status.success(),
+        "concrete evaluation of {target} failed in {}:\n{}",
+        out.display(),
+        lean_transcript(&check),
+    );
+}
+
+/// `return` inside a labeled block leaves the function, which the block's
+/// helper cannot do: here it handed `true` to the code after the block, and
+/// the function returned `!true` where Move returns `true`.
+#[test]
+fn return_inside_a_labeled_block_is_rejected() {
+    let _cwd = lock_process_cwd();
+    let temp = TempDir::new().expect("tempdir");
+    let (_, generated) = generate_one_module_package(
+        &temp,
+        "early",
+        "m",
+        r#"module early::m;
+
+public fun first(x: u64, y: u64): bool {
+    let mut i = 0;
+    let r = 'l: {
+        while (i < 10) {
+            if (i == x) return true;
+            if (i == y) return 'l false;
+            i = i + 1;
+        };
+        true
+    };
+    !r
+}
+
+#[spec(prove, target = early::m::first, ignore_abort)]
+fun first_spec(x: u64, y: u64): bool { first(x, y) }
+"#,
+    );
+    let error = format!(
+        "{:?}",
+        generated.expect_err("the block's helper would carry on")
+    );
+    assert!(
+        error.contains("ReturnInsideLabeledBlock") && error.contains("first"),
+        "unexpected error: {error}"
+    );
+}
+
 const TWO_BREAKS_SOURCE: &str = r#"module twobreaks::m;
 
 public fun two_breaks(n: u64, lim: u64): u64 {

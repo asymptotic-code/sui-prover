@@ -5,17 +5,19 @@
 //!    no helper, and the inner bindings stay typeable for following
 //!    statements.
 //!  - non-inlinable (a nested `ReturnFromBlock` reaches the label) ->
-//!    extracted into a `<parent>.labeled_N` helper, with the escaping
-//!    result temp bound by the replacement `let` so a following copy
-//!    types correctly (the single-pass scope-fold contract).
+//!    extracted into a `<parent>.labeled_N` helper that returns what each
+//!    exit carries, with the names the statement binds kept as they are.
 
 use crate::ir::{
-    Block, BlockTail, Const, Effects, Expr, Function, FunctionKind, Module, Param, Program,
-    Signature, Stmt, Type, VarId,
+    Block, BlockTail, Const, Effects, Expr, Function, FunctionKind, MatchArm, Module, Param,
+    Program, Signature, SpecKind, Stmt, Type, VarId,
 };
 use ethnum::U256;
 
-use crate::stage_07_dejumps::labeled_block_extract;
+use crate::stage_07_dejumps::option_aborts::{
+    ensure_aborts_types, OPTION_NONE_TAG, OPTION_SOME_TAG,
+};
+use crate::stage_07_dejumps::{labeled_block_extract, Stage7Error};
 
 fn lit_u64(n: u64) -> Expr {
     Expr::Const(Const::UInt {
@@ -128,22 +130,24 @@ fn inlinable_block_inner_binding_typeable_for_following_let() {
 }
 
 #[test]
-fn non_inlinable_block_extracts_and_binds_escaping_result() {
-    // A nested `ReturnFromBlock` makes the block non-inlinable. Its
-    // result temp `r` is set on the natural exit and consumed by a
-    // FOLLOWING `let c = r`. Extraction must bind `r` via the helper
-    // call so the copy still resolves (the find-index shape that drove
-    // the single-pass fix).
+fn non_inlinable_block_becomes_a_call_returning_what_each_exit_carries() {
+    // let (r, y) = 'l: { if true { let seen = 5; return 'l (1, x) }; let z = 2; (0, z) };
+    // let c = y; c
+    let carry = |r: u64, y: &str| Expr::Tuple(vec![lit_u64(r), Expr::Var(vid(y))]);
+    let early = Expr::Const(Const::Bool(true));
     let lb_body = Block {
         stmts: vec![
-            // Nested early exit -> non-inlinable.
             Stmt::Eval(Expr::If {
-                cond: Box::new(Expr::Const(Const::Bool(true))),
+                cond: Box::new(early),
                 then_branch: Box::new(Block {
-                    stmts: vec![],
+                    // Bound last before the exit, and none of its business.
+                    stmts: vec![Stmt::Let {
+                        pattern: vec![Some(vid("seen"))],
+                        value: lit_u64(5),
+                    }],
                     tail: BlockTail::ReturnFromBlock {
                         level: 0,
-                        value: Box::new(Expr::Unit),
+                        value: Box::new(carry(1, "x")),
                     },
                 }),
                 else_branch: Box::new(Block {
@@ -151,62 +155,167 @@ fn non_inlinable_block_extracts_and_binds_escaping_result() {
                     tail: BlockTail::Value(Expr::Unit),
                 }),
             }),
-            // Result temp, set on the fall-through path.
             Stmt::Let {
-                pattern: vec![Some(vid("r"))],
-                value: lit_u64(0),
+                pattern: vec![Some(vid("z"))],
+                value: lit_u64(2),
             },
         ],
-        // Shape (b): RFB(0, Unit) natural tail with a preceding result let.
-        tail: BlockTail::ReturnFromBlock {
-            level: 0,
-            value: Box::new(Expr::Unit),
-        },
+        tail: BlockTail::Value(carry(0, "z")),
     };
-    let f_body = Block {
+    let pair = Type::Tuple(vec![Type::UInt(64), Type::UInt(64)]);
+    let bound = vec![Some(vid("r")), Some(vid("y"))];
+    let mut p = one_fn_program(Block {
         stmts: vec![
-            Stmt::Eval(Expr::LabeledBlock {
-                body: Box::new(lb_body),
-                result_ty: Type::Unit,
-            }),
+            Stmt::Let {
+                pattern: bound.clone(),
+                value: Expr::LabeledBlock {
+                    body: Box::new(lb_body),
+                    result_ty: pair.clone(),
+                },
+            },
             Stmt::Let {
                 pattern: vec![Some(vid("c"))],
-                value: Expr::Var(vid("r")),
+                value: Expr::Var(vid("y")),
             },
         ],
         tail: BlockTail::Value(Expr::Var(vid("c"))),
-    };
-    let mut p = one_fn_program(f_body);
+    });
 
     labeled_block_extract::run(&mut p).expect("run");
 
-    // A `f.labeled_N` helper was created.
     let (helper_id, helper) = labeled_helper(&p).expect("labeled helper created");
     assert!(matches!(helper.kind, FunctionKind::Synthetic));
+    assert_eq!(helper.signature.return_type, pair);
+    assert_eq!(helper.body.tail, BlockTail::Value(carry(0, "z")));
+    let Stmt::Eval(Expr::If { then_branch, .. }) = &helper.body.stmts[0] else {
+        panic!("early exit lost its conditional: {:?}", helper.body);
+    };
+    assert_eq!(then_branch.tail, BlockTail::Return(Box::new(carry(1, "x"))));
+    assert_eq!(then_branch.stmts.len(), 1, "the dead let is not the result");
 
     let stmts = &p.functions[&0].body.stmts;
-    // The labeled block is replaced by `let r = f.labeled_N(..)`.
     match &stmts[0] {
-        Stmt::Let { pattern, value } => {
-            assert_eq!(pattern, &vec![Some(vid("r"))]);
-            match value {
-                Expr::Call { fun, .. } => assert_eq!(*fun, helper_id),
-                other => panic!("expected helper Call, got {other:?}"),
-            }
+        Stmt::Let {
+            pattern,
+            value: Expr::Call { fun, args, .. },
+        } => {
+            assert_eq!(pattern, &bound);
+            assert_eq!(*fun, helper_id);
+            assert_eq!(args, &vec![Expr::Var(vid("x"))]);
         }
-        other => panic!("expected `let r = helper(..)`, got {other:?}"),
+        other => panic!("expected `let (r, y) = helper(x)`, got {other:?}"),
     }
-    // The following copy survives and references the now-bound `r`.
-    assert!(
-        matches!(&stmts[1], Stmt::Let { pattern, value }
-            if pattern == &vec![Some(vid("c"))] && matches!(value, Expr::Var(v) if *v == vid("r"))),
-        "expected `let c = r` preserved, got {:?}",
-        stmts[1]
+    assert!(matches!(&stmts[1], Stmt::Let { value: Expr::Var(v), .. } if *v == vid("y")));
+}
+
+fn leave_early(tail: BlockTail) -> Stmt {
+    Stmt::Eval(Expr::If {
+        cond: Box::new(Expr::Const(Const::Bool(true))),
+        then_branch: Box::new(Block {
+            stmts: vec![],
+            tail,
+        }),
+        else_branch: Box::new(Block::just(Expr::Unit)),
+    })
+}
+
+/// `let r = 'l: { <stmts>; <tail> }; r`
+fn block_then_result(stmts: Vec<Stmt>, tail: Expr) -> Block {
+    Block {
+        stmts: vec![Stmt::Let {
+            pattern: vec![Some(vid("r"))],
+            value: Expr::LabeledBlock {
+                body: Box::new(Block {
+                    stmts,
+                    tail: BlockTail::Value(tail),
+                }),
+                result_ty: Type::UInt(64),
+            },
+        }],
+        tail: BlockTail::Value(Expr::Var(vid("r"))),
+    }
+}
+
+#[test]
+fn a_return_out_of_the_function_is_rejected() {
+    // Both exits are a u64, so the helper would typecheck and `f` carry on
+    // with 9 instead of returning it.
+    let mut p = one_fn_program(block_then_result(
+        vec![
+            leave_early(BlockTail::Return(Box::new(lit_u64(9)))),
+            leave_early(BlockTail::ReturnFromBlock {
+                level: 0,
+                value: Box::new(lit_u64(1)),
+            }),
+        ],
+        lit_u64(0),
+    ));
+    assert_eq!(
+        labeled_block_extract::run(&mut p),
+        Err(Stage7Error::ReturnInsideLabeledBlock {
+            function: 0,
+            function_name: "f".to_string(),
+        })
     );
-    assert!(
-        !stmts
-            .iter()
-            .any(|s| matches!(s, Stmt::Eval(Expr::LabeledBlock { .. }))),
-        "no LabeledBlock should remain"
-    );
+}
+
+#[test]
+fn a_callee_abort_at_the_end_of_an_aborts_block_delivers_no_value() {
+    // let r = 'l: { if true { return 'l 1 };
+    //               match check { NoAbort => 0, Aborted c => return Aborted c } }; r
+    let mut p = one_fn_program(Block::just(Expr::Unit));
+    let types = ensure_aborts_types(&mut p);
+    let verdict = types.option_abort_code_type();
+    let aborted = Expr::Pack {
+        struct_id: types.option,
+        type_args: vec![types.abort_code_type()],
+        variant: Some(OPTION_SOME_TAG),
+        fields: vec![Expr::Var(vid("c"))],
+    };
+    let arm = |variant, bindings, tail| MatchArm {
+        variant,
+        bindings,
+        body: Box::new(Block {
+            stmts: vec![],
+            tail,
+        }),
+    };
+    let check = Expr::Match {
+        struct_id: types.option,
+        selector: Box::new(Expr::Var(vid("check"))),
+        cases: vec![
+            arm(OPTION_NONE_TAG, vec![], BlockTail::Value(lit_u64(0))),
+            arm(
+                OPTION_SOME_TAG,
+                vec![vid("c")],
+                BlockTail::Return(Box::new(aborted)),
+            ),
+        ],
+    };
+    let exit = leave_early(BlockTail::ReturnFromBlock {
+        level: 0,
+        value: Box::new(lit_u64(1)),
+    });
+    let f = p.functions.get_mut(&0).unwrap();
+    f.kind = FunctionKind::Spec {
+        kind: SpecKind::Aborts,
+        target: 0,
+    };
+    f.signature.params.push(Param {
+        name: "check".to_string(),
+        var: vid("check"),
+        ty: verdict.clone(),
+    });
+    f.signature.return_type = verdict;
+    f.body = block_then_result(vec![exit], check);
+
+    labeled_block_extract::run(&mut p).expect("run");
+
+    let (_, helper) = labeled_helper(&p).expect("labeled helper created");
+    assert_eq!(helper.signature.return_type, Type::UInt(64));
+    let BlockTail::Value(Expr::Match { cases, .. }) = &helper.body.tail else {
+        panic!("the block ends in the check: {:?}", helper.body);
+    };
+    assert_eq!(cases[0].body.tail, BlockTail::Value(lit_u64(0)));
+    assert!(matches!(cases[1].body.tail, BlockTail::Abort { .. }));
 }

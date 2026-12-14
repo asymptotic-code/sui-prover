@@ -1624,37 +1624,34 @@ fn nested_loop_helpers_agree_with_enclosing_loop_return_type() {
 fn predicate_companions_retain_labeled_block_results() {
     for guarded in [false, true] {
         let result = VarId::from("found");
-        let binding = |value| Stmt::Let {
+        let bool_lit = |value| Expr::Const(crate::ir::Const::Bool(value));
+        let labeled = Stmt::Let {
             pattern: vec![Some(result.clone())],
-            value: Expr::Const(crate::ir::Const::Bool(value)),
-        };
-        let labeled = Stmt::Eval(Expr::LabeledBlock {
-            result_ty: Type::Unit,
-            body: Box::new(Block {
-                stmts: vec![
-                    Stmt::Eval(Expr::If {
+            value: Expr::LabeledBlock {
+                result_ty: Type::Bool,
+                body: Box::new(Block {
+                    stmts: vec![Stmt::Eval(Expr::If {
                         cond: Box::new(Expr::BinOp {
                             op: crate::ir::BinOp::Eq,
                             lhs: Box::new(Expr::Var(VarId::from("x"))),
                             rhs: Box::new(lit_u64(7)),
                         }),
                         then_branch: Box::new(Block {
-                            stmts: vec![binding(true)],
+                            stmts: vec![],
                             tail: BlockTail::ReturnFromBlock {
                                 level: 0,
-                                value: Box::new(Expr::Unit),
+                                value: Box::new(bool_lit(true)),
                             },
                         }),
                         else_branch: Box::new(Block {
                             stmts: vec![],
                             tail: BlockTail::Value(Expr::Unit),
                         }),
-                    }),
-                    binding(false),
-                ],
-                tail: BlockTail::Value(Expr::Unit),
-            }),
-        });
+                    })],
+                    tail: BlockTail::Value(bool_lit(false)),
+                }),
+            },
+        };
         let mut stmts = vec![labeled];
         for fun in [97, 98, 99] {
             stmts.push(Stmt::Eval(Expr::Call {

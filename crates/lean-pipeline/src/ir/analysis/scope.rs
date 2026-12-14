@@ -598,14 +598,12 @@ impl<V: TypedScopeVisitor> TypedWalker<'_, V> {
                 self.scope = snapshot;
                 Ok(())
             }
-            // Pre-stage-7 a labeled block sits in eval/sequencing position
-            // and its result binding ESCAPES to the enclosing scope (stage 7
-            // later extracts it into a helper and rebinds `let r = helper(..)`).
-            // Walk it OPEN so that binding persists -- otherwise a later use of
-            // it (`ika_system::authorize_upgrade`'s `$t3`) is seen free and
-            // `type_of` fails with `UnboundVar`, which made stage 10
-            // (bounded-nat) skip the function and leave raw `UInt` arithmetic
-            // un-lowered. Mirrors the While-header open-walk and `ir::validate`.
+            // Before stage 5 a labeled block is a statement whose bindings
+            // ESCAPE to the enclosing scope: the code after it reads
+            // `ika_system::authorize_upgrade`'s `$t3`. Walk it OPEN so they
+            // persist. From stage 5 on the surrounding `Stmt::Let` binds what
+            // the block hands on, and its names are its own. Mirrors the
+            // While-header open-walk and `ir::validate`.
             Expr::LabeledBlock { body, .. } => self.walk_block_open(body),
         }
     }
