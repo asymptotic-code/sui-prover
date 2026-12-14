@@ -6,8 +6,8 @@ use crate::ir::analysis::type_of::bind_pattern;
 use crate::ir::analysis::{substitute_type_params, type_of};
 use crate::ir::visit::{walk_expr_default, Visitor};
 use crate::ir::{
-    BitOp, Block, BlockTail, Expr, FunId, Function, FunctionKind, MatchArm, Program, QuantDomain,
-    Stmt, StructId, Type, VarId,
+    BitOp, Block, BlockTail, Expr, FunId, Function, FunctionKind, MatchArm, Param, Program,
+    QuantDomain, Stmt, StructId, Type, VarId,
 };
 
 use super::common::{
@@ -712,6 +712,12 @@ impl Checker<'_> {
             return Err(WorldFlowError::StaleToken);
         }
         if !has_channel {
+            let mut state = state;
+            if mode == Mode::Executable
+                && step_hands_on_world(&return_type, self.program, self.world_id)
+            {
+                state.current = self.fresh_token();
+            }
             let flow = loop_step_flow(
                 &return_type,
                 signature,
@@ -1370,12 +1376,16 @@ impl Checker<'_> {
         state: &FlowState,
         value: &ValueFlow,
     ) -> Result<(), WorldFlowError> {
-        if result_carries_current(
-            &self.function.signature.return_type,
-            value,
-            self.world_id,
-            state.current,
-        ) {
+        let return_type = &self.function.signature.return_type;
+        if result_carries_current(return_type, value, self.world_id, state.current)
+            && step_carries_current(
+                return_type,
+                value,
+                self.program,
+                self.world_id,
+                state.current,
+            )
+        {
             Ok(())
         } else {
             Err(WorldFlowError::StaleToken)
@@ -1409,22 +1419,27 @@ fn loop_step_flow(
 ) -> Option<ValueFlow> {
     let (struct_id, type_args, structure) = loop_step_struct(return_type, program)?;
     let variants = structure.variants.as_ref()?;
+    let world_fields = step_world_fields(structure, world_id);
     let variants = variants
         .iter()
         .map(|variant| {
+            let world_field = world_fields.as_ref().map(|fields| fields[&variant.tag]);
             let fields = variant
                 .fields
                 .iter()
-                .map(|field| {
+                .enumerate()
+                .map(|(index, field)| {
+                    let ty = substitute_type_params(&field.field_type, type_args);
+                    if world_field == Some(index) {
+                        let slot = direct_world_positions(&ty, world_id)[0];
+                        return flow_with_world_token(&ty, slot, Some(current));
+                    }
                     signature
                         .params
                         .iter()
                         .position(|param| param.var.as_ref() == field.name)
                         .and_then(|index| arg_flows.get(index).cloned())
-                        .unwrap_or_else(|| {
-                            let ty = substitute_type_params(&field.field_type, type_args);
-                            unknown_for_type(&ty, world_id)
-                        })
+                        .unwrap_or_else(|| unknown_for_type(&ty, world_id))
                 })
                 .collect();
             (
@@ -1458,6 +1473,79 @@ fn loop_step_struct<'a>(
     let structure = program.structs.get(struct_id)?;
     crate::stage_07_dejumps::aborts_defunctionalize::is_loop_step_struct(structure)
         .then_some((*struct_id, type_args, structure))
+}
+
+/// Per variant of a loop step, the field holding the World the step leaves
+/// behind: the next iteration's World in `cont`, the loop's result in `done`.
+/// `None` when `done` hands no World back, as in a loop computing a verdict.
+fn step_world_fields(
+    structure: &crate::ir::Struct,
+    world_id: StructId,
+) -> Option<BTreeMap<usize, usize>> {
+    structure
+        .variants
+        .as_ref()?
+        .iter()
+        .map(|variant| {
+            let params: Vec<Param> = variant
+                .fields
+                .iter()
+                .map(|field| Param {
+                    name: field.name.clone(),
+                    var: field.name.as_str().into(),
+                    ty: field.field_type.clone(),
+                })
+                .collect();
+            let field = lifecycle_world_position(&params, world_id).or_else(|| {
+                params
+                    .iter()
+                    .position(|param| direct_world_positions(&param.ty, world_id).len() == 1)
+            })?;
+            Some((variant.tag, field))
+        })
+        .collect()
+}
+
+fn step_hands_on_world(return_type: &Type, program: &Program, world_id: StructId) -> bool {
+    loop_step_struct(return_type, program)
+        .is_some_and(|(_, _, structure)| step_world_fields(structure, world_id).is_some())
+}
+
+/// A step that hands World on must do so in whichever variant it returns, and
+/// with the version current where it built that variant.
+fn step_carries_current(
+    return_type: &Type,
+    value: &ValueFlow,
+    program: &Program,
+    world_id: StructId,
+    current: Token,
+) -> bool {
+    let Some((struct_id, _, structure)) = loop_step_struct(return_type, program) else {
+        return true;
+    };
+    let Some(world_fields) = step_world_fields(structure, world_id) else {
+        return true;
+    };
+    let ValueFlow::Enum {
+        struct_id: actual,
+        base,
+        variants,
+    } = value
+    else {
+        return false;
+    };
+    *actual == struct_id
+        && *base == current
+        && variants.iter().all(|(tag, flow)| {
+            let index = world_fields[tag];
+            structure
+                .variant_by_tag(*tag)
+                .and_then(|variant| variant.fields.get(index))
+                .zip(flow.fields.get(index))
+                .is_some_and(|(field, value)| {
+                    result_carries_current(&field.field_type, value, world_id, flow.current)
+                })
+        })
 }
 
 fn unknown_for_expr(
