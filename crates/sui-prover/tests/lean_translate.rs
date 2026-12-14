@@ -3725,6 +3725,59 @@ fn deny_list_reads_lake_build() {
     );
 }
 
+/// 250 plain types and a generic one, more than Lean has tags for constructors
+/// that carry fields. `TyCode` must still compile with the generic one in it.
+#[test]
+fn more_plain_types_than_constructor_tags_lake_builds() {
+    let _cwd = lock_process_cwd();
+    let temp = TempDir::new().expect("tempdir");
+    let structs: String = (0..250)
+        .map(|i| format!("public struct S{i} {{}}\n"))
+        .collect();
+    let calls: String = (0..250)
+        .map(|i| format!("    let x = keep<Wrap<S{i}>>(x);\n"))
+        .collect();
+    let source = format!(
+        r#"module xmany::types;
+
+{structs}
+public struct Wrap<phantom T> {{}}
+
+public fun keep<T>(x: u64): u64 {{ x }}
+
+public fun keep_all(x: u64): u64 {{
+{calls}    x
+}}
+
+#[spec(prove, target = xmany::types::keep_all)]
+fun keep_all_spec(x: u64): u64 {{
+    keep_all(x)
+}}
+"#
+    );
+    let (out, result) = generate_one_module_package(&temp, "xmany", "types", &source);
+    result.expect("generate a package with 250 plain types");
+
+    if std::env::var("FOXY_SKIP_LAKE_TEST").is_ok() || which("lake").is_none() {
+        eprintln!("lake unavailable or FOXY_SKIP_LAKE_TEST set; skipping the Lean half");
+        return;
+    }
+    lake_build(&out, "Generated.TyCodeInterp");
+    let check = lean_check(
+        &out,
+        "ManyTypesCheck.lean",
+        "import xmany.Types_Types\nimport Generated.TyCodeInterp\n\
+         #eval TyCode.typeName (HasCode.code (U := TyCode) (T := xmany.Types.Wrap xmany.Types.S249))\n",
+    );
+    let transcript = lean_transcript(&check);
+    assert!(
+        check.status.success()
+            && transcript.contains("::types::Wrap<")
+            && transcript.contains("::types::S249>"),
+        "{transcript}"
+    );
+}
+
 /// blast `vault::treasury_cap_mut` shape: a `&mut` dynamic field keyed by a
 /// phantom-generic key struct (`CounterKey<T>`), borrowed in one generic
 /// function and mutated + written back in its caller.
