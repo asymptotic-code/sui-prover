@@ -1,39 +1,38 @@
 //! Phase 3a-pre: extract `Expr::LabeledBlock` into helper functions.
 //!
-//! For each `Stmt::Eval(Expr::LabeledBlock { body, .. })` found in any
-//! source-function body (skipping helpers), this pass:
+//! Stage 5 made every exit of a labeled block, early
+//! (`ReturnFromBlock`) or natural, carry what the block hands on, and bound it
+//! with the `Stmt::Let` around the block. So for each labeled block this pass:
 //!
-//! 1. Identifies the **result temp** = the last `Stmt::Let { pattern:
-//!    [Some(t)], value: V }` immediately before the body's natural-tail
-//!    `Value(Unit)`. Removes that stmt; sets the tail to `Value(V)`.
-//! 2. Rewrites each inner `BlockTail::ReturnFromBlock { level: 0,
-//!    value: V_in }`: if `V_in` is `Unit` AND the preceding stmt is a
-//!    `Stmt::Let { value: V_let }`, drops the stmt and emits
-//!    `BlockTail::Return(V_let)` (so the helper's exit carries the
-//!    actual labeled-return value). If `V_in` is non-Unit, just emits
-//!    `BlockTail::Return(V_in)`.
-//! 3. Allocates a new helper function (`<parent>.labeled_<N>`) whose
-//!    signature takes the body's free vars as params and returns
-//!    `result_ty` (the type of `V` from step 1).
-//! 4. Replaces the original `Stmt::Eval(LabeledBlock)` with
-//!    `Stmt::Let { pattern: [Some(result_temp)], value: Call(helper_id,
-//!    free_var_args) }`.
+//! 1. Rewrites each `ReturnFromBlock { level: 0, value }` to `Return(value)`.
+//! 2. Allocates a helper function (`<parent>.labeled_<N>`) that takes the
+//!    body's free vars as params and returns the block's `result_ty`.
+//! 3. Replaces the block with a call to the helper. The surrounding statement
+//!    stays as it is.
+//!
+//! A `return` inside such a helper leaves the helper, not the function. Only
+//! the block the function's result is ([`tail_block`]) may hold one; any other
+//! function that does is rendered as unmodelled, and the rest of the package
+//! translates as usual.
 //!
 //! Runs BEFORE `loop_extract` so any `Expr::While` inside a
 //! LabeledBlock body lands inside the helper, where `loop_extract`
 //! then extracts it normally (with the helper's return type now being
-//! the result temp's type, not `Unit`).
+//! the block's, not the parent's).
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::option_aborts::{ensure_aborts_types, AbortsTypeIds, OPTION_SOME_TAG};
 use super::Stage7Error;
 use crate::ir::analysis::free_vars::free_vars;
 use crate::ir::analysis::type_of::type_of;
+use crate::ir::builder::tuple_or_single;
 use crate::ir::expr::{Block, BlockTail, Expr, Stmt};
 use crate::ir::function::{
-    AbortBit, DetBit, Effects, Function, FunctionKind, MutLevel, Param, Signature,
+    AbortBit, DetBit, Effects, Function, FunctionKind, MutLevel, Param, Signature, SpecKind,
 };
 use crate::ir::ty::{Const, Type};
+use crate::ir::visit::{walk_expr_default, walk_tail_default, Visitor};
 use crate::ir::{FunId, ModId, Program, VarId};
 
 struct ExtractCtx<'p> {
@@ -42,6 +41,8 @@ struct ExtractCtx<'p> {
     parent_module: ModId,
     parent_name: String,
     parent_type_params: Vec<String>,
+    /// The abort-verdict types, when the parent is an `.aborts` companion.
+    verdict: Option<AbortsTypeIds>,
     next_fid: FunId,
     slot_counters: BTreeMap<FunId, u32>,
 }
@@ -52,19 +53,14 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
     // share the FunId space; maxing over functions alone could collide
     // with one and overwrite its decl. Every other helper-allocating
     // pass uses the shared function-id namespace; this one must too.
+    leave_unmodelled_what_returns_through_a_helper(program);
     let mut next_fid: FunId = program.next_function_id();
     let mut slot_counters: BTreeMap<FunId, u32> = BTreeMap::new();
 
     let fids: Vec<FunId> = program.functions.keys().copied().collect();
     for fid in fids {
         let kind = program.functions[&fid].kind.clone();
-        // Process Spec/.aborts companions too. After aborts_variant's
-        // RFB-preserve fix, the .aborts labeled_block body's NoAbort
-        // arm has `tail: ReturnFromBlock { level: 0, value: Unit }`
-        // (instead of `Return(pack NoAbort)`), with the `let $t = V`
-        // bound inside the NoAbort arm body. Step 1's
-        // `.aborts`-shape branch identifies the result temp from
-        // that arm.
+        // Spec and `.aborts` companions carry labeled blocks of their own.
         if matches!(
             kind,
             FunctionKind::LoopBody { .. } | FunctionKind::LoopAfter { .. }
@@ -88,12 +84,21 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
                 tail: BlockTail::Value(Expr::Unit),
             },
         );
+        let verdict = matches!(
+            kind,
+            FunctionKind::Spec {
+                kind: SpecKind::Aborts,
+                ..
+            }
+        )
+        .then(|| ensure_aborts_types(program));
         let mut ctx = ExtractCtx {
             program,
             parent_fid: fid,
             parent_module,
             parent_name,
             parent_type_params,
+            verdict,
             next_fid,
             slot_counters,
         };
@@ -105,14 +110,124 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
     Ok(())
 }
 
+/// Render as unmodelled every function with a `return` that would leave a
+/// helper only, with the body of a stub (`lift_function_stub`), and its
+/// `.aborts` companion with the verdict that body has.
+fn leave_unmodelled_what_returns_through_a_helper(program: &mut Program) {
+    let stray: Vec<FunId> = program
+        .functions
+        .iter()
+        .filter(|(_, f)| {
+            !matches!(
+                f.kind,
+                FunctionKind::LoopBody { .. }
+                    | FunctionKind::LoopAfter { .. }
+                    | FunctionKind::Spec {
+                        kind: SpecKind::Aborts,
+                        ..
+                    }
+            ) && returns_through_a_helper(&f.body)
+        })
+        .map(|(fid, _)| *fid)
+        .collect();
+    let code = || {
+        Expr::Const(Const::UInt {
+            bits: 64,
+            value: ethnum::U256::ZERO,
+        })
+    };
+    for fid in stray {
+        eprintln!(
+            "lean: `{}` returns from inside a labeled block -- rendered as unmodelled",
+            program.functions[&fid].name
+        );
+        program.functions.get_mut(&fid).unwrap().body = Block {
+            stmts: Vec::new(),
+            tail: BlockTail::Abort {
+                code: Box::new(code()),
+            },
+        };
+        let companions: Vec<FunId> = program
+            .functions
+            .iter()
+            .filter(|(_, f)| {
+                matches!(
+                    f.kind,
+                    FunctionKind::Spec { kind: SpecKind::Aborts, target } if target == fid
+                )
+            })
+            .map(|(companion, _)| *companion)
+            .collect();
+        for companion in companions {
+            let aborted = ensure_aborts_types(program).make_some(code());
+            program.functions.get_mut(&companion).unwrap().body = Block::just(aborted);
+        }
+        program.unmodelled_functions.insert(fid);
+    }
+}
+
+/// Whether a `return` sits in a labeled block that becomes a helper, other
+/// than the function's [`tail_block`]. Read before inner blocks are extracted,
+/// a block can look like a helper that `lower_labeled_block` then inlines,
+/// never the other way round.
+fn returns_through_a_helper(body: &Block) -> bool {
+    struct Find {
+        tail_block: Option<*const Block>,
+        found: bool,
+    }
+    impl Visitor for Find {
+        fn visit_expr(&mut self, e: &Expr) {
+            if let Expr::LabeledBlock { body, .. } = e {
+                let tail = self.tail_block == Some(&**body as *const Block);
+                self.found |= !tail && becomes_a_helper(body) && returns_from_function(body);
+            }
+            walk_expr_default(self, e);
+        }
+    }
+    let mut find = Find {
+        tail_block: tail_block(body).map(|b| b as *const Block),
+        found: false,
+    };
+    find.visit_block(body);
+    find.found
+}
+
+/// The labeled block that is the function's last statement, when the function
+/// returns exactly what the block hands on. Its helper's `return` is the
+/// function's.
+fn tail_block(body: &Block) -> Option<&Block> {
+    let (handed_on, block) = match body.stmts.last()? {
+        Stmt::Let {
+            pattern,
+            value: Expr::LabeledBlock { body, .. },
+        } => (
+            pattern
+                .iter()
+                .map(|v| v.clone().map(Expr::Var))
+                .collect::<Option<Vec<_>>>()?,
+            body,
+        ),
+        Stmt::Eval(Expr::LabeledBlock { body, .. }) => (Vec::new(), body),
+        _ => return None,
+    };
+    let result = match &body.tail {
+        BlockTail::Value(result) => result,
+        BlockTail::Return(result) => result.as_ref(),
+        _ => return None,
+    };
+    let handed_on = match handed_on.len() {
+        0 => Expr::Unit,
+        _ => tuple_or_single(handed_on),
+    };
+    (*result == handed_on).then_some(block.as_ref())
+}
+
 /// Extend `scope` with a `Stmt::Let`'s binding(s). `len()==1` binds the
 /// slot to the value's type; a tuple pattern binds each slot to its
 /// COMPONENT type (a `&mut`-augmented call returns `(orig, threaded_refs..)`,
 /// and without per-slot typing a captured first slot is mistyped as the
-/// whole tuple -- cetus-dlmm `reward_settle`'s `any!` loop). A `type_of`
-/// failure falls back to `Type::Unit` (the base validator owns the
-/// malformedness). Shared by `process_block`'s stmt walk and the
-/// `While`-header scope fold so they stay in lockstep.
+/// whole tuple, as in an `any!` loop). Shared by `process_block`'s stmt walk
+/// and the `While`-header scope fold so they stay in lockstep.
 fn extend_scope_with_let(
     scope: &mut BTreeMap<VarId, Type>,
     pattern: &[Option<VarId>],
@@ -120,16 +235,9 @@ fn extend_scope_with_let(
     program: &Program,
     parent_name: &str,
 ) {
-    // `process_block` extracts each top-level labeled block INLINE as it
-    // walks the spine, so a find-index block's escaping result temp is
-    // already bound by `let $tR = <parent>.labeled_N(..)` before the
-    // following `let $tC = $tR` copy is typed (this used to be a forward
-    // reference -- ika `system_inner::authorize_upgrade` -- and forced a
-    // Unit fallback). Every let value is therefore typeable against the
-    // scope built so far; a `type_of` failure now signals real
-    // malformedness, so assert rather than silently fall back. The
-    // enclosing function name is in the message because the usual
-    // culprit is a malformed `ReadRef` over a value type reaching here
+    // Every let value is typeable against the scope built so far, so a
+    // `type_of` failure signals real malformedness. The enclosing
+    // function name is in the message because the usual culprit is a malformed `ReadRef` over a value type reaching here
     // from an upstream stage (see the `NormalizeMode::Early` guard).
     let value_ty = type_of(value, scope, program).unwrap_or_else(|e| {
         panic!(
@@ -154,113 +262,70 @@ fn process_block(
     ctx: &mut ExtractCtx,
     mut scope: BTreeMap<VarId, Type>,
 ) -> Result<(), Stage7Error> {
-    // Single forward pass: build `scope` from the spine, recurse into
-    // nested constructs (so inner LabeledBlocks extract first), and
-    // convert each top-level `Stmt::Eval(LabeledBlock)` inline. Doing
-    // the extraction inline -- rather than in a separate second pass --
-    // means a find-index block's escaping result temp `$tR` is bound by
-    // `let $tR = <parent>.labeled_N(..)` BEFORE a following `let $tC =
-    // $tR` copy is typed, so the copy types against the helper's real
-    // return type instead of falling back to Unit.
-    let mut taken = std::mem::take(&mut b.stmts);
-    let n = taken.len();
-    let mut new_stmts: Vec<Stmt> = Vec::with_capacity(n);
-    for i in 0..n {
-        let mut s = std::mem::replace(&mut taken[i], Stmt::Eval(Expr::Unit));
+    // Single forward pass: build `scope` from the spine, recurse into nested
+    // constructs (so inner LabeledBlocks extract first), and replace each
+    // labeled block on the spine by a call before the next statement is typed.
+    let mut new_stmts: Vec<Stmt> = Vec::with_capacity(b.stmts.len());
+    for mut s in std::mem::take(&mut b.stmts) {
         process_stmt(&mut s, ctx, &scope)?;
+        let first_new = new_stmts.len();
         match s {
-            Stmt::Eval(Expr::LabeledBlock {
-                body: lb_body,
-                result_ty: _,
-            }) => {
-                if labeled_block_is_inlinable(&lb_body) {
-                    // Degenerate labeled block: its only exit is the
-                    // trailing tail, so it is a plain statement
-                    // sequence. Inline it -- its inner `Stmt::Let`s
-                    // bind function-level temps that later code (the
-                    // following loop / return) consumes. Extracting
-                    // it into a helper would drop every live-out
-                    // binding except the single result temp.
-                    let Block {
-                        stmts: inner_stmts,
-                        tail: inner_tail,
-                    } = *lb_body;
-                    // Inlining hoists these lets onto the function spine,
-                    // so fold each into `scope` as it lands -- later
-                    // inner lets AND following statements (`let c = y`)
-                    // must see the bindings, exactly as if they had been
-                    // written at this level. Without this a following
-                    // copy of an inlined temp fails to type.
-                    for st in inner_stmts {
-                        if let Stmt::Let { pattern, value } = &st {
-                            extend_scope_with_let(
-                                &mut scope,
-                                pattern,
-                                value,
-                                ctx.program,
-                                &ctx.parent_name,
-                            );
-                        }
-                        new_stmts.push(st);
-                    }
-                    // The labeled block is in statement (Eval)
-                    // position, so its value is discarded. Preserve
-                    // any side-effecting non-Unit tail as an Eval;
-                    // drop a Unit tail outright.
-                    let tail_val: Option<Expr> = match inner_tail {
-                        BlockTail::Value(e) => Some(e),
-                        BlockTail::ReturnFromBlock { value, .. } => Some(*value),
-                        _ => None,
-                    };
-                    if let Some(e) = tail_val {
-                        if !matches!(e, Expr::Unit) {
-                            new_stmts.push(Stmt::Eval(e));
-                        }
-                    }
-                } else {
-                    // Live-out vars: referenced in the statements that
-                    // FOLLOW this labeled block (plus the block tail)
-                    // but NOT in the outer scope -- so they are bound
-                    // inside the labeled block and escape it.
-                    // Extracting the block into a helper would drop
-                    // them (helper locals don't escape); we thread
-                    // them out as extra helper return-tuple elements.
-                    let suffix = Block {
-                        stmts: taken[i + 1..].to_vec(),
-                        tail: b.tail.clone(),
-                    };
-                    let mut lb_binds: BTreeSet<VarId> = BTreeSet::new();
-                    collect_block_binds(&lb_body, &mut lb_binds);
-                    let live_out: Vec<VarId> = free_vars(&suffix)
-                        .into_iter()
-                        .filter(|v| !scope.contains_key(v) && lb_binds.contains(v))
-                        .collect();
-                    let stmt = extract_one(*lb_body, ctx, &scope, &live_out)?;
-                    // Bind the extracted result temp(s) so a following
-                    // copy (`let $tC = $tR`) types against the helper's
-                    // real return type rather than the old Unit fallback.
-                    if let Stmt::Let { pattern, value } = &stmt {
-                        extend_scope_with_let(
-                            &mut scope,
-                            pattern,
-                            value,
-                            ctx.program,
-                            &ctx.parent_name,
-                        );
-                    }
-                    new_stmts.push(stmt);
-                }
-            }
-            Stmt::Let { pattern, value } => {
-                extend_scope_with_let(&mut scope, &pattern, &value, ctx.program, &ctx.parent_name);
+            Stmt::Let {
+                pattern,
+                value: Expr::LabeledBlock { body, result_ty },
+            } => {
+                let value = lower_labeled_block(*body, result_ty, &mut new_stmts, ctx, &scope)?;
                 new_stmts.push(Stmt::Let { pattern, value });
             }
+            Stmt::Eval(Expr::LabeledBlock { body, result_ty }) => {
+                let value = lower_labeled_block(*body, result_ty, &mut new_stmts, ctx, &scope)?;
+                if !matches!(value, Expr::Unit) {
+                    new_stmts.push(Stmt::Eval(value));
+                }
+            }
             other => new_stmts.push(other),
+        }
+        for new in &new_stmts[first_new..] {
+            if let Stmt::Let { pattern, value } = new {
+                extend_scope_with_let(&mut scope, pattern, value, ctx.program, &ctx.parent_name);
+            }
         }
     }
     process_tail(&mut b.tail, ctx, &scope)?;
     b.stmts = new_stmts;
     Ok(())
+}
+
+/// The value of a labeled block. One whose only exit is its own tail is a
+/// plain statement sequence: its statements move to `stmts`, in front of the
+/// value. Any other becomes a helper function, and its value a call.
+fn lower_labeled_block(
+    body: Block,
+    result_ty: Type,
+    stmts: &mut Vec<Stmt>,
+    ctx: &mut ExtractCtx,
+    scope: &BTreeMap<VarId, Type>,
+) -> Result<Expr, Stage7Error> {
+    if becomes_a_helper(&body) {
+        return extract_one(body, result_ty, ctx, scope);
+    }
+    let value = match body.tail {
+        BlockTail::Value(value) => value,
+        BlockTail::ReturnFromBlock { level: 0, value } => *value,
+        _ => unreachable!("a block with another tail becomes a helper"),
+    };
+    stmts.extend(body.stmts);
+    Ok(value)
+}
+
+/// Whether a block leaves other than through its own tail.
+fn becomes_a_helper(body: &Block) -> bool {
+    body.stmts.iter().any(stmt_contains_rfb)
+        || tail_contains_nested_rfb(&body.tail)
+        || !matches!(
+            body.tail,
+            BlockTail::Value(_) | BlockTail::ReturnFromBlock { level: 0, .. }
+        )
 }
 
 fn process_stmt(
@@ -386,10 +451,7 @@ fn process_expr(
 }
 
 /// True if any `BlockTail::ReturnFromBlock` appears anywhere in `b`,
-/// including its own tail and every nested block. Used to decide
-/// whether a top-level `Stmt::Eval(LabeledBlock)` is "degenerate"
-/// (its only exit is the trailing tail) and can be inlined rather
-/// than extracted into a helper.
+/// including its own tail and every nested block.
 fn block_contains_rfb(b: &Block) -> bool {
     b.stmts.iter().any(stmt_contains_rfb) || tail_contains_rfb_full(&b.tail)
 }
@@ -496,431 +558,18 @@ fn expr_contains_rfb(e: &Expr) -> bool {
     }
 }
 
-/// A labeled block is "degenerate" (inlinable) when its only exit is
-/// the trailing tail -- i.e. no early `ReturnFromBlock` reaches it
-/// from nested control flow. Such a block is a plain statement
-/// sequence whose inner `Stmt::Let`s bind function-level temps that
-/// later code (loops, returns) consumes; extracting it into a helper
-/// would drop those live-out bindings. Inlining preserves them.
-fn labeled_block_is_inlinable(body: &Block) -> bool {
-    !body.stmts.iter().any(stmt_contains_rfb) && !tail_contains_nested_rfb(&body.tail)
-}
-
-/// Replace the value at every function-exit `BlockTail::Return` in
-/// `b` (recursing through If/Match arms, labeled blocks, and loop
-/// bodies) with `val`. Used to make an extracted labeled-block helper
-/// return its live-out values instead of its (discarded) result: the
-/// labeled block binds vars used after it, but extraction would
-/// otherwise drop them. Every exit is a `Return` after
-/// `rewrite_returns_in_block`, and the live-out vars are bound before
-/// all exits, so substituting the tuple at each Return is well-formed.
-/// Collect every variable BOUND inside block `b` (Let patterns,
-/// match-arm bindings, While iter-local binders), recursing through
-/// nested blocks. Used to restrict a labeled block's live-out set to
-/// vars it actually binds (free_vars of the suffix can leak vars
-/// bound inside a following loop).
-fn collect_block_binds(b: &Block, out: &mut BTreeSet<VarId>) {
-    for s in &b.stmts {
-        match s {
-            Stmt::Let { pattern, value } => {
-                for p in pattern.iter().flatten() {
-                    out.insert(p.clone());
-                }
-                collect_expr_binds(value, out);
-            }
-            Stmt::Eval(e) => collect_expr_binds(e, out),
-        }
-    }
-    match &b.tail {
-        BlockTail::Value(e) => collect_expr_binds(e, out),
-        BlockTail::Return(e)
-        | BlockTail::Break { value: e, .. }
-        | BlockTail::Continue { value: e, .. }
-        | BlockTail::Abort { code: e }
-        | BlockTail::ReturnFromBlock { value: e, .. } => collect_expr_binds(e, out),
-    }
-}
-
-fn collect_expr_binds(e: &Expr, out: &mut BTreeSet<VarId>) {
-    match e {
-        Expr::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            collect_block_binds(then_branch, out);
-            collect_block_binds(else_branch, out);
-        }
-        Expr::Match { cases, .. } => {
-            for arm in cases.iter() {
-                for b in arm.bindings.iter() {
-                    out.insert(b.clone());
-                }
-                collect_block_binds(&arm.body, out);
-            }
-        }
-        Expr::LabeledBlock { body, .. } => collect_block_binds(body, out),
-        Expr::While {
-            header,
-            body,
-            iter_locals,
-            ..
-        } => {
-            for (binder, _) in iter_locals.iter() {
-                out.insert(binder.clone());
-            }
-            collect_block_binds(header, out);
-            collect_block_binds(body, out);
-        }
-        _ => {}
-    }
-}
-
-fn replace_return_values(b: &mut Block, val: &Expr) {
-    for s in b.stmts.iter_mut() {
-        match s {
-            Stmt::Let { value, .. } | Stmt::Eval(value) => {
-                replace_return_values_in_expr(value, val)
-            }
-        }
-    }
-    match &mut b.tail {
-        BlockTail::Return(v) => **v = val.clone(),
-        BlockTail::Value(e) => replace_return_values_in_expr(e, val),
-        _ => {}
-    }
-}
-
-fn replace_return_values_in_expr(e: &mut Expr, val: &Expr) {
-    match e {
-        Expr::If {
-            then_branch,
-            else_branch,
-            ..
-        } => {
-            replace_return_values(then_branch, val);
-            replace_return_values(else_branch, val);
-        }
-        Expr::Match { cases, .. } => {
-            for arm in cases.iter_mut() {
-                replace_return_values(&mut arm.body, val);
-            }
-        }
-        Expr::LabeledBlock { body, .. } => replace_return_values(body, val),
-        Expr::While { header, body, .. } => {
-            replace_return_values(header, val);
-            replace_return_values(body, val);
-        }
-        _ => {}
-    }
-}
-
 fn extract_one(
     mut body: Block,
+    result_ty: Type,
     ctx: &mut ExtractCtx,
     scope: &BTreeMap<VarId, Type>,
-    live_out: &[VarId],
-) -> Result<Stmt, Stage7Error> {
-    // 1. Identify the result temp.
-    //
-    // Two shapes accepted:
-    //   (a) natural-tail `Value(Unit)` with preceding `Stmt::Let{[Some(t)], V}`
-    //       -- the legacy shape produced when the labeled body falls
-    //       through (no explicit ReturnFromBlock at the natural exit).
-    //   (b) natural-tail `ReturnFromBlock{level:0, value:Unit}` with
-    //       preceding `Stmt::Let{[Some(t)], V}` -- the shape
-    //       label_analysis produces for find_index!-style macros where
-    //       every body path exits via return_from_block (the loop's
-    //       "not found" arm sets the result temp then explicitly
-    //       returns from the labeled block).
-    //
-    // In both cases we pop the trailing let, register `t` as the
-    // result temp, and inline its value `V` into the tail so the
-    // helper carries it out.
-    let result_temp: Option<VarId>;
-    let result_ty: Type;
-    {
-        let tail_is_value_unit = matches!(&body.tail, BlockTail::Value(Expr::Unit));
-        let tail_is_rfb_level_0_unit = matches!(
-            &body.tail,
-            BlockTail::ReturnFromBlock { level: 0, value: v } if matches!(v.as_ref(), Expr::Unit)
-        );
-        let last_is_let = body
-            .stmts
-            .last()
-            .map(|s| matches!(s, Stmt::Let { pattern, .. } if pattern.len() == 1 && pattern[0].is_some()))
-            .unwrap_or(false);
-
-        // .aborts pattern: tail is `Value(Match { ... })` where the
-        // NoAbort arm body has `Let { [Some($t)], V }; tail RFB(0, Unit)`.
-        // Mirrors the source `[..., let $t = V] + RFB(0, Unit)` shape
-        // but nested inside a Match introduced by aborts_variant's
-        // callee-abort splice. The result temp is in the NoAbort arm.
-        //
-        // Detection requires extracting it via a mutable borrow, so we
-        // collect the temp + ty up front (immutable scan) and apply the
-        // mutation in a separate scope.
-        //
-        // Note: this branch is checked independently of `last_is_let`
-        // and `tail_is_value_unit/rfb` -- the .aborts shape has a
-        // trailing `let __c_N = .aborts(...)` stmt (so `last_is_let`
-        // is also true) but its tail is a Value(Match), not the
-        // Value(Unit)/RFB shape the source-pattern branch matches.
-        let aborts_match_info: Option<(VarId, Type)> = if !tail_is_value_unit
-            && !tail_is_rfb_level_0_unit
-        {
-            if let BlockTail::Value(Expr::Match { cases, .. }) = &body.tail {
-                let noabort_idx = cases
-                    .iter()
-                    .position(|arm| arm.variant == 0 && arm.bindings.is_empty());
-                if let Some(idx) = noabort_idx {
-                    let arm_body = &cases[idx].body;
-                    let arm_tail_rfb_unit = matches!(
-                        &arm_body.tail,
-                        BlockTail::ReturnFromBlock { level: 0, value: v } if matches!(v.as_ref(), Expr::Unit)
-                    );
-                    let arm_last_let = arm_body.stmts.last().map(|s| matches!(s, Stmt::Let { pattern, .. } if pattern.len() == 1 && pattern[0].is_some())).unwrap_or(false);
-                    if arm_tail_rfb_unit && arm_last_let {
-                        if let Some(Stmt::Let { pattern, value }) = arm_body.stmts.last() {
-                            let temp = pattern[0].clone().unwrap();
-                            // Build a local scope from the outer body's
-                            // stmts AND the arm body's preceding stmts
-                            // so `type_of(value)` resolves inner
-                            // `Var(local)` references. Mirror of the
-                            // fix in the main branch below.
-                            let mut local_scope = scope.clone();
-                            for s in &body.stmts {
-                                if let Stmt::Let {
-                                    pattern: p,
-                                    value: v,
-                                } = s
-                                {
-                                    for entry in p.iter() {
-                                        if let Some(var) = entry {
-                                            let t = type_of(v, &local_scope, ctx.program)
-                                                .expect("value must be typeable to size the synthetic helper signature");
-                                            local_scope.insert(var.clone(), t);
-                                        }
-                                    }
-                                }
-                            }
-                            // Walk arm_body.stmts EXCEPT the trailing
-                            // let (which carries `value`).
-                            let arm_stmts_no_last = arm_body
-                                .stmts
-                                .iter()
-                                .take(arm_body.stmts.len().saturating_sub(1));
-                            for s in arm_stmts_no_last {
-                                if let Stmt::Let {
-                                    pattern: p,
-                                    value: v,
-                                } = s
-                                {
-                                    for entry in p.iter() {
-                                        if let Some(var) = entry {
-                                            let t = type_of(v, &local_scope, ctx.program)
-                                                .expect("value must be typeable to size the synthetic helper signature");
-                                            local_scope.insert(var.clone(), t);
-                                        }
-                                    }
-                                }
-                            }
-                            let ty = type_of(value, &local_scope, ctx.program).expect(
-                                "value must be typeable to size the synthetic helper signature",
-                            );
-                            Some((temp, ty))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if (tail_is_value_unit || tail_is_rfb_level_0_unit) && last_is_let {
-            let stmt = body.stmts.pop().unwrap();
-            if let Stmt::Let { pattern, value } = stmt {
-                let temp = pattern[0].clone().unwrap();
-                // Build a local scope from the body's preceding stmts
-                // so `type_of` can resolve the popped value's type even
-                // when it's `Var(inner_local)`. Without this, a chain
-                // like `let $t17 = true; let $t2 = $t17; RFB(0, Unit)`
-                // computes type_of(Var($t17), outer_scope) = None,
-                // defaults to Unit, and the helper's signature becomes
-                // `-> ()` despite the body returning a Bool. Affects
-                // any labeled_block whose trailing let value is a
-                // local-var reference rather than a direct Call/Const.
-                let mut local_scope = scope.clone();
-                for s in &body.stmts {
-                    if let Stmt::Let {
-                        pattern: p,
-                        value: v,
-                    } = s
-                    {
-                        for entry in p.iter() {
-                            if let Some(var) = entry {
-                                let t = type_of(v, &local_scope, ctx.program).expect(
-                                    "value must be typeable to size the synthetic helper signature",
-                                );
-                                local_scope.insert(var.clone(), t);
-                            }
-                        }
-                    }
-                }
-                let ty = type_of(&value, &local_scope, ctx.program)
-                    .expect("value must be typeable to size the synthetic helper signature");
-                if tail_is_value_unit {
-                    body.tail = BlockTail::Value(value);
-                } else {
-                    // Preserve ReturnFromBlock shape so step 2's
-                    // rewrite_returns_in_block converts it to
-                    // BlockTail::Return(value) along with every other
-                    // inner ReturnFromBlock.
-                    body.tail = BlockTail::ReturnFromBlock {
-                        level: 0,
-                        value: Box::new(value),
-                    };
-                }
-                result_temp = Some(temp);
-                result_ty = ty;
-            } else {
-                unreachable!()
-            }
-        } else if let Some((temp, ty)) = aborts_match_info {
-            // .aborts Match-tail shape: pop the let from the NoAbort
-            // arm body, change the arm's tail to `Value(let_value)`
-            // so the Match-arm value type carries V's type. The
-            // Aborted arm's `Return(__c)` is dead code in this
-            // pattern (the inner aborts-check returns NoAbort for
-            // the labeled_block's natural-exit operations, which
-            // are pure for find_index!-style macros). To keep the
-            // helper's Match arms type-compatible, rewrite the
-            // Aborted arm's tail to `Abort { code: 0 }` -- the
-            // renderer emits `default` for Abort tails, which
-            // matches any return type.
-            if let BlockTail::Value(Expr::Match { cases, .. }) = &mut body.tail {
-                for arm in cases.iter_mut() {
-                    if arm.variant == 0 && arm.bindings.is_empty() {
-                        // NoAbort arm: pop the trailing let, set tail
-                        // to Value(let_value).
-                        if let Some(Stmt::Let {
-                            value: let_value, ..
-                        }) = arm.body.stmts.pop()
-                        {
-                            arm.body.tail = BlockTail::Value(let_value);
-                        }
-                    } else {
-                        // Aborted arm (or any other arm): replace
-                        // Return tail with Abort so the renderer
-                        // emits `default`. The Return's payload
-                        // carries AbortResult, mismatching the
-                        // helper's value-typed return; the .aborts
-                        // pipeline doesn't actually need to
-                        // propagate the inner abort because the
-                        // labeled_block's body operations are pure
-                        // (see comment above).
-                        if matches!(&arm.body.tail, BlockTail::Return(_)) {
-                            arm.body.tail = BlockTail::Abort {
-                                code: Box::new(Expr::Const(Const::UInt {
-                                    bits: 64,
-                                    value: ethnum::U256::from(0u64),
-                                })),
-                            };
-                        }
-                    }
-                }
-            }
-            result_temp = Some(temp);
-            result_ty = ty;
-        } else if let BlockTail::Value(e) = &body.tail {
-            // No trailing let, but we still have a Value tail; use its type.
-            result_temp = None;
-            result_ty = type_of(e, scope, ctx.program)
-                .expect("value must be typeable to size the synthetic helper signature");
-        } else if let BlockTail::ReturnFromBlock { value, .. } = &body.tail {
-            // RFB tail with no preceding let -- result type comes from
-            // the RFB's value (likely a literal or call).
-            result_temp = None;
-            result_ty = type_of(value, scope, ctx.program)
-                .expect("value must be typeable to size the synthetic helper signature");
-        } else {
-            result_temp = None;
-            result_ty = Type::Unit;
-        }
+) -> Result<Expr, Stage7Error> {
+    if let Some(types) = ctx.verdict {
+        drop_callee_aborts(&mut body, types);
     }
-
-    // 2. Rewrite inner ReturnFromBlock{level:0} → Return; for inner
-    //    levels, decrement.
     rewrite_returns_in_block(&mut body);
 
-    // 2b. Live-out threading. When the labeled block binds vars used
-    // AFTER it (live_out) and its own result is discarded by the
-    // caller (`result_temp` is None, e.g. an `.aborts` init block
-    // whose `low`/`high` flow into the loop helper), make the helper
-    // RETURN those live-out values instead of its dropped result.
-    // Every exit is a `Return` (post rewrite_returns_in_block) and the
-    // live-out vars are bound before all exits, so substituting the
-    // live-out tuple at each Return is well-formed. Sidesteps the
-    // result-type question entirely (the discarded result is dropped).
-    let use_live_out = !live_out.is_empty() && result_temp.is_none();
-    let helper_ret_ty: Type = if use_live_out {
-        // Type the live-out vars by folding the body's top-level lets.
-        let mut ls = scope.clone();
-        for s in &body.stmts {
-            if let Stmt::Let { pattern, value } = s {
-                let vt = type_of(value, &ls, ctx.program)
-                    .expect("value must be typeable to size the synthetic helper signature");
-                if pattern.len() == 1 {
-                    if let Some(v) = &pattern[0] {
-                        let t = match &vt {
-                            Type::Tuple(es) if es.len() == 1 => es[0].clone(),
-                            _ => vt.clone(),
-                        };
-                        ls.insert(v.clone(), t);
-                    }
-                } else if let Type::Tuple(es) = &vt {
-                    if es.len() == pattern.len() {
-                        for (slot, t) in pattern.iter().zip(es) {
-                            if let Some(v) = slot {
-                                ls.insert(v.clone(), t.clone());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let live_out_tys: Vec<Type> = live_out
-            .iter()
-            .map(|v| {
-                ls.get(v)
-                    .cloned()
-                    .expect("live-out var is typed in the labeled-block scope")
-            })
-            .collect();
-        let tuple_expr = if live_out.len() == 1 {
-            Expr::Var(live_out[0].clone())
-        } else {
-            Expr::Tuple(live_out.iter().map(|v| Expr::Var(v.clone())).collect())
-        };
-        replace_return_values(&mut body, &tuple_expr);
-        if live_out_tys.len() == 1 {
-            live_out_tys.into_iter().next().unwrap()
-        } else {
-            Type::Tuple(live_out_tys)
-        }
-    } else {
-        result_ty.clone()
-    };
-
-    // 3. Compute body's free vars → helper params. Filter to only
+    // Compute body's free vars → helper params. Filter to only
     // vars that are actually in the outer scope; free_vars's
     // walk_block snapshot/restore can incorrectly include header-
     // bound cond temps (mirroring loop_extract's pattern).
@@ -947,13 +596,13 @@ fn extract_one(
         args.push(Expr::Var(v.clone()));
     }
 
-    // 4. Allocate helper FunId.
+    // Allocate helper FunId.
     let slot = *ctx.slot_counters.entry(ctx.parent_fid).or_insert(0);
     ctx.slot_counters.insert(ctx.parent_fid, slot + 1);
     let helper_fid = ctx.next_fid;
     ctx.next_fid += 1;
 
-    // 5. Build helper Function.
+    // Build helper Function.
     let helper_name = crate::ir::names::labeled_name(&ctx.parent_name, slot);
     let helper_fn = Function {
         module: ctx.parent_module,
@@ -961,7 +610,7 @@ fn extract_one(
         signature: Signature {
             type_params: ctx.parent_type_params.to_vec(),
             params,
-            return_type: helper_ret_ty.clone(),
+            return_type: result_ty,
         },
         body,
         kind: FunctionKind::Synthetic,
@@ -976,94 +625,92 @@ fn extract_one(
     };
     ctx.program.functions.insert(helper_fid, helper_fn);
 
-    // 6. Build Call replacement.
     let type_args: Vec<Type> = ctx
         .parent_type_params
         .iter()
         .enumerate()
         .map(|(i, _)| Type::TypeParam(i as u16))
         .collect();
-    let call = Expr::Call {
+    Ok(Expr::Call {
         fun: helper_fid,
         type_args,
         args,
-    };
+    })
+}
 
-    if use_live_out {
-        // Bind the helper's returned live-out tuple to the live-out
-        // var names so subsequent code (e.g. the loop helper call)
-        // resolves them.
-        let pattern: Vec<Option<VarId>> = live_out.iter().map(|v| Some(v.clone())).collect();
-        Ok(Stmt::Let {
-            pattern,
-            value: call,
-        })
-    } else if let Some(temp) = result_temp {
-        Ok(Stmt::Let {
-            pattern: vec![Some(temp)],
-            value: call,
-        })
-    } else {
-        Ok(Stmt::Eval(call))
+fn returns_from_function(b: &Block) -> bool {
+    struct Find(bool);
+    impl Visitor for Find {
+        fn visit_tail(&mut self, t: &BlockTail) {
+            self.0 |= matches!(t, BlockTail::Return(_));
+            walk_tail_default(self, t);
+        }
+    }
+    let mut find = Find(false);
+    find.visit_block(b);
+    find.0
+}
+
+/// An `.aborts` body leaves with the verdict of a callee that aborts, which a
+/// helper returning the block's value cannot express. The helper aborts there
+/// with the callee's code and delivers no value: whoever reads it guards on the
+/// block's own verdict first, which `aborts_labeled_verdict` and the passes
+/// before it build, replacing this arm by the callee's. They do so for a match
+/// the block ends in; one further up keeps its `Return` and is rejected by
+/// type.
+fn drop_callee_aborts(b: &mut Block, types: AbortsTypeIds) {
+    match &mut b.tail {
+        BlockTail::Value(Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        }) => {
+            drop_callee_aborts(then_branch, types);
+            drop_callee_aborts(else_branch, types);
+        }
+        BlockTail::Value(Expr::Match {
+            struct_id, cases, ..
+        }) => {
+            for arm in cases {
+                let aborted = *struct_id == types.option && arm.variant == OPTION_SOME_TAG;
+                match (aborted, &arm.bindings[..], &arm.body.tail) {
+                    (true, [code], BlockTail::Return(_)) => {
+                        arm.body.tail = BlockTail::Abort {
+                            code: Box::new(Expr::Field {
+                                struct_id: types.abort_code,
+                                field_index: 0,
+                                base: Box::new(Expr::Var(code.clone())),
+                            }),
+                        };
+                    }
+                    _ => drop_callee_aborts(&mut arm.body, types),
+                }
+            }
+        }
+        _ => {}
     }
 }
 
 /// Walk `b` and convert `BlockTail::ReturnFromBlock{level:0}` to
 /// `BlockTail::Return`. For `level > 0`, decrement by 1 (we just popped
-/// one labeled-scope frame). Also: when the preceding stmt is a
-/// `Stmt::Let{[Some(_)], V_let}` AND the ReturnFromBlock's value is
-/// Unit, swap the let's value into the Return (and drop the let).
+/// one labeled-scope frame).
 fn rewrite_returns_in_block(b: &mut Block) {
-    // First recurse into stmts (for inner blocks)
     for s in b.stmts.iter_mut() {
         match s {
             Stmt::Let { value, .. } | Stmt::Eval(value) => rewrite_returns_in_expr(value),
         }
     }
-    // Then handle the tail. If the tail is ReturnFromBlock{level:0,value:Unit}
-    // AND the last stmt is `Stmt::Let{[Some(_)], V_let}`, splice the let's
-    // value into the Return.
-    let preceding_let_value: Option<Expr> = {
-        let tail_is_unit_return_from_block_level_0 = matches!(
-            &b.tail,
-            BlockTail::ReturnFromBlock { level: 0, value: v } if matches!(v.as_ref(), Expr::Unit)
-        );
-        if tail_is_unit_return_from_block_level_0 {
-            if let Some(Stmt::Let { pattern, .. }) = b.stmts.last() {
-                if pattern.len() == 1 && pattern[0].is_some() {
-                    let stmt = b.stmts.pop().unwrap();
-                    if let Stmt::Let { value, .. } = stmt {
-                        Some(value)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    };
-    rewrite_returns_in_tail(&mut b.tail, preceding_let_value);
+    rewrite_returns_in_tail(&mut b.tail);
 }
 
-fn rewrite_returns_in_tail(t: &mut BlockTail, preceding_let_value: Option<Expr>) {
+fn rewrite_returns_in_tail(t: &mut BlockTail) {
     match t {
+        BlockTail::ReturnFromBlock { level: 0, value } => {
+            *t = BlockTail::Return(Box::new(std::mem::replace(value.as_mut(), Expr::Unit)));
+        }
         BlockTail::ReturnFromBlock { level, value } => {
-            if *level == 0 {
-                let v = if let Some(let_v) = preceding_let_value {
-                    let_v
-                } else {
-                    std::mem::replace(value.as_mut(), Expr::Unit)
-                };
-                *t = BlockTail::Return(Box::new(v));
-            } else {
-                *level -= 1;
-                rewrite_returns_in_expr(value);
-            }
+            *level -= 1;
+            rewrite_returns_in_expr(value);
         }
         BlockTail::Value(e) => rewrite_returns_in_expr(e),
         BlockTail::Return(e) => rewrite_returns_in_expr(e),
@@ -1102,10 +749,8 @@ fn rewrite_returns_in_expr(e: &mut Expr) {
         }
         Expr::Quantifier { body, .. } => rewrite_returns_in_block(body),
         Expr::LabeledBlock { .. } => {
-            // Don't recurse into nested LabeledBlocks here; their inner
-            // ReturnFromBlock{level:0} belongs to the inner block, not
-            // this one. A correct full implementation would track
-            // depth; for now, the find_index! shape doesn't nest.
+            // None is left: inner blocks are lowered first, and stage 5
+            // admits none in value position.
         }
         Expr::Call { args, .. } | Expr::Tuple(args) | Expr::Pack { fields: args, .. } => {
             for a in args.iter_mut() {

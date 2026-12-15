@@ -7,7 +7,8 @@
 //! `scope` so arm-local bindings don't leak; the `counter` is shared
 //! per-function to keep fresh names unique. The `loop_stack` is pushed
 //! on every `Expr::While` entry; cross-level `Break` / `Continue`
-//! resolve through it.
+//! resolve through it. `label_stack` is the same for
+//! `Expr::LabeledBlock` and `ReturnFromBlock`.
 
 use std::collections::BTreeMap;
 
@@ -31,14 +32,16 @@ pub struct Ctx {
     pub counter: BTreeMap<VarId, u32>,
     /// Active loop nest. `loop_stack[len-1]` is innermost.
     pub loop_stack: Vec<LoopFrame>,
+    /// Active labeled-block nest, innermost last.
+    pub label_stack: Vec<LabelFrame>,
     /// How often the function mentions each source name. Code outside a
     /// block mentions a name iff the function does so more often than the
     /// block.
     pub mentions: BTreeMap<VarId, usize>,
     /// Best-effort source-name -> Type map for this function (built
-    /// pre-walk by `var_types::collect`). Used only by the
-    /// `UninitFromZeroIterLoop` path to synthesize a typed `default`
-    /// init for a loop-carried var with no pre-loop value.
+    /// pre-walk by `var_types::collect`). Types the `default` init of a
+    /// loop-carried var with no pre-loop value, and the result of a
+    /// labeled block.
     pub var_types: std::collections::BTreeMap<VarId, Type>,
     /// Abort companions retain conservative header loop-state discovery.
     /// Their generated continuation sum types are formed before stage 5 and
@@ -59,6 +62,19 @@ pub struct LoopFrame {
     pub loop_state: Vec<VarId>,
 }
 
+/// One labeled block under construction.
+#[derive(Debug, Clone)]
+pub struct LabelFrame {
+    /// Scope at the block's entry.
+    pub entry: BTreeMap<VarId, VarId>,
+    /// Source names the block binds that code outside it may read.
+    pub candidates: Vec<VarId>,
+    /// Per candidate: every exit seen so far has it in scope.
+    pub bound: Vec<bool>,
+    /// Per candidate: some exit leaves with a newer version than `entry`'s.
+    pub rebound: Vec<bool>,
+}
+
 impl Ctx {
     /// New empty Ctx for `function`.
     pub fn new(function: FunId) -> Self {
@@ -67,6 +83,7 @@ impl Ctx {
             scope: BTreeMap::new(),
             counter: BTreeMap::new(),
             loop_stack: Vec::new(),
+            label_stack: Vec::new(),
             mentions: BTreeMap::new(),
             var_types: BTreeMap::new(),
             conservative_header_state: false,

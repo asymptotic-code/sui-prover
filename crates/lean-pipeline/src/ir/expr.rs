@@ -266,10 +266,12 @@ pub enum Expr {
     /// labeled) must produce a value whose type matches `result_ty`.
     ///
     /// Stage 01 recovers this from a CFG pattern (multiple Jumps to a
-    /// single non-loop post-dominator). Stage 02 lifts it. Stage 07
-    /// extracts every LabeledBlock with a non-trivial body to a
-    /// `labeled_N` helper, so the renderer never sees a surviving
-    /// `Expr::LabeledBlock`.
+    /// single non-loop post-dominator). Stage 02 lifts it, with `Unit`
+    /// exits: the code after the block reads the locals it assigned.
+    /// Stage 05 makes each exit carry those values and binds them with
+    /// the `Stmt::Let` around the block. Stage 07 extracts every
+    /// LabeledBlock with a non-trivial body to a `labeled_N` helper, so
+    /// the renderer never sees a surviving `Expr::LabeledBlock`.
     ///
     /// See `plans/lean-pipeline/labeled-block-ir.md`.
     LabeledBlock {

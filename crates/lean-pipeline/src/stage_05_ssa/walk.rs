@@ -14,6 +14,9 @@
 //!   surrounding `Stmt::Let` pattern is extended with fresh phi
 //!   names. Outer scope is updated so post-If references resolve to
 //!   the phi names.
+//! - **Labeled blocks**: the phi of a block with several exits. Every exit
+//!   emits `Tuple([phi_vars])` in its own scope; see
+//!   `rewrite_labeled_block`.
 //! - **Phase 5/6**: `Expr::While` `loop_state` synthesis + cross-level
 //!   `Break`/`Continue` value rewrites.
 //!
@@ -23,14 +26,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::builder::tuple_or_single;
 use crate::ir::visit::{
-    walk_expr_default, walk_expr_mut_default, walk_stmt_default, MutVisitor, Visitor,
+    walk_expr_default, walk_expr_mut_default, walk_stmt_default, walk_tail_mut_default, MutVisitor,
+    Visitor,
 };
 use crate::ir::{
     expr::{Block, BlockTail},
     BorrowNode, Const, Expr, Function, MatchArm, Program, Stmt, Type, VarId,
 };
 
-use super::ctx::{Ctx, LoopFrame};
+use super::ctx::{Ctx, LabelFrame, LoopFrame};
 use super::Stage5Error;
 
 /// Rewrite every non-native function in `program`.
@@ -140,6 +144,9 @@ fn rewrite_block(block: &Block, ctx: &mut Ctx) -> Result<Block, Stage5Error> {
                 )?;
                 new_stmts.push(new_stmt);
             }
+            Stmt::Eval(Expr::LabeledBlock { body, .. }) => {
+                new_stmts.push(rewrite_labeled_block(body, ctx)?);
+            }
             other => new_stmts.push(rewrite_stmt(other, ctx)?),
         }
     }
@@ -235,7 +242,7 @@ fn rewrite_tail(tail: &BlockTail, ctx: &mut Ctx) -> Result<BlockTail, Stage5Erro
         BlockTail::Return(value) => Ok(BlockTail::Return(Box::new(rewrite_expr(value, ctx)?))),
         BlockTail::ReturnFromBlock { level, value } => Ok(BlockTail::ReturnFromBlock {
             level: *level,
-            value: Box::new(rewrite_expr(value, ctx)?),
+            value: Box::new(labeled_exit_value(*level, value, ctx)?),
         }),
         BlockTail::Abort { code } => Ok(BlockTail::Abort {
             code: Box::new(rewrite_expr(code, ctx)?),
@@ -506,12 +513,13 @@ impl MutVisitor for Renamer<'_> {
                 }
                 self.ctx.scope = saved;
             }
-            Expr::LabeledBlock { body, .. } => match rewrite_block(body, self.ctx) {
-                Ok(b) => **body = b,
-                Err(e) => {
-                    self.err = Some(e);
-                }
-            },
+            // Like loops, labeled blocks are statements of their own:
+            // `rewrite_block` intercepts them.
+            Expr::LabeledBlock { .. } => {
+                self.err = Some(Stage5Error::LabeledBlockInValuePosition {
+                    function: self.ctx.function,
+                });
+            }
 
             // ---- Mechanical recursion (BinOp, UnOp, BitOp, Call, Tuple,
             // Pack, Unpack, Field, ReadRef, WriteRef, ToProp, ToBool,
@@ -845,6 +853,161 @@ where
             pattern: new_pattern,
             value: new_branching,
         })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Labeled block at statement level
+// ---------------------------------------------------------------------------
+
+/// Phi-rewrite a labeled block. It leaves through its natural tail and
+/// through every `ReturnFromBlock` that targets it, each from its own point in
+/// the body, so each exit carries its own versions of the names the rest of
+/// the function reads: the result of an `any!`, and whatever the block
+/// mutated on the way (`&mut` parameters, World).
+fn rewrite_labeled_block(body: &Block, ctx: &mut Ctx) -> Result<Stmt, Stage5Error> {
+    let mut binds: BTreeSet<VarId> = BTreeSet::new();
+    collect_binds_block(body, &mut binds);
+    let inside = count_mentions(body);
+    // Around a loop's back edge, "outside" includes the block itself.
+    let next_iteration = |v: &VarId| ctx.loop_stack.iter().any(|f| f.loop_state.contains(v));
+    let candidates: Vec<VarId> = binds
+        .into_iter()
+        .filter(|v| ctx.mentions.get(v) > inside.get(v) || next_iteration(v))
+        .collect();
+
+    let entry = ctx.scope.clone();
+    ctx.label_stack.push(LabelFrame {
+        entry: entry.clone(),
+        bound: vec![true; candidates.len()],
+        rebound: vec![false; candidates.len()],
+        candidates,
+    });
+    let mut new_body = rewrite_block(body, ctx)?;
+    if let BlockTail::Value(value) = &body.tail {
+        new_body.tail = BlockTail::Value(labeled_exit_value(0, value, ctx)?);
+    }
+    let frame = ctx.label_stack.pop().expect("frame was just pushed");
+    ctx.scope = entry;
+
+    // A name some exit leaves unbound is not live here: Move reads a local
+    // only where every path has assigned it. It gets no version after the
+    // block, so a read of it is an `UnboundReference`.
+    let kept: Vec<bool> = frame
+        .bound
+        .iter()
+        .zip(&frame.rebound)
+        .map(|(bound, rebound)| *bound && *rebound)
+        .collect();
+    let mut seal = SealExits {
+        level: 0,
+        kept: &kept,
+    };
+    seal.visit_block_mut(&mut new_body);
+    if let BlockTail::Value(value) = &mut new_body.tail {
+        seal.seal(value);
+    }
+
+    let phi_vars: Vec<VarId> = frame
+        .candidates
+        .into_iter()
+        .zip(&kept)
+        .filter_map(|(v, kept)| kept.then_some(v))
+        .collect();
+    let (untyped, typed): (Vec<&VarId>, Vec<&VarId>) = phi_vars
+        .iter()
+        .partition(|v| !ctx.var_types.contains_key(*v));
+    if !untyped.is_empty() {
+        return Err(Stage5Error::UntypedLabeledResult {
+            function: ctx.function,
+            vars: untyped.into_iter().cloned().collect(),
+        });
+    }
+    let mut types: Vec<Type> = typed.iter().map(|v| ctx.var_types[*v].clone()).collect();
+    let result_ty = match types.len() {
+        0 => Type::Unit,
+        1 => types.remove(0),
+        _ => Type::Tuple(types),
+    };
+    let block = Expr::LabeledBlock {
+        body: Box::new(new_body),
+        result_ty,
+    };
+    if phi_vars.is_empty() {
+        return Ok(Stmt::Eval(block));
+    }
+    let pattern = phi_vars
+        .iter()
+        .map(|v| {
+            let fresh = ctx.fresh(v);
+            ctx.bind(v.clone(), fresh.clone());
+            Some(fresh)
+        })
+        .collect();
+    Ok(Stmt::Let {
+        pattern,
+        value: block,
+    })
+}
+
+/// What an exit of the `level`-th enclosing labeled block carries: one slot
+/// per candidate, `Unit` where the name is not in scope. `SealExits` drops
+/// the slots the block does not keep once every exit is known.
+fn labeled_exit_value(level: u32, value: &Expr, ctx: &mut Ctx) -> Result<Expr, Stage5Error> {
+    let depth = ctx.label_stack.len();
+    let frame = depth
+        .checked_sub(1 + level as usize)
+        .and_then(|i| ctx.label_stack.get_mut(i));
+    let (Expr::Unit, Some(frame)) = (value, frame) else {
+        return Err(Stage5Error::LabeledBlockInValuePosition {
+            function: ctx.function,
+        });
+    };
+    let mut slots = Vec::with_capacity(frame.candidates.len());
+    for (i, v) in frame.candidates.iter().enumerate() {
+        let current = ctx.scope.get(v);
+        frame.bound[i] &= current.is_some();
+        frame.rebound[i] |= current != frame.entry.get(v);
+        slots.push(current.map_or(Expr::Unit, |name| Expr::Var(name.clone())));
+    }
+    Ok(Expr::Tuple(slots))
+}
+
+struct SealExits<'a> {
+    /// Labeled blocks between here and the one being sealed.
+    level: u32,
+    kept: &'a [bool],
+}
+
+impl SealExits<'_> {
+    fn seal(&self, value: &mut Expr) {
+        let Expr::Tuple(slots) = std::mem::replace(value, Expr::Unit) else {
+            unreachable!("labeled_exit_value builds a Tuple");
+        };
+        let slots: Vec<Expr> = slots
+            .into_iter()
+            .zip(self.kept)
+            .filter_map(|(slot, kept)| kept.then_some(slot))
+            .collect();
+        if !slots.is_empty() {
+            *value = tuple_or_single(slots);
+        }
+    }
+}
+
+impl MutVisitor for SealExits<'_> {
+    fn visit_tail_mut(&mut self, t: &mut BlockTail) {
+        match t {
+            BlockTail::ReturnFromBlock { level, value } if *level == self.level => self.seal(value),
+            _ => walk_tail_mut_default(self, t),
+        }
+    }
+
+    fn visit_expr_mut(&mut self, e: &mut Expr) {
+        let nested = u32::from(matches!(e, Expr::LabeledBlock { .. }));
+        self.level += nested;
+        walk_expr_mut_default(self, e);
+        self.level -= nested;
     }
 }
 

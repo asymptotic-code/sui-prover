@@ -7,6 +7,7 @@ mod alpha;
 mod coverage;
 mod ctx;
 mod fixtures;
+mod labels;
 mod loops;
 mod phi;
 mod postcondition;
