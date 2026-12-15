@@ -20,7 +20,7 @@ env:
 
 jobs:
   build-prover:
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-latest
     steps:
       - name: Checkout sui-prover
         uses: actions/checkout@v4
@@ -92,7 +92,7 @@ jobs:
 
   kit-specs:
     needs: build-prover
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-latest
     steps:
       - name: Download
         uses: actions/download-artifact@v4
@@ -136,7 +136,7 @@ jobs:
 
   internal-tests-prover:
     needs: build-prover
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-latest
     steps:
       - name: Checkout sui-prover
         uses: actions/checkout@v4
@@ -181,7 +181,7 @@ jobs:
           cargo test --bins --test integration --test backend_selection --test check_only
 
   lean-tests:
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-latest
     timeout-minutes: 90
     steps:
       - name: Checkout sui-prover
@@ -230,7 +230,7 @@ jobs:
 
   internal-tests-stackless-bytecode:
     needs: build-prover
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-latest
     steps:
       - name: Checkout sui-prover
         uses: actions/checkout@v4
@@ -250,7 +250,7 @@ jobs:
 
   token-distribution-specs:
     needs: build-prover
-    runs-on: [self-hosted, macOS]
+    runs-on: macos-latest
     steps:
       - name: Download
         uses: actions/download-artifact@v4
