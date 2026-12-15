@@ -120,20 +120,29 @@ pub(crate) fn lifecycle_world_position(params: &[Param], world_id: StructId) -> 
         .or_else(|| positions.first().copied())
 }
 
+/// The World an `.aborts` loop folded by `aborts_live_loop` goes on with,
+/// beside the other Worlds it carries for the code after it.
+pub(crate) fn live_accumulator_world_position(
+    params: &[Param],
+    world_id: StructId,
+) -> Option<usize> {
+    params.iter().position(|param| {
+        is_world_type(&param.ty, world_id)
+            && matches!(param.var.as_ref(), "__la_world_w" | "__la_world_a")
+    })
+}
+
 pub(crate) fn function_lifecycle_world_position(
     function: &Function,
     world_id: StructId,
 ) -> Option<usize> {
+    let params = &function.signature.params;
     if crate::ir::names::is_aborts_family_name(&function.name) {
-        let live_accumulator = function.signature.params.iter().position(|param| {
-            is_world_type(&param.ty, world_id)
-                && matches!(param.var.as_ref(), "__la_world_w" | "__la_world_a")
-        });
-        if live_accumulator.is_some() {
-            return live_accumulator;
+        if let Some(position) = live_accumulator_world_position(params, world_id) {
+            return Some(position);
         }
     }
-    lifecycle_world_position(&function.signature.params, world_id)
+    lifecycle_world_position(params, world_id)
 }
 
 /// Detect whether `current` is already in the augmented shape with

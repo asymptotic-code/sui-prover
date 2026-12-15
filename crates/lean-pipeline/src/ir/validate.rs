@@ -1096,16 +1096,14 @@ impl<'a> Ctx<'a> {
                 Ok(())
             }
             Expr::LabeledBlock { body, .. } => {
-                // A labeled block in EVAL/sequencing position introduces its
-                // result binding into the ENCLOSING scope: pre-stage-7,
-                // `eval labeled_block { ..loop..; let $t = v }` is followed by
-                // a use of `$t` outside the block (stage 7 later extracts the
-                // block into a helper and rebinds `let $t = <helper>(..)`). So
-                // thread the OUTER `scope` through rather than a throwaway
-                // clone -- otherwise the escaping binding looks unbound at the
-                // post-block use (e.g. `ascii::try_string`'s `$t2`). Bindings
-                // made INSIDE a nested loop body still don't escape (the While
-                // arm scopes those in its own cloned scope).
+                // Before stage 5 a labeled block is a statement whose bindings
+                // escape to the ENCLOSING scope: `eval labeled_block {
+                // ..loop..; let $t = v }` is followed by a use of `$t` (e.g.
+                // `ascii::try_string`'s `$t2`). So thread the OUTER `scope`
+                // through rather than a throwaway clone. Stage 5 binds what
+                // the block hands on with the `Stmt::Let` around it. Bindings
+                // made INSIDE a nested loop body don't escape (the While arm
+                // scopes those in its own cloned scope).
                 let inner = self.enter_label();
                 inner.check_block(body, scope)
             }

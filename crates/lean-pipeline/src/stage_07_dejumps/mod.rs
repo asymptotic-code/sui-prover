@@ -229,8 +229,8 @@ pub fn run_with_payload_mode(
     // branch-distributed predicates keep their `if`/`match` guards
     // (`if c { ensures!(A) } else { ensures!(B) }` -> `if c then A else
     // B`, not the over-constrained `A && B`). These bodies must enter the
-    // same labeled-block and loop lowering as their source: predicate
-    // computations can bind escaping temps inside labeled blocks.
+    // same labeled-block and loop lowering as their source: a predicate
+    // can read what a labeled block computed.
     spec_companion::emit_requires_ensures(
         program,
         &predicates,

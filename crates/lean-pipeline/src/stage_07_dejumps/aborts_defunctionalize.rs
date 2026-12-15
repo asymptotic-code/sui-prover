@@ -27,12 +27,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ir::analysis::type_of::{bind_pattern, substitute_type_params, type_of};
+use crate::ir::builder::tuple_or_single;
 use crate::ir::expr::{Block, BlockTail, Expr, MatchArm};
 use crate::ir::function::{Function, FunctionKind, Signature};
 use crate::ir::program::{Field, Struct, Variant};
 use crate::ir::ty::Type;
 use crate::ir::visit::{walk_expr_default, Visitor};
 use crate::ir::{FunId, Program, StructId, VarId};
+use crate::stage_04_effects::common::type_carries_world;
 
 const CONT_TAG: usize = 0;
 const DONE_TAG: usize = 1;
@@ -352,7 +354,7 @@ fn transform_block_tails(
         }
     }
 
-    match &mut b.tail {
+    let transformed = match &mut b.tail {
         BlockTail::Value(e) => transform_tail_expr(
             e,
             loop_fid,
@@ -396,7 +398,50 @@ fn transform_block_tails(
             // constructing a partial Step conversion.
             false
         }
+    };
+    if transformed {
+        bind_handed_on_world(b, program);
     }
+    transformed
+}
+
+/// A call that returns World is bound before anything reads its result, so a
+/// `done(after(..))` that hands World on becomes `let (r..) = after(..);
+/// done((r..))`.
+fn bind_handed_on_world(b: &mut Block, program: &Program) {
+    let BlockTail::Value(Expr::Pack {
+        variant: Some(DONE_TAG),
+        fields,
+        ..
+    }) = &mut b.tail
+    else {
+        return;
+    };
+    let [result] = fields.as_mut_slice() else {
+        return;
+    };
+    let Expr::Call { fun, .. } = result else {
+        return;
+    };
+    let Some(callee) = program.lookup_callee(*fun) else {
+        return;
+    };
+    let return_type = &callee.signature().return_type;
+    let hands_on_world = super::find_world_struct_id(program)
+        .is_some_and(|world_id| type_carries_world(return_type, world_id));
+    if !hands_on_world {
+        return;
+    }
+    let arity = match return_type {
+        Type::Tuple(items) => items.len(),
+        _ => 1,
+    };
+    let slots: Vec<VarId> = (0..arity).map(|i| format!("__dr_{i}").into()).collect();
+    let bound = tuple_or_single(slots.iter().cloned().map(Expr::Var).collect());
+    b.stmts.push(crate::ir::Stmt::Let {
+        pattern: slots.into_iter().map(Some).collect(),
+        value: std::mem::replace(result, bound),
+    });
 }
 
 #[allow(clippy::too_many_arguments)]

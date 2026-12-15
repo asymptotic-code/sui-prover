@@ -1398,33 +1398,10 @@ fn rewrite_tail(
         BlockTail::Break { value, .. } | BlockTail::Continue { value, .. } => {
             rewrite_expr(value, types, aborts_map);
         }
-        BlockTail::ReturnFromBlock { value, .. } => {
-            // Substitute Return(Call(g, args)) -> Return(Call(g.aborts, args))
-            // when g has an .aborts companion. The Return now carries
-            // AbortResult and downstream return_collapse converts it
-            // to Value at function-tail position.
-            if let Expr::Call { fun, .. } = value.as_mut() {
-                if let Some(&aborts_fid) = aborts_map.get(fun) {
-                    *fun = aborts_fid;
-                    rewrite_expr(value, types, aborts_map);
-                    return;
-                }
-            }
-            if is_function_tail {
-                rewrite_function_tail_value(value, types, aborts_map);
-                if !is_if_or_match(value) {
-                    *t = BlockTail::Return(Box::new(types.make_none()));
-                }
-            } else {
-                // RFB at inner-block level: preserve the RFB shape.
-                // Exiting the labeled_block hands control back to the
-                // code AFTER the labeled_block in the surrounding
-                // function body, which still needs to run. Converting
-                // to Return(None) would skip that post-labeled-block
-                // code entirely.
-                rewrite_expr(value, types, aborts_map);
-            }
-        }
+        // Leaves a labeled block with what the code after it reads: a value
+        // of the function, never its verdict. A callee aborting in here is
+        // `aborts_labeled_verdict`'s to guard.
+        BlockTail::ReturnFromBlock { value, .. } => rewrite_expr(value, types, aborts_map),
     }
 }
 
@@ -1505,20 +1482,7 @@ fn rewrite_function_tail_block(b: &mut Block, types: &AbortsTypeIds, aborts_map:
         BlockTail::Break { value, .. } | BlockTail::Continue { value, .. } => {
             rewrite_expr(value, types, aborts_map);
         }
-        BlockTail::ReturnFromBlock { value, .. } => {
-            // Same substitution as in `rewrite_tail`. Return(Var) is
-            // also preserved (the var may already hold an AbortResult
-            // from a splice).
-            if let Expr::Call { fun, .. } = value.as_mut() {
-                if let Some(&aborts_fid) = aborts_map.get(fun) {
-                    *fun = aborts_fid;
-                    rewrite_expr(value, types, aborts_map);
-                    return;
-                }
-            }
-            rewrite_expr(value, types, aborts_map);
-            b.tail = BlockTail::Return(Box::new(types.make_none()));
-        }
+        BlockTail::ReturnFromBlock { value, .. } => rewrite_expr(value, types, aborts_map),
     }
 }
 

@@ -27,6 +27,9 @@
 //!   -- one `(binder, init)` pair per loop-carried-state slot.
 //!   Each `init` is evaluated in the OUTER scope at loop entry;
 //!   each `binder` is in scope for `header`, `cond`, and `body`.
+//! - Every `Expr::LabeledBlock` whose bindings are read outside it is
+//!   wrapped in a `Stmt::Let` the same way. Each exit, early
+//!   (`ReturnFromBlock`) or natural, carries the versions current there.
 //! - `BlockTail::Break / Continue { level: k, value }` carries the
 //!   target loop's `loop_state` shape (resolved via the
 //!   `level`-th enclosing `While`'s `iter_locals`).
@@ -43,7 +46,7 @@ mod walk;
 #[cfg(test)]
 mod tests;
 
-pub use ctx::{Ctx, LoopFrame};
+pub use ctx::{Ctx, LabelFrame, LoopFrame};
 
 use crate::ir::{Program, VarId};
 
@@ -76,6 +79,18 @@ pub enum Stage5Error {
     /// rather than handled, since `loop_state` can't be synthesized
     /// without the post-loop continuation.
     WhileInValuePosition { function: crate::ir::FunId },
+
+    /// An `Expr::LabeledBlock` was found anywhere but as a statement of its
+    /// own, or one of its exits already carries a value. Stage 2 lifts every
+    /// labeled block to `Stmt::Eval` with `Unit` exits.
+    LabeledBlockInValuePosition { function: crate::ir::FunId },
+
+    /// The types of names leaving a labeled block could not be recovered, so
+    /// the block's `result_ty` cannot be stated.
+    UntypedLabeledResult {
+        function: crate::ir::FunId,
+        vars: Vec<VarId>,
+    },
 }
 
 /// Run stage 5 over `program`.
