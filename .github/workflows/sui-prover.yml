@@ -250,7 +250,7 @@ jobs:
 
   token-distribution-specs:
     needs: build-prover
-    runs-on: macos-latest
+    runs-on: [self-hosted, macOS]
     steps:
       - name: Download
         uses: actions/download-artifact@v4
