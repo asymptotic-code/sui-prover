@@ -62,6 +62,7 @@ vendor/                            # Vendored Lean dependencies (batteries, aeso
 - Translates stackless bytecode to Lean 4 through numbered stages (`src/stage_*`), then renders a Lake project (`src/render/`)
 - Lemma library and natives in `lemmas/`; `build.rs` in sui-prover pins its digest into the binary
 - Needs elan with Lean `v4.32.2` to build or audit
+- Developer guide: the `lean-pipeline-dev` skill (`.claude/skills/lean-pipeline-dev/SKILL.md`): stages, the dev loop, invariants, gotchas
 
 ## Essential Commands
 
