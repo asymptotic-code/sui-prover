@@ -3725,6 +3725,81 @@ fn deny_list_reads_lake_build() {
     );
 }
 
+/// 250 plain types and 150 generic ones. With the plain types first in
+/// `TyCode`, every generic one is past Lean's last tag for a constructor that
+/// carries fields; and one definition over 400 types needs more than Lean's
+/// default heartbeats.
+#[test]
+fn more_plain_types_than_constructor_tags_lake_builds() {
+    let _cwd = lock_process_cwd();
+    let temp = TempDir::new().expect("tempdir");
+    let plain: String = (0..250)
+        .map(|i| format!("public struct S{i} {{}}\n"))
+        .collect();
+    let generic: String = (0..150)
+        .map(|i| format!("public struct G{i}<phantom T> {{}}\n"))
+        .collect();
+    let types: Vec<String> = (0..250)
+        .map(|i| format!("S{i}"))
+        .chain((0..150).map(|i| format!("G{i}<S0>")))
+        .collect();
+    // A few calls per function: one function making all 400 overflows the
+    // test thread's stack in a debug build.
+    let keeps: String = types
+        .chunks(25)
+        .enumerate()
+        .map(|(j, types)| {
+            let calls: String = types
+                .iter()
+                .map(|ty| format!("    let x = keep<{ty}>(x);\n"))
+                .collect();
+            format!("public fun keep_{j}(x: u64): u64 {{\n{calls}    x\n}}\n")
+        })
+        .collect();
+    let calls: String = (0..types.chunks(25).len())
+        .map(|j| format!("    let x = keep_{j}(x);\n"))
+        .collect();
+    let source = format!(
+        r#"module xmany::types;
+
+{plain}
+{generic}
+public fun keep<T>(x: u64): u64 {{ x }}
+
+{keeps}
+public fun keep_all(x: u64): u64 {{
+{calls}    x
+}}
+
+#[spec(prove, target = xmany::types::keep_all)]
+fun keep_all_spec(x: u64): u64 {{
+    keep_all(x)
+}}
+"#
+    );
+    let (out, result) = generate_one_module_package(&temp, "xmany", "types", &source);
+    result.expect("generate a package with 400 types");
+
+    if std::env::var("FOXY_SKIP_LAKE_TEST").is_ok() || which("lake").is_none() {
+        eprintln!("lake unavailable or FOXY_SKIP_LAKE_TEST set; skipping the Lean half");
+        return;
+    }
+    lake_build(&out, "Generated.TyCodeInterp");
+    let check = lean_check(
+        &out,
+        "ManyTypesCheck.lean",
+        "import xmany.Types_Types\nimport Generated.TyCodeInterp\n\
+         #eval TyCode.typeName (HasCode.code (U := TyCode) (T := xmany.Types.G149 xmany.Types.S249))\n",
+    );
+    let transcript = lean_transcript(&check);
+    assert!(
+        check.status.success()
+            && transcript.contains("::types::G149<")
+            && transcript.contains("::types::S249>"),
+        "{transcript}"
+    );
+}
+
 /// blast `vault::treasury_cap_mut` shape: a `&mut` dynamic field keyed by a
 /// phantom-generic key struct (`CounterKey<T>`), borrowed in one generic
 /// function and mutated + written back in its caller.

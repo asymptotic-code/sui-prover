@@ -2,6 +2,7 @@
 
 #![cfg(test)]
 
+mod code_universes;
 mod conjunct_projection;
 mod consts;
 mod df_universe;

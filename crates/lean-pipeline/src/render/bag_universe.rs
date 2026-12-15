@@ -32,7 +32,7 @@ use crate::ir::{Program, Type};
 use super::dyn_type_universe::{
     classify, collect_bag_containing_struct_ids, collect_struct_modules,
     inherit_spec_companion_typeparam_deps, leaf_fqn, lean_str, mangle, struct_base_fqn,
-    wrapping_ctor_name, DynTypeUniverse, WrappingStruct,
+    universe_constructors, wrapping_ctor_name, DynTypeUniverse, WrappingStruct, INTERP_OPTIONS,
 };
 use super::escape;
 use super::ty;
@@ -694,15 +694,12 @@ pub fn write_bagu_file(
     out.push_str("-- from TyCode (the df universe), so bag-containing structs can be\n");
     out.push_str("-- df values without an import cycle.\n\n");
     out.push_str("inductive BagU where\n");
-    out.push_str("  | dummy\n");
-    for leaf in &universe.leaves {
-        out.push_str(&format!("  | {}\n", mangle(leaf, program)));
-    }
-    for w in &universe.wrappings {
-        let stem = wrapping_ctor_name(w, program);
-        let args: String = (0..w.arity).map(|i| format!(" (a{} : BagU)", i)).collect();
-        out.push_str(&format!("  | {}{}\n", stem, args));
-    }
+    out.push_str(&universe_constructors(
+        &universe.leaves,
+        &universe.wrappings,
+        "BagU",
+        program,
+    ));
     out.push_str("  deriving DecidableEq, Repr\n");
     fs::write(&path, &out)?;
     Ok(())
@@ -809,7 +806,7 @@ pub fn write_bagu_interp_file(
         out.push_str(&line);
     }
     out.push('\n');
-    out.push_str("set_option linter.unusedVariables false\n\n");
+    out.push_str(INTERP_OPTIONS);
 
     out.push_str("abbrev BagU.interp : BagU -> Type\n");
     out.push_str("  | .dummy => Unit\n");
