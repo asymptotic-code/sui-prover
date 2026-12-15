@@ -75,6 +75,7 @@ fn rewrite_function(
 ) -> Result<Function, Stage5Error> {
     let mut ctx = Ctx::new(fid);
     ctx.var_types = var_types;
+    ctx.mentions = count_mentions(&func.body);
     let mut new_params = Vec::with_capacity(func.signature.params.len());
     for p in &func.signature.params {
         let fresh = ctx.fresh(&p.var);
@@ -858,31 +859,29 @@ where
 /// leaves. `While::iter_locals` are intentionally NOT descended (they
 /// are empty in the single-pass flow; skipping preserves loop_state
 /// computation on re-entry over already-stage-5 IR).
-struct RefCollector<'a> {
-    out: &'a mut BTreeSet<VarId>,
-}
+struct RefCollector<F: FnMut(&VarId)>(F);
 
-impl Visitor for RefCollector<'_> {
+impl<F: FnMut(&VarId)> Visitor for RefCollector<F> {
     fn visit_expr(&mut self, e: &Expr) {
         match e {
             Expr::Var(v) | Expr::BorrowLoc(v) => {
-                self.out.insert(v.clone());
+                (self.0)(v);
             }
             Expr::WriteBack {
                 node, child, world, ..
             } => {
-                self.out.insert(child.clone());
+                (self.0)(child);
                 if let BorrowNode::LocalRoot(v) | BorrowNode::Reference(v) = node {
-                    self.out.insert(v.clone());
+                    (self.0)(v);
                 }
                 if let Some(v) = world {
-                    self.out.insert(v.clone());
+                    (self.0)(v);
                 }
             }
             Expr::IsParent { node, child, .. } => {
-                self.out.insert(child.clone());
+                (self.0)(child);
                 if let BorrowNode::LocalRoot(v) | BorrowNode::Reference(v) = node {
-                    self.out.insert(v.clone());
+                    (self.0)(v);
                 }
             }
             Expr::Borrow { step, .. } | Expr::Update { step, .. } => {
@@ -890,7 +889,7 @@ impl Visitor for RefCollector<'_> {
                     df_value: Some(v), ..
                 } = step
                 {
-                    self.out.insert(v.clone());
+                    (self.0)(v);
                 }
                 walk_expr_default(self, e);
             }
@@ -907,19 +906,37 @@ impl Visitor for RefCollector<'_> {
 }
 
 fn collect_refs_block(block: &Block, out: &mut BTreeSet<VarId>) {
-    RefCollector { out }.visit_block(block);
+    RefCollector(|v| {
+        out.insert(v.clone());
+    })
+    .visit_block(block);
 }
 
 fn collect_refs_expr(expr: &Expr, out: &mut BTreeSet<VarId>) {
-    RefCollector { out }.visit_expr(expr);
+    RefCollector(|v| {
+        out.insert(v.clone());
+    })
+    .visit_expr(expr);
 }
 
 fn collect_refs_stmt(stmt: &Stmt, out: &mut BTreeSet<VarId>) {
-    RefCollector { out }.visit_stmt(stmt);
+    RefCollector(|v| {
+        out.insert(v.clone());
+    })
+    .visit_stmt(stmt);
 }
 
 fn collect_refs_tail(tail: &BlockTail, out: &mut BTreeSet<VarId>) {
-    RefCollector { out }.visit_tail(tail);
+    RefCollector(|v| {
+        out.insert(v.clone());
+    })
+    .visit_tail(tail);
+}
+
+fn count_mentions(block: &Block) -> BTreeMap<VarId, usize> {
+    let mut counts = BTreeMap::new();
+    RefCollector(|v| *counts.entry(v.clone()).or_insert(0) += 1).visit_block(block);
+    counts
 }
 
 /// Collects every `VarId` bound by a `Stmt::Let` pattern anywhere in a
@@ -994,6 +1011,7 @@ fn rewrite_path_step(
 /// loop entry, used to detect WriteBack-on-capture chains (an
 /// outer-scope source-name re-bound somewhere inside the body --
 /// the IR signature of mutation propagation through the loop).
+/// `mentions` counts every read in the whole function.
 /// Returns a deterministic sorted list of source-name vars.
 fn compute_loop_state(
     header: &Block,
@@ -1002,6 +1020,7 @@ fn compute_loop_state(
     post_stmts: &[Stmt],
     post_tail: &BlockTail,
     outer_scope: &BTreeMap<VarId, VarId>,
+    mentions: &BTreeMap<VarId, usize>,
 ) -> Vec<VarId> {
     let mut header_refs: BTreeSet<VarId> = BTreeSet::new();
     collect_refs_block(header, &mut header_refs);
@@ -1059,8 +1078,12 @@ fn compute_loop_state(
     //     Sui `test_scenario::next_with_context` World token);
     //   - the header binds it on only some paths, and the condition or the
     //     body reads it -- the unbound path falls through to the older value;
-    //   - it is an outer-scope name the header rebinds and post-loop code
-    //     reads: the restored outer scope would hand back the pre-loop value.
+    //   - it is an outer-scope name the header rebinds and code outside the
+    //     loop reads: the restored outer scope would hand back the pre-loop
+    //     value. That code need not follow the loop in its own block: it can
+    //     follow an enclosing `if`, labeled block or loop, or be an enclosing
+    //     loop's next iteration. A read anywhere outside the loop counts,
+    //     one before it included: at worst that threads an unused value.
     //
     // Everything else the header binds is answered inside the iteration that
     // wrote it. Threading those anyway put dead parameters on every generated
@@ -1068,10 +1091,16 @@ fn compute_loop_state(
     // payload -- an ABI change with nothing behind it. A header bind that only
     // post-loop code reads is already threaded as a `live_out` (below), which
     // captures it at the cond-false exit without widening the carried state.
+    let mut inside: BTreeMap<VarId, usize> = BTreeMap::new();
+    let mut count = RefCollector(|v: &VarId| *inside.entry(v.clone()).or_insert(0) += 1);
+    count.visit_block(header);
+    count.visit_expr(cond);
+    count.visit_block(body);
+    let read_outside = |v: &VarId| mentions.get(v) > inside.get(v);
     state.extend(header_binds.into_iter().filter(|v| {
         header_exposed.contains(v)
             || (!header_must_bind.contains(v) && (cond_refs.contains(v) || body_refs.contains(v)))
-            || (outer_scope.contains_key(v) && post_refs.contains(v))
+            || (outer_scope.contains_key(v) && read_outside(v))
     }));
     state.into_iter().collect()
 }
@@ -1226,7 +1255,15 @@ fn rewrite_while_at_stmt(
     post_tail: &BlockTail,
     ctx: &mut Ctx,
 ) -> Result<Stmt, Stage5Error> {
-    let loop_state = compute_loop_state(header, cond, body, post_stmts, post_tail, &ctx.scope);
+    let loop_state = compute_loop_state(
+        header,
+        cond,
+        body,
+        post_stmts,
+        post_tail,
+        &ctx.scope,
+        &ctx.mentions,
+    );
 
     // Defensive: every `loop_state` var must already be bound in
     // outer scope. The init expression for each iter_local is

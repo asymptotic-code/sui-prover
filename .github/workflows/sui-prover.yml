@@ -228,6 +228,9 @@ jobs:
       - name: Exercise the generation cache
         run: cargo test --locked -p sui-prover --test lean_translate generation_cache -- --nocapture
 
+      - name: Evaluate loop header writes against Move
+        run: cargo test --locked -p sui-prover --test lean_translate loop_header_writes -- --nocapture
+
   internal-tests-stackless-bytecode:
     needs: build-prover
     runs-on: [self-hosted, macOS]

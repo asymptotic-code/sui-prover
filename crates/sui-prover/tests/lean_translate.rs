@@ -4837,6 +4837,155 @@ fn nested_loop_after_keeps_its_aborts() {
     );
 }
 
+const LOOP_HEADER_WRITES_SOURCE: &str = r#"module loophdr::m;
+
+public fun in_if(v: &vector<u64>, go: bool): u64 {
+    let mut last = 0;
+    let mut i = 0;
+    if (go) {
+        while ({ last = i * 2; i < v.length() }) {
+            i = i + 1;
+        };
+    };
+    last
+}
+
+public fun in_block(v: &vector<u64>, x: u64, go: bool): u64 {
+    let mut last = 0;
+    let mut i = 0;
+    'a: {
+        if (!go) return 'a;
+        while ({ last = i * 2; i < v.length() }) {
+            if (v[i] == x) return 'a;
+            i = i + 1;
+        };
+    };
+    last
+}
+
+public fun with_break(v: &vector<u64>, x: u64, go: bool): u64 {
+    let mut last = 0;
+    let mut i = 0;
+    if (go) {
+        while ({ last = i * 2; i < v.length() }) {
+            if (v[i] == x) break;
+            i = i + 1;
+        };
+    };
+    last
+}
+
+public fun nested(n: u64, m: u64): u64 {
+    let mut last = 0;
+    let mut k = 0;
+    while (k < n) {
+        let mut j = 0;
+        while ({ last = k * 10 + j; j < m }) {
+            j = j + 1;
+        };
+        k = k + 1;
+    };
+    last
+}
+
+public fun nested_header(n: u64): u64 {
+    let mut last = 0;
+    let mut acc = 0;
+    let mut k = 0;
+    while ({ acc = acc + last; k < n }) {
+        let mut j = 0;
+        while ({ last = k + j; j < 2 }) {
+            j = j + 1;
+        };
+        k = k + 1;
+    };
+    acc
+}
+
+public fun divides(v: &vector<u64>, go: bool): u64 {
+    let mut last = 0;
+    let mut i = 0;
+    if (go) {
+        while ({ last = i + 1; i < v.length() }) {
+            i = i + 1;
+        };
+    };
+    100 / last
+}
+
+#[spec(prove, target = loophdr::m::in_if, ignore_abort)]
+fun in_if_spec(v: &vector<u64>, go: bool): u64 { in_if(v, go) }
+
+#[spec(prove, target = loophdr::m::in_block, ignore_abort)]
+fun in_block_spec(v: &vector<u64>, x: u64, go: bool): u64 { in_block(v, x, go) }
+
+#[spec(prove, target = loophdr::m::with_break, ignore_abort)]
+fun with_break_spec(v: &vector<u64>, x: u64, go: bool): u64 { with_break(v, x, go) }
+
+#[spec(prove, target = loophdr::m::nested, ignore_abort)]
+fun nested_spec(n: u64, m: u64): u64 { nested(n, m) }
+
+#[spec(prove, target = loophdr::m::nested_header, ignore_abort)]
+fun nested_header_spec(n: u64): u64 { nested_header(n) }
+
+#[spec(prove, target = loophdr::m::divides, ignore_abort)]
+fun divides_spec(v: &vector<u64>, go: bool): u64 { divides(v, go) }
+"#;
+
+/// Every value is what `sui move test` gives for the same call.
+const LOOP_HEADER_WRITES_EVAL: &str = r#"import loophdr.M
+
+open loophdr.M
+
+def v3 : List (BoundedNat (2^64)) := [5, 7, 9]
+
+#guard in_if v3 true = 6
+#guard in_if v3 false = 0
+#guard in_block v3 7 true = 2
+#guard in_block v3 4 true = 6
+#guard in_block v3 7 false = 0
+#guard with_break v3 7 true = 2
+#guard with_break v3 4 true = 6
+#guard with_break v3 7 false = 0
+#guard nested 2 3 = 13
+#guard nested_header 2 = 5
+#guard divides v3 true = 25
+#guard (match divides.aborts v3 true with
+  | .Aborted _ => false
+  | .NoAbort => true)
+#guard (match divides.aborts v3 false with
+  | .Aborted _ => true
+  | .NoAbort => false)
+"#;
+
+/// Regression: a `while` whose condition block writes a variable that code
+/// outside the loop reads. Stage 5 carried the header's write out of the loop
+/// only when the read sat in the loop's own block, so a read after an
+/// enclosing `if` or labeled block, or after (or in the header of) an
+/// enclosing loop, saw the value from before the loop: `in_if v3 true` was 0
+/// where Move returns 6, and `divides.aborts` aborted where Move does not.
+#[test]
+fn loop_header_writes_read_outside_the_loop() {
+    let _cwd = lock_process_cwd();
+    let temp = TempDir::new().expect("tempdir");
+    let (out, generated) =
+        generate_one_module_package(&temp, "loophdr", "m", LOOP_HEADER_WRITES_SOURCE);
+    generated.expect("strict render of loops with header writes");
+
+    if std::env::var("FOXY_SKIP_LAKE_TEST").is_ok() || which("lake").is_none() {
+        eprintln!("lake unavailable or FOXY_SKIP_LAKE_TEST set; skipping the Lean half");
+        return;
+    }
+    lake_build(&out, "loophdr.M");
+    let check = lean_check(&out, "LoopHeaderWritesEval.lean", LOOP_HEADER_WRITES_EVAL);
+    assert!(
+        check.status.success(),
+        "concrete evaluation of the loop header writes failed in {}:\n{}",
+        out.display(),
+        lean_transcript(&check),
+    );
+}
+
 const BRANCH_LOOPS_SOURCE: &str = r#"module branchloops::m;
 
 public fun and_guard(v: &vector<u64>): bool {

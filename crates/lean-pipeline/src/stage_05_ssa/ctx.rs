@@ -31,6 +31,10 @@ pub struct Ctx {
     pub counter: BTreeMap<VarId, u32>,
     /// Active loop nest. `loop_stack[len-1]` is innermost.
     pub loop_stack: Vec<LoopFrame>,
+    /// How often the function mentions each source name. Code outside a
+    /// block mentions a name iff the function does so more often than the
+    /// block.
+    pub mentions: BTreeMap<VarId, usize>,
     /// Best-effort source-name -> Type map for this function (built
     /// pre-walk by `var_types::collect`). Used only by the
     /// `UninitFromZeroIterLoop` path to synthesize a typed `default`
@@ -63,6 +67,7 @@ impl Ctx {
             scope: BTreeMap::new(),
             counter: BTreeMap::new(),
             loop_stack: Vec::new(),
+            mentions: BTreeMap::new(),
             var_types: BTreeMap::new(),
             conservative_header_state: false,
         }

@@ -820,6 +820,99 @@ fn header_bind_read_only_downstream_is_not_carried() {
 }
 
 #[test]
+fn header_write_read_after_an_enclosing_if_is_carried() {
+    //   let last = 0; let i = 0;
+    //   if (go) { while ({ last = i + 1; i < n }) { i = i + 1 } };
+    //   last
+    //
+    // The read of `last` follows the `if`, not the loop in its own block.
+    // Unless the loop carries the header's write out, the `if` hands back
+    // the pre-loop `last`.
+    let header = Block {
+        stmts: vec![Stmt::Let {
+            pattern: vec![Some("last".into())],
+            value: Expr::BinOp {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Var("i".into())),
+                rhs: Box::new(lit_u64(1)),
+            },
+        }],
+        tail: BlockTail::Value(Expr::Unit),
+    };
+    let body = Block {
+        stmts: vec![Stmt::Let {
+            pattern: vec![Some("i".into())],
+            value: Expr::BinOp {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Var("i".into())),
+                rhs: Box::new(lit_u64(1)),
+            },
+        }],
+        tail: BlockTail::Continue {
+            level: 0,
+            value: Box::new(Expr::Unit),
+        },
+    };
+    let cond = Expr::BinOp {
+        op: BinOp::Lt,
+        lhs: Box::new(Expr::Var("i".into())),
+        rhs: Box::new(Expr::Var("n".into())),
+    };
+    let mut p = one_fn_program(
+        vec![
+            Stmt::Let {
+                pattern: vec![Some("last".into())],
+                value: lit_u64(0),
+            },
+            Stmt::Let {
+                pattern: vec![Some("i".into())],
+                value: lit_u64(0),
+            },
+            Stmt::Eval(Expr::If {
+                cond: Box::new(Expr::Var("go".into())),
+                then_branch: Box::new(Block {
+                    stmts: vec![while_eval(header, cond, body)],
+                    tail: BlockTail::Value(Expr::Unit),
+                }),
+                else_branch: Box::new(Block {
+                    stmts: vec![],
+                    tail: BlockTail::Value(Expr::Unit),
+                }),
+            }),
+        ],
+        Expr::Var("last".into()),
+        vec![param("go", Type::Bool), param("n", Type::UInt(64))],
+        Type::UInt(64),
+    );
+    run(&mut p).unwrap();
+
+    let body = body_of(&p);
+    let then_branch = match &body.stmts[2] {
+        Stmt::Let {
+            value: Expr::If { then_branch, .. },
+            ..
+        } => then_branch,
+        other => panic!("expected the phi Let of the if, got {:?}", other),
+    };
+    let inits: Vec<&Expr> = match &then_branch.stmts[0] {
+        Stmt::Let {
+            value: Expr::While { iter_locals, .. },
+            ..
+        } => iter_locals.iter().map(|(_, init)| init).collect(),
+        other => panic!("expected loop-result Let, got {:?}", other),
+    };
+    assert!(
+        inits.contains(&&Expr::Var("last_0".into())),
+        "the header's write to `last` must be carried out of the loop: {inits:?}"
+    );
+    assert_ne!(
+        body.tail,
+        BlockTail::Value(Expr::Var("last_0".into())),
+        "the function must return the loop's `last`, not the pre-loop one"
+    );
+}
+
+#[test]
 fn defensive_uninit_in_cond_only_rejects() {
     // while (x < n) { let x = x + 1 };
     // `x` is referenced in cond and rebound in body, but never in
