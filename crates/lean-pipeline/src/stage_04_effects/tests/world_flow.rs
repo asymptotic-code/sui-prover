@@ -1052,19 +1052,27 @@ fn abort_loop_step_carrier_preserves_current_world_and_snapshots() {
     ));
 }
 
-/// A loop that hands World on, split into a step and its matcher:
-/// `source.aborts.while_0_step` (1) advances World once and packs
-/// `cont(cont_world)` or `done((1, done_world))`; `source.aborts.while_0` (2)
-/// goes round on `cont` and returns `result` on `done(r)`.
+/// A loop split into a step and its matcher: `source.aborts.while_0_step` (1)
+/// advances World once and packs `cont(cont_world)` or `done((1, done_world))`,
+/// or `done(1)` without `done_world`, as a loop computing a verdict does;
+/// `source.aborts.while_0` (2) goes round on `cont` and returns `result` on
+/// `done(r)`.
 fn check_split_loop(
     cont_world: &str,
-    done_world: &str,
+    done_world: Option<&str>,
     result: Expr,
 ) -> [Result<(), crate::stage_04_effects::world_flow::WorldFlowError>; 2] {
     let mut program = program_with(Vec::new());
     let world_id = ensure_world_struct(&mut program);
     let step_id = world_id + 1;
-    let result_type = Type::Tuple(vec![Type::UInt(64), world_type(world_id)]);
+    let result_type = match done_world {
+        Some(_) => Type::Tuple(vec![Type::UInt(64), world_type(world_id)]),
+        None => Type::UInt(64),
+    };
+    let done = match done_world {
+        Some(world) => Expr::Tuple(vec![lit_u64(1), Expr::Var(world.into())]),
+        None => lit_u64(1),
+    };
     let field = |name: &str, field_type| Field {
         name: name.into(),
         field_type,
@@ -1128,10 +1136,7 @@ fn check_split_loop(
             Expr::If {
                 cond: Box::new(Expr::Const(crate::ir::Const::Bool(true))),
                 then_branch: Box::new(Block::just(pack(0, Expr::Var(cont_world.into())))),
-                else_branch: Box::new(Block::just(pack(
-                    1,
-                    Expr::Tuple(vec![lit_u64(1), Expr::Var(done_world.into())]),
-                ))),
+                else_branch: Box::new(Block::just(pack(1, done))),
             },
         ),
     );
@@ -1179,15 +1184,18 @@ fn a_split_loop_hands_on_the_world_its_step_left() {
     let r = || Expr::Var("r".into());
 
     assert_eq!(
-        check_split_loop("world_2", "world_2", r()),
+        check_split_loop("world_2", Some("world_2"), r()),
         [Ok(()), Ok(())]
     );
     // Either variant built from the World the step started with loses a write.
-    assert_eq!(check_split_loop("world_1", "world_2", r())[0], stale);
-    assert_eq!(check_split_loop("world_2", "world_1", r())[0], stale);
+    assert_eq!(check_split_loop("world_1", Some("world_2"), r())[0], stale);
+    assert_eq!(check_split_loop("world_2", Some("world_1"), r())[0], stale);
     // So does a matcher that returns its own World instead of the step's.
     let own = Expr::Tuple(vec![lit_u64(1), Expr::Var("world_1".into())]);
-    assert_eq!(check_split_loop("world_2", "world_2", own)[1], stale);
+    assert_eq!(check_split_loop("world_2", Some("world_2"), own)[1], stale);
+    // A verdict loop's `done` hands no World on; its `cont` still must.
+    assert_eq!(check_split_loop("world_2", None, r()), [Ok(()), Ok(())]);
+    assert_eq!(check_split_loop("world_1", None, r())[0], stale);
 }
 
 #[test]

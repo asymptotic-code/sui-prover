@@ -724,6 +724,7 @@ impl Checker<'_> {
                 &arg_flows,
                 self.program,
                 self.world_id,
+                input.expect("checked against the current World above"),
                 state.current,
             )
             .unwrap_or_else(|| unknown_for_type(&return_type, self.world_id));
@@ -1409,12 +1410,17 @@ fn unknown_for_type(ty: &Type, world_id: StructId) -> ValueFlow {
     }
 }
 
+/// What a call of a loop step returns. A variant that hands World on carries
+/// the step's newest World, `current`, and its arm goes on with it; one that
+/// does not, `done` of a loop computing a verdict, goes on with `input`, the
+/// World the step was called with.
 fn loop_step_flow(
     return_type: &Type,
     signature: &crate::ir::Signature,
     arg_flows: &[ValueFlow],
     program: &Program,
     world_id: StructId,
+    input: Token,
     current: Token,
 ) -> Option<ValueFlow> {
     let (struct_id, type_args, structure) = loop_step_struct(return_type, program)?;
@@ -1423,7 +1429,7 @@ fn loop_step_flow(
     let variants = variants
         .iter()
         .map(|variant| {
-            let world_field = world_fields.as_ref().map(|fields| fields[&variant.tag]);
+            let world_field = world_fields.get(&variant.tag).copied();
             let fields = variant
                 .fields
                 .iter()
@@ -1445,8 +1451,12 @@ fn loop_step_flow(
             (
                 variant.tag,
                 VariantFlow {
-                    current,
-                    refinable: false,
+                    current: if world_field.is_some() {
+                        current
+                    } else {
+                        input
+                    },
+                    refinable: true,
                     fields,
                 },
             )
@@ -1477,16 +1487,14 @@ fn loop_step_struct<'a>(
 
 /// Per variant of a loop step, the field holding the World the step leaves
 /// behind: the next iteration's World in `cont`, the loop's result in `done`.
-/// `None` when `done` hands no World back, as in a loop computing a verdict.
-fn step_world_fields(
-    structure: &crate::ir::Struct,
-    world_id: StructId,
-) -> Option<BTreeMap<usize, usize>> {
+/// A loop computing a verdict hands no World back in `done`, which is then
+/// missing here.
+fn step_world_fields(structure: &crate::ir::Struct, world_id: StructId) -> BTreeMap<usize, usize> {
     structure
         .variants
-        .as_ref()?
         .iter()
-        .map(|variant| {
+        .flatten()
+        .filter_map(|variant| {
             let params: Vec<Param> = variant
                 .fields
                 .iter()
@@ -1508,11 +1516,11 @@ fn step_world_fields(
 
 fn step_hands_on_world(return_type: &Type, program: &Program, world_id: StructId) -> bool {
     loop_step_struct(return_type, program)
-        .is_some_and(|(_, _, structure)| step_world_fields(structure, world_id).is_some())
+        .is_some_and(|(_, _, structure)| !step_world_fields(structure, world_id).is_empty())
 }
 
-/// A step that hands World on must do so in whichever variant it returns, and
-/// with the version current where it built that variant.
+/// Every variant of a step that hands World on must do so with the version
+/// current where the step built it.
 fn step_carries_current(
     return_type: &Type,
     value: &ValueFlow,
@@ -1523,9 +1531,10 @@ fn step_carries_current(
     let Some((struct_id, _, structure)) = loop_step_struct(return_type, program) else {
         return true;
     };
-    let Some(world_fields) = step_world_fields(structure, world_id) else {
+    let world_fields = step_world_fields(structure, world_id);
+    if world_fields.is_empty() {
         return true;
-    };
+    }
     let ValueFlow::Enum {
         struct_id: actual,
         base,
@@ -1537,7 +1546,9 @@ fn step_carries_current(
     *actual == struct_id
         && *base == current
         && variants.iter().all(|(tag, flow)| {
-            let index = world_fields[tag];
+            let Some(&index) = world_fields.get(tag) else {
+                return true;
+            };
             structure
                 .variant_by_tag(*tag)
                 .and_then(|variant| variant.fields.get(index))
