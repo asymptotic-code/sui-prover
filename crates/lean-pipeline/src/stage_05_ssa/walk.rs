@@ -1174,6 +1174,7 @@ fn rewrite_path_step(
 /// loop entry, used to detect WriteBack-on-capture chains (an
 /// outer-scope source-name re-bound somewhere inside the body --
 /// the IR signature of mutation propagation through the loop).
+/// `mentions` counts every read in the whole function.
 /// Returns a deterministic sorted list of source-name vars.
 fn compute_loop_state(
     header: &Block,
@@ -1182,6 +1183,7 @@ fn compute_loop_state(
     post_stmts: &[Stmt],
     post_tail: &BlockTail,
     outer_scope: &BTreeMap<VarId, VarId>,
+    mentions: &BTreeMap<VarId, usize>,
 ) -> Vec<VarId> {
     let mut header_refs: BTreeSet<VarId> = BTreeSet::new();
     collect_refs_block(header, &mut header_refs);
@@ -1239,8 +1241,12 @@ fn compute_loop_state(
     //     Sui `test_scenario::next_with_context` World token);
     //   - the header binds it on only some paths, and the condition or the
     //     body reads it -- the unbound path falls through to the older value;
-    //   - it is an outer-scope name the header rebinds and post-loop code
-    //     reads: the restored outer scope would hand back the pre-loop value.
+    //   - it is an outer-scope name the header rebinds and code outside the
+    //     loop reads: the restored outer scope would hand back the pre-loop
+    //     value. That code need not follow the loop in its own block: it can
+    //     follow an enclosing `if`, labeled block or loop, or be an enclosing
+    //     loop's next iteration. A read anywhere outside the loop counts,
+    //     one before it included: at worst that threads an unused value.
     //
     // Everything else the header binds is answered inside the iteration that
     // wrote it. Threading those anyway put dead parameters on every generated
@@ -1248,10 +1254,16 @@ fn compute_loop_state(
     // payload -- an ABI change with nothing behind it. A header bind that only
     // post-loop code reads is already threaded as a `live_out` (below), which
     // captures it at the cond-false exit without widening the carried state.
+    let mut inside: BTreeMap<VarId, usize> = BTreeMap::new();
+    let mut count = RefCollector(|v: &VarId| *inside.entry(v.clone()).or_insert(0) += 1);
+    count.visit_block(header);
+    count.visit_expr(cond);
+    count.visit_block(body);
+    let read_outside = |v: &VarId| mentions.get(v) > inside.get(v);
     state.extend(header_binds.into_iter().filter(|v| {
         header_exposed.contains(v)
             || (!header_must_bind.contains(v) && (cond_refs.contains(v) || body_refs.contains(v)))
-            || (outer_scope.contains_key(v) && post_refs.contains(v))
+            || (outer_scope.contains_key(v) && read_outside(v))
     }));
     state.into_iter().collect()
 }
@@ -1406,7 +1418,15 @@ fn rewrite_while_at_stmt(
     post_tail: &BlockTail,
     ctx: &mut Ctx,
 ) -> Result<Stmt, Stage5Error> {
-    let loop_state = compute_loop_state(header, cond, body, post_stmts, post_tail, &ctx.scope);
+    let loop_state = compute_loop_state(
+        header,
+        cond,
+        body,
+        post_stmts,
+        post_tail,
+        &ctx.scope,
+        &ctx.mentions,
+    );
 
     // Defensive: every `loop_state` var must already be bound in
     // outer scope. The init expression for each iter_local is
