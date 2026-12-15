@@ -220,7 +220,7 @@ jobs:
           cargo test --locked -p sui-prover --lib lean::
 
       - name: Build the generated Lean playground
-        run: cargo test --locked -p sui-prover --test lean_translate playground_lake_builds -- --nocapture
+        run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture playground_lake_builds more_plain_types
 
       - name: Exercise proof seeding and the proof audit
         run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture proof_audit_rejects_seeded_sorries unmodelled

@@ -32,7 +32,7 @@ use crate::ir::{Program, Type};
 use super::dyn_type_universe::{
     classify, collect_bag_containing_struct_ids, collect_struct_modules,
     inherit_spec_companion_typeparam_deps, leaf_fqn, lean_str, mangle, struct_base_fqn,
-    universe_constructors, wrapping_ctor_name, DynTypeUniverse, WrappingStruct,
+    universe_constructors, wrapping_ctor_name, DynTypeUniverse, WrappingStruct, INTERP_OPTIONS,
 };
 use super::escape;
 use super::ty;
@@ -806,7 +806,7 @@ pub fn write_bagu_interp_file(
         out.push_str(&line);
     }
     out.push('\n');
-    out.push_str("set_option linter.unusedVariables false\n\n");
+    out.push_str(INTERP_OPTIONS);
 
     out.push_str("abbrev BagU.interp : BagU -> Type\n");
     out.push_str("  | .dummy => Unit\n");

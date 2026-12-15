@@ -1657,6 +1657,12 @@ pub(crate) fn bcs_serialize_wrapping_body_in(
     }
 }
 
+/// File options of the generated `*Interp.lean` files. `decEqInterp` and
+/// `serialize` elaborate one arm per type in a single definition, which passes
+/// Lean's default of 200000 heartbeats in a package with a few hundred types.
+pub(crate) const INTERP_OPTIONS: &str =
+    "set_option maxHeartbeats 8000000\nset_option linter.unusedVariables false\n\n";
+
 pub fn write_ty_code_interp_file(
     universe: &DynTypeUniverse,
     context: &super::context::RenderContext<'_>,
@@ -1720,7 +1726,7 @@ pub fn write_ty_code_interp_file(
         out.push_str(&line);
     }
     out.push('\n');
-    out.push_str("set_option linter.unusedVariables false\n\n");
+    out.push_str(INTERP_OPTIONS);
 
     // Interp cases.
     out.push_str("abbrev TyCode.interp : TyCode -> Type\n");
