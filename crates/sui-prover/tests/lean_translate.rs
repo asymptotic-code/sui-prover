@@ -4690,6 +4690,141 @@ fn labeled_block_hands_on_the_world_of_the_taken_exit() {
     generate_and_evaluate("shelf", "gate", GATE_SOURCE, "shelf.Gate", GATE_EVAL);
 }
 
+const RATES_SOURCE: &str = r#"module rates::m;
+
+use sui::dynamic_field as df;
+
+public struct Book has key { id: UID }
+
+fun rate(book: &Book, key: u64): Option<u64> {
+    if (df::exists_(&book.id, key)) option::some(*df::borrow<u64, u64>(&book.id, key))
+    else option::none()
+}
+
+fun store(book: &mut Book, key: u64, value: u64) {
+    if (df::exists_(&book.id, key)) { *df::borrow_mut<u64, u64>(&mut book.id, key) = value }
+    else { df::add(&mut book.id, key, value) }
+}
+
+/// Reads every rate, scans them with `any!`, then writes each key: 1 when it
+/// has no rate and another key has one, else 0.
+public fun restamp(book: &mut Book, keys: vector<u64>) {
+    let mut rates = keys.map_ref!(|key| rate(book, *key));
+    let any_rate = rates.any!(|rate| rate.is_some());
+    keys.do!(|key| {
+        let rate = rates.remove(0);
+        store(book, key, if (rate.is_none() && any_rate) 1 else 0);
+    });
+}
+
+/// The number of reads `probe` counted, under key 0.
+fun reads(book: &Book): u64 {
+    if (df::exists_(&book.id, 0u64)) *df::borrow<u64, u64>(&book.id, 0u64) else 0
+}
+
+/// `rate`, counting the read.
+fun probe(book: &mut Book, key: u64): Option<u64> {
+    let n = reads(book);
+    store(book, 0, n + 1);
+    rate(book, key)
+}
+
+/// `restamp` whose reads write: the loop after the scan must see every read
+/// counted.
+public fun recount(book: &mut Book, keys: vector<u64>) {
+    let n = keys.length();
+    let mut rates = keys.map_ref!(|key| probe(book, *key));
+    let any_rate = rates.any!(|rate| rate.is_some());
+    keys.do!(|key| {
+        let rate = rates.remove(0);
+        assert!(reads(book) >= n, 4);
+        store(book, key, if (rate.is_none() && any_rate) 1 else 0);
+    });
+}
+
+#[spec(prove, target = rates::m::restamp, ignore_abort)]
+fun restamp_spec(book: &mut Book, keys: vector<u64>) { restamp(book, keys) }
+
+#[spec(prove, target = rates::m::recount, ignore_abort)]
+fun recount_spec(book: &mut Book, keys: vector<u64>) { recount(book, keys) }
+"#;
+
+const RATES_EVAL: &str = r#"import rates.M
+
+open rates.M
+
+set_option linter.unusedSimpArgs false
+
+abbrev N := BoundedNat (2^64)
+abbrev book : Mutation Book := Prover.Mutation.Mutation.ofLocal 0 { id := default }
+/-- Key 1 has a rate, key 2 has none, and nothing has been read. -/
+abbrev world : World := Dynamic_field.add N N default 1 10 default
+
+syntax "run" "[" Lean.Parser.Tactic.simpLemma,* "]" : tactic
+macro_rules
+  | `(tactic| run [$loops,*]) =>
+    `(tactic| (simp (decide := true) only [$loops,*, ↓reduceIte] <;> rfl))
+
+-- The expected values and verdicts are the Move VM's for the same calls.
+
+def after := restamp book [1, 2] world
+def unrated := restamp book [1, 2] default
+
+-- 1 has a rate, so it is written 0; 2 has none while 1 has one, so 1.
+example : (rate after.1.val 1 after.2).1 = MoveOption.some N 0 := by
+  run [after, restamp, restamp.while_0.eq_def, restamp.while_0.after, restamp.labeled_0,
+    restamp.labeled_0.while_0.eq_def, restamp.while_1.eq_def, restamp.while_1.after]
+example : (rate after.1.val 2 after.2).1 = MoveOption.some N 1 := by
+  run [after, restamp, restamp.while_0.eq_def, restamp.while_0.after, restamp.labeled_0,
+    restamp.labeled_0.while_0.eq_def, restamp.while_1.eq_def, restamp.while_1.after]
+-- No key has a rate: each is written 0.
+example : (rate unrated.1.val 2 unrated.2).1 = MoveOption.some N 0 := by
+  run [unrated, restamp, restamp.while_0.eq_def, restamp.while_0.after, restamp.labeled_0,
+    restamp.labeled_0.while_0.eq_def, restamp.labeled_0.while_0.after, restamp.while_1.eq_def,
+    restamp.while_1.after]
+
+def counted := recount book [1, 2] world
+
+-- Both reads are counted, and the writes after the scan are those of `restamp`.
+example : (reads counted.1.val counted.2).1 = 2 := by
+  run [counted, recount, recount.while_0.eq_def, recount.while_0.after, recount.labeled_0,
+    recount.labeled_0.while_0.eq_def, recount.while_1.eq_def, recount.while_1.after]
+example : (rate counted.1.val 2 counted.2).1 = MoveOption.some N 1 := by
+  run [counted, recount, recount.while_0.eq_def, recount.while_0.after, recount.labeled_0,
+    recount.labeled_0.while_0.eq_def, recount.while_1.eq_def, recount.while_1.after]
+
+-- The `assert!` after the scan sees both reads counted, so nothing aborts. With
+-- the World from before the reads it would see none and abort with 4.
+example : recount.aborts book [1, 2] world = .NoAbort := by
+  repeat (first
+    | rfl
+    | ((try conv => lhs; whnf)
+       (first
+         | unfold recount.aborts.while_0
+         | unfold recount.aborts.labeled_0.while_0
+         | unfold recount.aborts.while_1)))
+
+example : restamp.aborts book [1, 2] world = .NoAbort := by
+  repeat (first
+    | rfl
+    | ((try conv => lhs; whnf)
+       (first
+         | unfold restamp.aborts.while_0
+         | unfold restamp.aborts.labeled_0.while_0
+         | unfold restamp.aborts.while_1)))
+"#;
+
+/// In an `.aborts` companion, the `any!` loop carries the World the code after
+/// it reads beside the one it goes on with. The World check took the first of
+/// them for the loop's own, found it older than the current one and stopped
+/// the generation of the whole package, which generated before. `recount`'s
+/// reads write World, so its two Worlds differ: the evaluation pins that the
+/// `assert!` after the scan reads the one the reads left.
+#[test]
+fn labeled_block_hands_on_the_world_its_reads_left() {
+    generate_and_evaluate("rates", "m", RATES_SOURCE, "rates.M", RATES_EVAL);
+}
+
 const BLOCK_EXITS_SOURCE: &str = r#"module exits::m;
 
 /// A hit leaves before `other` is written, after `seen`, which nothing after

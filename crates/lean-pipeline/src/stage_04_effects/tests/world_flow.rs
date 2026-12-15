@@ -1198,6 +1198,155 @@ fn a_split_loop_hands_on_the_world_its_step_left() {
     assert_eq!(check_split_loop("world_1", None, r())[0], stale);
 }
 
+/// A loop nested in a labeled block of an `.aborts` companion carries two
+/// Worlds: `__la_w0`, one the code after the block reads, and `__la_world_w`,
+/// the one the loop goes on with. The step (1) writes World when `write` is
+/// set and packs `cont(__la_w0, live)`; the matcher (2) goes round on `cont`.
+fn check_labeled_split_loop(
+    write: bool,
+    live: &str,
+) -> [Result<(), crate::stage_04_effects::world_flow::WorldFlowError>; 2] {
+    let mut program = program_with(Vec::new());
+    let world_id = ensure_world_struct(&mut program);
+    let step_id = world_id + 1;
+    let worlds = || {
+        vec![
+            param("__la_w0", world_type(world_id)),
+            param("__la_world_w", world_type(world_id)),
+        ]
+    };
+    let field = |name: &str, field_type| Field {
+        name: name.into(),
+        field_type,
+    };
+    program.structs.insert(
+        step_id,
+        Struct {
+            module_id: 0,
+            name: "source_aborts_labeled_0_while_0_Step".into(),
+            qualified_name: "MyProject::m::source_aborts_labeled_0_while_0_Step".into(),
+            type_params: Vec::new(),
+            fields: Vec::new(),
+            variants: Some(vec![
+                Variant {
+                    name: "cont".into(),
+                    tag: 0,
+                    fields: vec![
+                        field("__la_w0", world_type(world_id)),
+                        field("__la_world_w", world_type(world_id)),
+                    ],
+                },
+                Variant {
+                    name: "done".into(),
+                    tag: 1,
+                    fields: vec![field("r", Type::UInt(64))],
+                },
+            ]),
+            is_native: false,
+        },
+    );
+    program.functions.insert(0, step(world_id));
+
+    let step_type = Type::Struct {
+        struct_id: step_id,
+        type_args: Vec::new(),
+    };
+    let mut add = |id: FunId, name: &str, return_type, body| {
+        let mut function = func(
+            name,
+            sig(worlds(), return_type),
+            body,
+            FuncOpts {
+                effects: Effects::PURE,
+                ..Default::default()
+            },
+        );
+        function.kind = FunctionKind::Synthetic;
+        program.functions.insert(id, function);
+    };
+    let writes = if write {
+        vec![Stmt::Let {
+            pattern: vec![Some("world_2".into())],
+            value: call_step("__la_world_w"),
+        }]
+    } else {
+        Vec::new()
+    };
+    add(
+        1,
+        "source.aborts.labeled_0.while_0_step",
+        step_type,
+        body(
+            writes,
+            Expr::If {
+                cond: Box::new(Expr::Const(crate::ir::Const::Bool(true))),
+                then_branch: Box::new(Block::just(Expr::Pack {
+                    struct_id: step_id,
+                    type_args: Vec::new(),
+                    variant: Some(0),
+                    fields: vec![Expr::Var("__la_w0".into()), Expr::Var(live.into())],
+                })),
+                else_branch: Box::new(Block::just(Expr::Pack {
+                    struct_id: step_id,
+                    type_args: Vec::new(),
+                    variant: Some(1),
+                    fields: vec![lit_u64(1)],
+                })),
+            },
+        ),
+    );
+    let call = |fun, carried: &str, live: &str| Expr::Call {
+        fun,
+        type_args: Vec::new(),
+        args: vec![Expr::Var(carried.into()), Expr::Var(live.into())],
+    };
+    add(
+        2,
+        "source.aborts.labeled_0.while_0",
+        Type::UInt(64),
+        body(
+            Vec::new(),
+            Expr::Match {
+                struct_id: step_id,
+                selector: Box::new(call(1, "__la_w0", "__la_world_w")),
+                cases: vec![
+                    MatchArm {
+                        variant: 0,
+                        bindings: vec!["carried".into(), "next".into()],
+                        body: Box::new(Block::just(call(2, "carried", "next"))),
+                    },
+                    MatchArm {
+                        variant: 1,
+                        bindings: vec!["r".into()],
+                        body: Box::new(Block::just(Expr::Var("r".into()))),
+                    },
+                ],
+            },
+        ),
+    );
+    [1, 2].map(|id| {
+        crate::stage_04_effects::world_flow::check_function(
+            &program.functions[&id],
+            &program,
+            world_id,
+        )
+    })
+}
+
+#[test]
+fn a_labeled_split_loop_goes_on_with_its_own_world() {
+    let stale = Err(crate::stage_04_effects::world_flow::WorldFlowError::StaleToken);
+    // The carried World is not the loop's: it may be older than the live one.
+    assert_eq!(
+        check_labeled_split_loop(false, "__la_world_w"),
+        [Ok(()), Ok(())]
+    );
+    assert_eq!(check_labeled_split_loop(true, "world_2"), [Ok(()), Ok(())]);
+    // A step that writes and goes round with the World it started with loses
+    // the write.
+    assert_eq!(check_labeled_split_loop(true, "__la_world_w")[0], stale);
+}
+
 #[test]
 fn world_routed_writeback_must_consume_the_latest_world() {
     let mut program = program_with(Vec::new());

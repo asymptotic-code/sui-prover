@@ -12,7 +12,7 @@ use crate::ir::{
 
 use super::common::{
     direct_world_positions, function_lifecycle_world_position, is_world_type,
-    lifecycle_world_position, type_carries_world,
+    lifecycle_world_position, live_accumulator_world_position, type_carries_world,
 };
 use crate::ir::names::is_aborts_family_name;
 
@@ -1488,7 +1488,9 @@ fn loop_step_struct<'a>(
 /// Per variant of a loop step, the field holding the World the step leaves
 /// behind: the next iteration's World in `cont`, the loop's result in `done`.
 /// A loop computing a verdict hands no World back in `done`, which is then
-/// missing here.
+/// missing here. A loop nested in a labeled block also carries the Worlds the
+/// code after the block reads; its own is the one its step function goes on
+/// with ([`function_lifecycle_world_position`]).
 fn step_world_fields(structure: &crate::ir::Struct, world_id: StructId) -> BTreeMap<usize, usize> {
     structure
         .variants
@@ -1504,11 +1506,13 @@ fn step_world_fields(structure: &crate::ir::Struct, world_id: StructId) -> BTree
                     ty: field.field_type.clone(),
                 })
                 .collect();
-            let field = lifecycle_world_position(&params, world_id).or_else(|| {
-                params
-                    .iter()
-                    .position(|param| direct_world_positions(&param.ty, world_id).len() == 1)
-            })?;
+            let field = live_accumulator_world_position(&params, world_id)
+                .or_else(|| lifecycle_world_position(&params, world_id))
+                .or_else(|| {
+                    params
+                        .iter()
+                        .position(|param| direct_world_positions(&param.ty, world_id).len() == 1)
+                })?;
             Some((variant.tag, field))
         })
         .collect()
