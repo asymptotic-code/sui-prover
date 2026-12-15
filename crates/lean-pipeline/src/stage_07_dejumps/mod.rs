@@ -153,13 +153,6 @@ pub enum Stage7Error {
     /// A loop jump occurs inside an operand whose remaining evaluation
     /// context cannot yet be represented without changing evaluation order.
     JumpInOperand,
-    /// `return` (out of the function) inside a labeled block that has another
-    /// exit. The block becomes a helper function, whose `return` leaves the
-    /// block only.
-    ReturnInsideLabeledBlock {
-        function: FunId,
-        function_name: String,
-    },
     /// Catch-all for `type_of` failures inside loop extraction's
     /// `map_type_err`.
     UnexpectedWhile,

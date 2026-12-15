@@ -599,8 +599,8 @@ impl<V: TypedScopeVisitor> TypedWalker<'_, V> {
                 Ok(())
             }
             // Before stage 5 a labeled block is a statement whose bindings
-            // ESCAPE to the enclosing scope: the code after it reads
-            // `ika_system::authorize_upgrade`'s `$t3`. Walk it OPEN so they
+            // ESCAPE to the enclosing scope, where the code after it reads
+            // them. Walk it OPEN so they
             // persist. From stage 5 on the surrounding `Stmt::Let` binds what
             // the block hands on, and its names are its own. Mirrors the
             // While-header open-walk and `ir::validate`.

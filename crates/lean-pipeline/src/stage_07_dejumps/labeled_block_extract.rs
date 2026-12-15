@@ -10,6 +10,11 @@
 //! 3. Replaces the block with a call to the helper. The surrounding statement
 //!    stays as it is.
 //!
+//! A `return` inside such a helper leaves the helper, not the function. Only
+//! the block the function's result is ([`tail_block`]) may hold one; any other
+//! function that does is rendered as unmodelled, and the rest of the package
+//! translates as usual.
+//!
 //! Runs BEFORE `loop_extract` so any `Expr::While` inside a
 //! LabeledBlock body lands inside the helper, where `loop_extract`
 //! then extracts it normally (with the helper's return type now being
@@ -17,17 +22,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::option_aborts::{ensure_aborts_types, OPTION_SOME_TAG};
+use super::option_aborts::{ensure_aborts_types, AbortsTypeIds, OPTION_SOME_TAG};
 use super::Stage7Error;
 use crate::ir::analysis::free_vars::free_vars;
 use crate::ir::analysis::type_of::type_of;
+use crate::ir::builder::tuple_or_single;
 use crate::ir::expr::{Block, BlockTail, Expr, Stmt};
 use crate::ir::function::{
     AbortBit, DetBit, Effects, Function, FunctionKind, MutLevel, Param, Signature, SpecKind,
 };
 use crate::ir::ty::{Const, Type};
-use crate::ir::visit::{walk_tail_default, Visitor};
-use crate::ir::{FunId, ModId, Program, StructId, VarId};
+use crate::ir::visit::{walk_expr_default, walk_tail_default, Visitor};
+use crate::ir::{FunId, ModId, Program, VarId};
 
 struct ExtractCtx<'p> {
     program: &'p mut Program,
@@ -35,8 +41,8 @@ struct ExtractCtx<'p> {
     parent_module: ModId,
     parent_name: String,
     parent_type_params: Vec<String>,
-    /// The abort-verdict type, when the parent is an `.aborts` companion.
-    verdict: Option<StructId>,
+    /// The abort-verdict types, when the parent is an `.aborts` companion.
+    verdict: Option<AbortsTypeIds>,
     next_fid: FunId,
     slot_counters: BTreeMap<FunId, u32>,
 }
@@ -47,6 +53,7 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
     // share the FunId space; maxing over functions alone could collide
     // with one and overwrite its decl. Every other helper-allocating
     // pass uses the shared function-id namespace; this one must too.
+    leave_unmodelled_what_returns_through_a_helper(program);
     let mut next_fid: FunId = program.next_function_id();
     let mut slot_counters: BTreeMap<FunId, u32> = BTreeMap::new();
 
@@ -84,7 +91,7 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
                 ..
             }
         )
-        .then(|| ensure_aborts_types(program).option);
+        .then(|| ensure_aborts_types(program));
         let mut ctx = ExtractCtx {
             program,
             parent_fid: fid,
@@ -103,13 +110,124 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
     Ok(())
 }
 
+/// Render as unmodelled every function with a `return` that would leave a
+/// helper only, with the body of a stub (`lift_function_stub`), and its
+/// `.aborts` companion with the verdict that body has.
+fn leave_unmodelled_what_returns_through_a_helper(program: &mut Program) {
+    let stray: Vec<FunId> = program
+        .functions
+        .iter()
+        .filter(|(_, f)| {
+            !matches!(
+                f.kind,
+                FunctionKind::LoopBody { .. }
+                    | FunctionKind::LoopAfter { .. }
+                    | FunctionKind::Spec {
+                        kind: SpecKind::Aborts,
+                        ..
+                    }
+            ) && returns_through_a_helper(&f.body)
+        })
+        .map(|(fid, _)| *fid)
+        .collect();
+    let code = || {
+        Expr::Const(Const::UInt {
+            bits: 64,
+            value: ethnum::U256::ZERO,
+        })
+    };
+    for fid in stray {
+        eprintln!(
+            "lean: `{}` returns from inside a labeled block -- rendered as unmodelled",
+            program.functions[&fid].name
+        );
+        program.functions.get_mut(&fid).unwrap().body = Block {
+            stmts: Vec::new(),
+            tail: BlockTail::Abort {
+                code: Box::new(code()),
+            },
+        };
+        let companions: Vec<FunId> = program
+            .functions
+            .iter()
+            .filter(|(_, f)| {
+                matches!(
+                    f.kind,
+                    FunctionKind::Spec { kind: SpecKind::Aborts, target } if target == fid
+                )
+            })
+            .map(|(companion, _)| *companion)
+            .collect();
+        for companion in companions {
+            let aborted = ensure_aborts_types(program).make_some(code());
+            program.functions.get_mut(&companion).unwrap().body = Block::just(aborted);
+        }
+        program.unmodelled_functions.insert(fid);
+    }
+}
+
+/// Whether a `return` sits in a labeled block that becomes a helper, other
+/// than the function's [`tail_block`]. Read before inner blocks are extracted,
+/// a block can look like a helper that `lower_labeled_block` then inlines,
+/// never the other way round.
+fn returns_through_a_helper(body: &Block) -> bool {
+    struct Find {
+        tail_block: Option<*const Block>,
+        found: bool,
+    }
+    impl Visitor for Find {
+        fn visit_expr(&mut self, e: &Expr) {
+            if let Expr::LabeledBlock { body, .. } = e {
+                let tail = self.tail_block == Some(&**body as *const Block);
+                self.found |= !tail && becomes_a_helper(body) && returns_from_function(body);
+            }
+            walk_expr_default(self, e);
+        }
+    }
+    let mut find = Find {
+        tail_block: tail_block(body).map(|b| b as *const Block),
+        found: false,
+    };
+    find.visit_block(body);
+    find.found
+}
+
+/// The labeled block that is the function's last statement, when the function
+/// returns exactly what the block hands on. Its helper's `return` is the
+/// function's.
+fn tail_block(body: &Block) -> Option<&Block> {
+    let (handed_on, block) = match body.stmts.last()? {
+        Stmt::Let {
+            pattern,
+            value: Expr::LabeledBlock { body, .. },
+        } => (
+            pattern
+                .iter()
+                .map(|v| v.clone().map(Expr::Var))
+                .collect::<Option<Vec<_>>>()?,
+            body,
+        ),
+        Stmt::Eval(Expr::LabeledBlock { body, .. }) => (Vec::new(), body),
+        _ => return None,
+    };
+    let result = match &body.tail {
+        BlockTail::Value(result) => result,
+        BlockTail::Return(result) => result.as_ref(),
+        _ => return None,
+    };
+    let handed_on = match handed_on.len() {
+        0 => Expr::Unit,
+        _ => tuple_or_single(handed_on),
+    };
+    (*result == handed_on).then_some(block.as_ref())
+}
+
 /// Extend `scope` with a `Stmt::Let`'s binding(s). `len()==1` binds the
 /// slot to the value's type; a tuple pattern binds each slot to its
 /// COMPONENT type (a `&mut`-augmented call returns `(orig, threaded_refs..)`,
 /// and without per-slot typing a captured first slot is mistyped as the
-/// whole tuple -- cetus-dlmm `reward_settle`'s `any!` loop). Shared by
-/// `process_block`'s stmt walk and the `While`-header scope fold so they stay
-/// in lockstep.
+/// whole tuple, as in an `any!` loop). Shared by `process_block`'s stmt walk
+/// and the `While`-header scope fold so they stay in lockstep.
 fn extend_scope_with_let(
     scope: &mut BTreeMap<VarId, Type>,
     pattern: &[Option<VarId>],
@@ -188,20 +306,26 @@ fn lower_labeled_block(
     ctx: &mut ExtractCtx,
     scope: &BTreeMap<VarId, Type>,
 ) -> Result<Expr, Stage7Error> {
-    if body.stmts.iter().any(stmt_contains_rfb) || tail_contains_nested_rfb(&body.tail) {
+    if becomes_a_helper(&body) {
         return extract_one(body, result_ty, ctx, scope);
     }
-    match body.tail {
-        BlockTail::Value(value) => {
-            stmts.extend(body.stmts);
-            Ok(value)
-        }
-        BlockTail::ReturnFromBlock { level: 0, value } => {
-            stmts.extend(body.stmts);
-            Ok(*value)
-        }
-        _ => extract_one(body, result_ty, ctx, scope),
-    }
+    let value = match body.tail {
+        BlockTail::Value(value) => value,
+        BlockTail::ReturnFromBlock { level: 0, value } => *value,
+        _ => unreachable!("a block with another tail becomes a helper"),
+    };
+    stmts.extend(body.stmts);
+    Ok(value)
+}
+
+/// Whether a block leaves other than through its own tail.
+fn becomes_a_helper(body: &Block) -> bool {
+    body.stmts.iter().any(stmt_contains_rfb)
+        || tail_contains_nested_rfb(&body.tail)
+        || !matches!(
+            body.tail,
+            BlockTail::Value(_) | BlockTail::ReturnFromBlock { level: 0, .. }
+        )
 }
 
 fn process_stmt(
@@ -440,17 +564,8 @@ fn extract_one(
     ctx: &mut ExtractCtx,
     scope: &BTreeMap<VarId, Type>,
 ) -> Result<Expr, Stage7Error> {
-    match ctx.verdict {
-        Some(verdict) => drop_callee_aborts(&mut body, verdict),
-        // In the helper it would leave the block only, and the parent would
-        // carry on with the wrong value.
-        None if returns_from_function(&body) => {
-            return Err(Stage7Error::ReturnInsideLabeledBlock {
-                function: ctx.parent_fid,
-                function_name: ctx.parent_name.clone(),
-            });
-        }
-        None => {}
+    if let Some(types) = ctx.verdict {
+        drop_callee_aborts(&mut body, types);
     }
     rewrite_returns_in_block(&mut body);
 
@@ -537,35 +652,38 @@ fn returns_from_function(b: &Block) -> bool {
 }
 
 /// An `.aborts` body leaves with the verdict of a callee that aborts, which a
-/// helper returning the block's value cannot express. The helper delivers no
-/// value there: whoever reads it guards on the block's own verdict first, which
-/// `aborts_labeled_verdict` and the passes before it build, replacing this arm
-/// by the callee's. They do so for a match the block ends in; one further up
-/// keeps its `Return` and is rejected by type.
-fn drop_callee_aborts(b: &mut Block, verdict: StructId) {
+/// helper returning the block's value cannot express. The helper aborts there
+/// with the callee's code and delivers no value: whoever reads it guards on the
+/// block's own verdict first, which `aborts_labeled_verdict` and the passes
+/// before it build, replacing this arm by the callee's. They do so for a match
+/// the block ends in; one further up keeps its `Return` and is rejected by
+/// type.
+fn drop_callee_aborts(b: &mut Block, types: AbortsTypeIds) {
     match &mut b.tail {
         BlockTail::Value(Expr::If {
             then_branch,
             else_branch,
             ..
         }) => {
-            drop_callee_aborts(then_branch, verdict);
-            drop_callee_aborts(else_branch, verdict);
+            drop_callee_aborts(then_branch, types);
+            drop_callee_aborts(else_branch, types);
         }
         BlockTail::Value(Expr::Match {
             struct_id, cases, ..
         }) => {
             for arm in cases {
-                let aborted = *struct_id == verdict && arm.variant == OPTION_SOME_TAG;
-                if aborted && matches!(arm.body.tail, BlockTail::Return(_)) {
-                    arm.body.tail = BlockTail::Abort {
-                        code: Box::new(Expr::Const(Const::UInt {
-                            bits: 64,
-                            value: ethnum::U256::ZERO,
-                        })),
-                    };
-                } else {
-                    drop_callee_aborts(&mut arm.body, verdict);
+                let aborted = *struct_id == types.option && arm.variant == OPTION_SOME_TAG;
+                match (aborted, &arm.bindings[..], &arm.body.tail) {
+                    (true, [code], BlockTail::Return(_)) => {
+                        arm.body.tail = BlockTail::Abort {
+                            code: Box::new(Expr::Field {
+                                struct_id: types.abort_code,
+                                field_index: 0,
+                                base: Box::new(Expr::Var(code.clone())),
+                            }),
+                        };
+                    }
+                    _ => drop_callee_aborts(&mut arm.body, types),
                 }
             }
         }
@@ -631,10 +749,8 @@ fn rewrite_returns_in_expr(e: &mut Expr) {
         }
         Expr::Quantifier { body, .. } => rewrite_returns_in_block(body),
         Expr::LabeledBlock { .. } => {
-            // Don't recurse into nested LabeledBlocks here; their inner
-            // ReturnFromBlock{level:0} belongs to the inner block, not
-            // this one. A correct full implementation would track
-            // depth; for now, the find_index! shape doesn't nest.
+            // None is left: inner blocks are lowered first, and stage 5
+            // admits none in value position.
         }
         Expr::Call { args, .. } | Expr::Tuple(args) | Expr::Pack { fields: args, .. } => {
             for a in args.iter_mut() {

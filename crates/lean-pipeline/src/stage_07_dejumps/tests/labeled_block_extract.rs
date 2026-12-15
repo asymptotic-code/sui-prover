@@ -14,10 +14,10 @@ use crate::ir::{
 };
 use ethnum::U256;
 
+use crate::stage_07_dejumps::labeled_block_extract;
 use crate::stage_07_dejumps::option_aborts::{
     ensure_aborts_types, OPTION_NONE_TAG, OPTION_SOME_TAG,
 };
-use crate::stage_07_dejumps::{labeled_block_extract, Stage7Error};
 
 fn lit_u64(n: u64) -> Expr {
     Expr::Const(Const::UInt {
@@ -221,6 +221,11 @@ fn leave_early(tail: BlockTail) -> Stmt {
 
 /// `let r = 'l: { <stmts>; <tail> }; r`
 fn block_then_result(stmts: Vec<Stmt>, tail: Expr) -> Block {
+    block_then(stmts, tail, Expr::Var(vid("r")))
+}
+
+/// `let r = 'l: { <stmts>; <tail> }; <result>`
+fn block_then(stmts: Vec<Stmt>, tail: Expr, result: Expr) -> Block {
     Block {
         stmts: vec![Stmt::Let {
             pattern: vec![Some(vid("r"))],
@@ -232,30 +237,60 @@ fn block_then_result(stmts: Vec<Stmt>, tail: Expr) -> Block {
                 result_ty: Type::UInt(64),
             },
         }],
-        tail: BlockTail::Value(Expr::Var(vid("r"))),
+        tail: BlockTail::Value(result),
     }
 }
 
+/// `'l: { if true { return 9 }; if true { return 'l 1 }; 0 }`
+fn returns_9_or_leaves_with_1() -> Vec<Stmt> {
+    vec![
+        leave_early(BlockTail::Return(Box::new(lit_u64(9)))),
+        leave_early(BlockTail::ReturnFromBlock {
+            level: 0,
+            value: Box::new(lit_u64(1)),
+        }),
+    ]
+}
+
 #[test]
-fn a_return_out_of_the_function_is_rejected() {
-    // Both exits are a u64, so the helper would typecheck and `f` carry on
-    // with 9 instead of returning it.
-    let mut p = one_fn_program(block_then_result(
-        vec![
-            leave_early(BlockTail::Return(Box::new(lit_u64(9)))),
-            leave_early(BlockTail::ReturnFromBlock {
-                level: 0,
-                value: Box::new(lit_u64(1)),
-            }),
-        ],
-        lit_u64(0),
-    ));
+fn a_return_from_the_block_the_function_returns_stays_in_its_helper() {
+    let mut p = one_fn_program(block_then_result(returns_9_or_leaves_with_1(), lit_u64(0)));
+
+    labeled_block_extract::run(&mut p).expect("run");
+
+    assert!(p.unmodelled_functions.is_empty());
+    let (_, helper) = labeled_helper(&p).expect("labeled helper created");
+    assert_eq!(helper.signature.return_type, Type::UInt(64));
+}
+
+#[test]
+fn a_return_that_would_leave_a_helper_only_leaves_the_function_unmodelled() {
+    // The helper would typecheck and `f` carry on with 9 + 1 instead of
+    // returning 9.
+    let after = Expr::BinOp {
+        op: crate::ir::BinOp::Add,
+        lhs: Box::new(Expr::Var(vid("r"))),
+        rhs: Box::new(lit_u64(1)),
+    };
+    let mut p = one_fn_program(block_then(returns_9_or_leaves_with_1(), lit_u64(0), after));
+    let types = ensure_aborts_types(&mut p);
+    let mut companion = p.functions[&0].clone();
+    companion.name = "f.aborts".to_string();
+    companion.kind = FunctionKind::Spec {
+        kind: SpecKind::Aborts,
+        target: 0,
+    };
+    companion.signature.return_type = types.option_abort_code_type();
+    p.functions.insert(1, companion);
+
+    labeled_block_extract::run(&mut p).expect("the rest of the package translates");
+
+    assert!(p.unmodelled_functions.contains(&0));
+    assert!(labeled_helper(&p).is_none());
+    assert!(matches!(p.functions[&0].body.tail, BlockTail::Abort { .. }));
     assert_eq!(
-        labeled_block_extract::run(&mut p),
-        Err(Stage7Error::ReturnInsideLabeledBlock {
-            function: 0,
-            function_name: "f".to_string(),
-        })
+        p.functions[&1].body,
+        Block::just(types.make_some(lit_u64(0)))
     );
 }
 
@@ -317,5 +352,14 @@ fn a_callee_abort_at_the_end_of_an_aborts_block_delivers_no_value() {
         panic!("the block ends in the check: {:?}", helper.body);
     };
     assert_eq!(cases[0].body.tail, BlockTail::Value(lit_u64(0)));
-    assert!(matches!(cases[1].body.tail, BlockTail::Abort { .. }));
+    assert_eq!(
+        cases[1].body.tail,
+        BlockTail::Abort {
+            code: Box::new(Expr::Field {
+                struct_id: types.abort_code,
+                field_index: 0,
+                base: Box::new(Expr::Var(vid("c"))),
+            }),
+        }
+    );
 }

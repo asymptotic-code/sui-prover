@@ -4915,6 +4915,63 @@ fn labeled_block_hands_on_what_the_taken_exit_assigned() {
     );
 }
 
+const TAIL_ONLY_SOURCE: &str = r#"module tailonly::m;
+
+/// A hit leaves before `other` is written, after `seen`, which nothing after
+/// the block reads.
+public fun tail_only(v: &vector<u64>, x: u64): u64 {
+    let mut seen = 0;
+    let mut other = 1;
+    'a: {
+        let mut i = 0;
+        while (i < v.length()) {
+            if (v[i] == x) { seen = 5; return 'a };
+            i = i + seen + 1;
+        };
+        other = 7;
+    };
+    other
+}
+
+#[spec(prove, target = tailonly::m::tail_only, ignore_abort)]
+fun tail_only_spec(v: &vector<u64>, x: u64): u64 { tail_only(v, x) }
+"#;
+
+const TAIL_ONLY_EVAL: &str = r#"import tailonly.M
+
+open tailonly.M
+
+set_option linter.unusedSimpArgs false
+
+abbrev N := BoundedNat (2^64)
+abbrev v : List N := [4, 6, 8]
+
+syntax "run" "[" Lean.Parser.Tactic.simpLemma,* "]" : tactic
+macro_rules
+  | `(tactic| run [$loops,*]) =>
+    `(tactic| (simp (decide := true) only [$loops,*, ↓reduceIte] <;> rfl))
+
+-- What the Move VM returns. A hit leaves `other` at 1.
+example : tail_only v 4 = 1 := by
+  run [tail_only, tail_only.labeled_0, tail_only.labeled_0.while_0.eq_def]
+example : tail_only v 9 = 7 := by
+  run [tail_only, tail_only.labeled_0, tail_only.labeled_0.while_0.eq_def]
+"#;
+
+/// The one shape of `labeled_block_hands_on_what_the_taken_exit_assigned`
+/// that generated before, wrongly: its Lean returned the local written last
+/// before the exit (5), where Move returns `other` (1).
+#[test]
+fn labeled_block_hands_on_the_local_its_exit_assigned() {
+    generate_and_evaluate(
+        "tailonly",
+        "m",
+        TAIL_ONLY_SOURCE,
+        "tailonly.M",
+        TAIL_ONLY_EVAL,
+    );
+}
+
 /// Generate the one module, build it as `target` and check `proofs` over it.
 fn generate_and_evaluate(package: &str, module: &str, source: &str, target: &str, proofs: &str) {
     let _cwd = lock_process_cwd();
@@ -4936,19 +4993,22 @@ fn generate_and_evaluate(package: &str, module: &str, source: &str, target: &str
     );
 }
 
-/// `return` inside a labeled block leaves the function, which the block's
-/// helper cannot do: here it handed `true` to the code after the block, and
-/// the function returned `!true` where Move returns `true`.
-#[test]
-fn return_inside_a_labeled_block_is_rejected() {
-    let _cwd = lock_process_cwd();
-    let temp = TempDir::new().expect("tempdir");
-    let (_, generated) = generate_one_module_package(
-        &temp,
-        "early",
-        "m",
-        r#"module early::m;
+const EARLY_RETURN_SOURCE: &str = r#"module early::m;
 
+/// The block's value is the function's: `return` and `return 'a` agree.
+public fun tailret(v: &vector<u64>, x: u64): u64 {
+    'a: {
+        let mut i = 0;
+        while (i < v.length()) {
+            if (v[i] == x) return 5;
+            if (v[i] > x) return 'a 7;
+            i = i + 1;
+        };
+        9
+    }
+}
+
+/// Code runs after the block, which a `return` inside it skips.
 public fun first(x: u64, y: u64): bool {
     let mut i = 0;
     let r = 'l: {
@@ -4962,17 +5022,70 @@ public fun first(x: u64, y: u64): bool {
     !r
 }
 
+#[spec(prove, target = early::m::tailret, ignore_abort)]
+fun tailret_spec(v: &vector<u64>, x: u64): u64 { tailret(v, x) }
+
 #[spec(prove, target = early::m::first, ignore_abort)]
 fun first_spec(x: u64, y: u64): bool { first(x, y) }
-"#,
-    );
-    let error = format!(
-        "{:?}",
-        generated.expect_err("the block's helper would carry on")
-    );
+"#;
+
+const EARLY_RETURN_EVAL: &str = r#"import early.M
+
+open early.M
+
+set_option linter.unusedSimpArgs false
+
+abbrev N := BoundedNat (2^64)
+abbrev v : List N := [4, 6, 8]
+
+syntax "run" "[" Lean.Parser.Tactic.simpLemma,* "]" : tactic
+macro_rules
+  | `(tactic| run [$loops,*]) =>
+    `(tactic| (simp (decide := true) only [$loops,*, ↓reduceIte] <;> rfl))
+
+-- What the Move VM returns: `return 5`, `return 'a 7`, the block's own 9.
+example : tailret v 6 = 5 := by
+  run [tailret, tailret.labeled_0, tailret.labeled_0.while_0.eq_def]
+example : tailret v 5 = 7 := by
+  run [tailret, tailret.labeled_0, tailret.labeled_0.while_0.eq_def]
+example : tailret v 9 = 9 := by
+  run [tailret, tailret.labeled_0, tailret.labeled_0.while_0.eq_def,
+    tailret.labeled_0.while_0.after]
+"#;
+
+/// A `return` inside a labeled block leaves the block's helper, not the
+/// function. That is the same when the block is the function's result
+/// (`tailret`); `first` would carry on with the returned value and return
+/// `!true` where Move returns `true`, so it is rendered as unmodelled and
+/// the rest of the package still generates.
+#[test]
+fn return_inside_a_labeled_block_leaves_the_function() {
+    let _cwd = lock_process_cwd();
+    let temp = TempDir::new().expect("tempdir");
+    let (out, generated) = generate_one_module_package(&temp, "early", "m", EARLY_RETURN_SOURCE);
+    generated.unwrap_or_else(|error| panic!("strict render of early::m: {error:?}"));
+    let lean = std::fs::read_to_string(out.join("early/M.lean")).expect("early/M.lean");
+    let definition = |name: &str| {
+        let start = lean
+            .find(&format!("def {name} "))
+            .unwrap_or_else(|| panic!("`{name}` is rendered"));
+        lean[start..].split("\n\n").next().unwrap().to_string()
+    };
+    assert!(definition("first").contains("unmodelled"), "{lean}");
+    assert!(!definition("tailret").contains("unmodelled"), "{lean}");
+    assert!(!lean.contains("first.labeled_"), "{lean}");
+
+    if std::env::var("FOXY_SKIP_LAKE_TEST").is_ok() || which("lake").is_none() {
+        eprintln!("lake unavailable or FOXY_SKIP_LAKE_TEST set; skipping the Lean half");
+        return;
+    }
+    lake_build(&out, "early.M");
+    let check = lean_check(&out, "Evaluation.lean", EARLY_RETURN_EVAL);
     assert!(
-        error.contains("ReturnInsideLabeledBlock") && error.contains("first"),
-        "unexpected error: {error}"
+        check.status.success(),
+        "concrete evaluation of early.M failed in {}:\n{}",
+        out.display(),
+        lean_transcript(&check),
     );
 }
 
