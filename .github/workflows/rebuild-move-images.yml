@@ -1,0 +1,25 @@
+name: Rebuild staging and production Move images
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+# Both builds resolve sui-prover main and publish provers to running tasks.
+jobs:
+  staging:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch the staging Move build
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: gh workflow run deploy-dev.yml --repo asymptotic-code/agent --ref staging --field target=move-image
+
+  production:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch the production Move build
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: gh workflow run pipeline-image.yml --repo asymptotic-code/agent --ref main
