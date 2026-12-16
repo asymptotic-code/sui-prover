@@ -1,0 +1,17 @@
+name: Rebuild staging Move image
+
+on:
+  push:
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    steps:
+      # The image build resolves sui-prover main and publishes the provers to running tasks.
+      - name: Dispatch the staging Move build
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: gh workflow run deploy-dev.yml --repo asymptotic-code/agent --ref staging --field target=move-image
