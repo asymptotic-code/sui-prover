@@ -522,3 +522,41 @@ mod abort_payload_tests {
         assert!(rendered.contains("error_kind : BoundedNat (2^64) := 0"));
     }
 }
+
+#[cfg(test)]
+mod keyword_field_tests {
+    use super::*;
+    use crate::ir::Field;
+
+    #[test]
+    fn a_field_named_like_a_lean_keyword_is_escaped() {
+        let program = Program::default();
+        let record = Struct {
+            module_id: 0,
+            name: "EpochCerts".into(),
+            qualified_name: "p::tob::EpochCerts".into(),
+            type_params: vec![],
+            fields: vec![
+                Field {
+                    name: "epoch".into(),
+                    field_type: Type::UInt(64),
+                },
+                Field {
+                    name: "seal".into(),
+                    field_type: Type::UInt(64),
+                },
+            ],
+            variants: None,
+            is_native: false,
+        };
+        let context = super::RenderContext::new(
+            &program,
+            crate::render::loop_termination::LoopRenderContext::default(),
+        );
+        let mut writer = LeanWriter::new(String::new());
+        render_struct(&record, &context, Some("Tob"), &mut writer).unwrap();
+        let rendered = writer.into_inner();
+        assert!(rendered.contains("seal_ : "), "{rendered}");
+        assert!(!rendered.contains(" seal : "), "{rendered}");
+    }
+}
