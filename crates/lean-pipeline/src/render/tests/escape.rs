@@ -5,7 +5,7 @@
 //! `escape_identifier` map must rewrite every such Move name to a
 //! `<name>_` form before it reaches Lean.
 
-use super::super::escape::escape_identifier;
+use super::super::escape::{escape_identifier, LEAN_KEYWORD_TOKENS};
 
 #[test]
 fn unknown_identifier_passes_through() {
@@ -128,4 +128,45 @@ fn end_keyword_is_escaped() {
     // `end` closes Lean `namespace ... end` blocks; valid Move
     // function name otherwise.
     assert_eq!(escape_identifier("end"), "end_");
+}
+
+#[test]
+fn seal_and_unseal_keywords_are_escaped() {
+    // Lean 4.32 `seal` / `unseal` are command keywords; a bare
+    // structure field `seal : T` fails to parse.
+    assert_eq!(escape_identifier("seal"), "seal_");
+    assert_eq!(escape_identifier("unseal"), "unseal_");
+    assert_eq!(escape_identifier("seal.x"), "seal_.x");
+}
+
+#[test]
+fn every_lean_keyword_token_is_escaped() {
+    for kw in LEAN_KEYWORD_TOKENS {
+        assert_eq!(escape_identifier(kw), format!("{}_", kw));
+    }
+    for kw in &[
+        "local", "prefix", "meta", "export", "repeat", "try", "unsafe", "sorry",
+    ] {
+        assert_eq!(escape_identifier(kw), format!("{}_", kw));
+    }
+}
+
+#[test]
+fn lean_keyword_tokens_are_sorted_and_unique() {
+    // `escape_identifier` binary-searches the table.
+    assert!(LEAN_KEYWORD_TOKENS.windows(2).all(|pair| pair[0] < pair[1]));
+}
+
+#[test]
+fn names_that_only_contain_a_keyword_pass_through() {
+    for name in &[
+        "sealed",
+        "is_sealed",
+        "seal_",
+        "unsealed",
+        "locals",
+        "prefixes",
+    ] {
+        assert_eq!(escape_identifier(name), *name);
+    }
 }

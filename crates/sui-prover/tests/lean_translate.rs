@@ -3800,6 +3800,104 @@ fun keep_all_spec(x: u64): u64 {{
     );
 }
 
+/// hashi `tob::EpochCertsV1` shape: a struct field named `seal`, next to
+/// fields, functions, parameters and locals named after other Lean keyword
+/// tokens.
+const LEAN_KEYWORD_NAMES_SOURCE: &str = r#"module kwnames::certs;
+
+use prover::prover::ensures;
+
+public struct Certs has copy, drop {
+    epoch: u64,
+    seal: u64,
+    unseal: u64,
+    local: u64,
+    prefix: u64,
+    meta: u64,
+}
+
+public fun new(epoch: u64): Certs {
+    Certs { epoch, seal: 0, unseal: 0, local: 0, prefix: 0, meta: 0 }
+}
+
+public fun is_sealed(self: &Certs): bool {
+    self.seal != 0
+}
+
+public fun seal(self: &mut Certs, export: u64, repeat: u64) {
+    let until = export;
+    self.seal = until;
+    self.local = export;
+    self.prefix = repeat;
+}
+
+public fun unseal(self: &mut Certs): u64 {
+    let scoped = self.seal;
+    self.seal = 0;
+    self.unseal = scoped;
+    scoped
+}
+
+#[spec(prove, target = kwnames::certs::new)]
+public fun new_spec(epoch: u64): Certs {
+    let certs = new(epoch);
+    ensures(!is_sealed(&certs));
+    certs
+}
+
+#[spec(prove, target = kwnames::certs::seal)]
+public fun seal_spec(self: &mut Certs, export: u64, repeat: u64) {
+    seal(self, export, repeat);
+    ensures(self.local == export);
+    ensures(self.prefix == repeat);
+}
+
+#[spec(prove, target = kwnames::certs::unseal)]
+public fun unseal_spec(self: &mut Certs): u64 {
+    let sealed = self.seal;
+    let result = unseal(self);
+    ensures(result == sealed);
+    ensures(!is_sealed(self));
+    result
+}
+"#;
+
+/// Regression: a Move field named `seal` rendered bare, and since `seal` is a
+/// Lean 4.32 command keyword its module failed to parse ("unexpected token
+/// ':'; expected identifier"), which stopped Lean generation of the whole
+/// package. Every such name must reach Lean with the `_` suffix and build.
+#[test]
+fn lean_keyword_names_lake_build() {
+    let _cwd = lock_process_cwd();
+    let temp = TempDir::new().expect("tempdir");
+    let (out, result) =
+        generate_one_module_package(&temp, "kwnames", "certs", LEAN_KEYWORD_NAMES_SOURCE);
+    result.expect("generate a package whose names are Lean keywords");
+
+    let rendered: String = std::fs::read_dir(out.join("kwnames"))
+        .expect("rendered package directory")
+        .map(|entry| entry.expect("directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "lean"))
+        .map(|path| std::fs::read_to_string(path).expect("read rendered module"))
+        .collect();
+    for name in ["seal", "unseal", "local", "prefix", "meta"] {
+        assert!(
+            rendered.contains(&format!("{name}_ : ")),
+            "field `{name}` is not escaped:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains(&format!(" {name} : ")),
+            "field `{name}` is rendered bare:\n{rendered}"
+        );
+    }
+
+    if std::env::var("FOXY_SKIP_LAKE_TEST").is_ok() || which("lake").is_none() {
+        eprintln!("lake unavailable or FOXY_SKIP_LAKE_TEST set; skipping the Lean half");
+        return;
+    }
+    lake_build(&out, "kwnames.Certs");
+}
+
 /// blast `vault::treasury_cap_mut` shape: a `&mut` dynamic field keyed by a
 /// phantom-generic key struct (`CounterKey<T>`), borrowed in one generic
 /// function and mutated + written back in its caller.
