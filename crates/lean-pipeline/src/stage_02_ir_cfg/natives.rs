@@ -100,7 +100,6 @@ const NATIVE_FUNCTIONS: &[(&str, &str, &str)] = &[
     ("MoveStdlib", "integer", "signed_from_u64"),
     ("MoveStdlib", "integer", "signed_from_u8"),
     ("MoveStdlib", "integer", "sqrt"),
-    ("MoveStdlib", "integer", "std"),
     ("MoveStdlib", "integer", "sub"),
     ("MoveStdlib", "integer", "to_u128"),
     ("MoveStdlib", "integer", "to_u16"),
@@ -130,7 +129,6 @@ const NATIVE_FUNCTIONS: &[(&str, &str, &str)] = &[
     ("MoveStdlib", "real", "mul"),
     ("MoveStdlib", "real", "neg"),
     ("MoveStdlib", "real", "sqrt"),
-    ("MoveStdlib", "real", "std"),
     ("MoveStdlib", "real", "sub"),
     ("MoveStdlib", "real", "to_integer"),
     ("MoveStdlib", "real", "to_u128"),
@@ -224,7 +222,6 @@ const NATIVE_FUNCTIONS: &[(&str, &str, &str)] = &[
     ("MoveStdlib", "vector", "singleton"),
     ("MoveStdlib", "vector", "skip"),
     ("MoveStdlib", "vector", "skip_while"),
-    ("MoveStdlib", "vector", "std"),
     ("MoveStdlib", "vector", "swap"),
     ("MoveStdlib", "vector", "swap_remove"),
     ("MoveStdlib", "vector", "tabulate"),
@@ -341,7 +338,6 @@ const NATIVE_FUNCTIONS: &[(&str, &str, &str)] = &[
     ("Sui", "address", "hex_char_value"),
     ("Sui", "address", "length"),
     ("Sui", "address", "max"),
-    ("Sui", "address", "sui"),
     ("Sui", "address", "to_ascii_string"),
     ("Sui", "address", "to_bytes"),
     ("Sui", "address", "to_string"),
@@ -2224,19 +2220,21 @@ mod tests {
     /// hot-patched the on-disk bundle, which `verify_pinned_lemma_bundle`
     /// rightly rejected against the binary's embedded copy).
     ///
-    /// The checked set is every native the pipeline is TOLD how to call --
-    /// an explicit `native_effects` row (`COVERED_KEYS`) -- plus every
-    /// spec-only helper (`*_pure`, `*_or_unknown`), which have no Move body
-    /// at all and exist only to be called from specs. `native_world_arity_
-    /// matches_lean_models` owns the arity of the models found here.
+    /// The checked set is every `NATIVE_FUNCTIONS` row. Checking only the
+    /// rows with a `native_effects` entry let `vector::take` / `vector::skip`
+    /// ship with no model: a plain framework `fun` listed here is discarded
+    /// like a native, so its caller fails at lake (`Unknown identifier
+    /// _root_.MoveVector.take`, a live staging run, 2026-12-18).
+    /// `native_world_arity_matches_lean_models` owns the arity of the models
+    /// found here.
     ///
-    /// `exempt` rows are in scope but deliberately absent from the bundle,
-    /// each with the reason. Two kinds: natives that never reach the
-    /// renderer as a plain call (lowered to a path borrow or routed to the
-    /// World `store_*` primitives), and KNOWN GAPS -- reachable, unmodeled,
-    /// recorded so the list can only shrink. The test fails if an exempt row
-    /// gains a model or leaves the checked set, so a stale excuse cannot sit
-    /// here.
+    /// `exempt` rows are deliberately absent from the bundle, each with the
+    /// reason. Three kinds: natives that never reach the renderer as a plain
+    /// call (lowered to a path borrow or routed to the World `store_*`
+    /// primitives), `macro fun`s (expanded by the Move compiler, never a
+    /// bytecode function), and KNOWN GAPS -- reachable, unmodeled, recorded
+    /// so the list can only shrink. The test fails if an exempt row gains a
+    /// model or leaves `NATIVE_FUNCTIONS`, so a stale excuse cannot sit here.
     #[test]
     fn renderer_callable_natives_have_lean_models() {
         const LOWERED_BORROW: &str = "`recognize_borrow_native` (translate_op.rs) lowers it to a \
@@ -2248,6 +2246,8 @@ mod tests {
              for that shape only)";
         const KNOWN_GAP: &str = "KNOWN GAP: no model and no special lowering in the pipeline \
              source; a caller would fail at lake with `Unknown identifier`";
+        const MACRO: &str = "a `macro fun` in the framework source: the Move compiler expands it \
+             at every call site, so no call to it reaches bytecode or the renderer";
         let exempt: &[(&str, &str, &str, &str)] = &[
             ("Sui", "table", "borrow_mut", LOWERED_BORROW),
             ("Sui", "object_bag", "borrow_mut", LOWERED_BORROW),
@@ -2276,6 +2276,363 @@ mod tests {
             ("Sui", "vec_map", "get_idx", KNOWN_GAP),
             ("Sui", "vec_map", "get_idx_opt", KNOWN_GAP),
             ("Sui", "vec_map", "remove_entry_by_idx", KNOWN_GAP),
+            // `macro fun`s, by fork source: never a bytecode function.
+            ("MoveStdlib", "integer", "is_zero", MACRO),
+            ("MoveStdlib", "integer", "one", MACRO),
+            ("MoveStdlib", "integer", "two", MACRO),
+            ("MoveStdlib", "integer", "zero", MACRO),
+            ("MoveStdlib", "unit_test", "assert_eq", MACRO),
+            ("MoveStdlib", "unit_test", "assert_ref_eq", MACRO),
+            ("MoveStdlib", "vector", "all", MACRO),
+            ("MoveStdlib", "vector", "any", MACRO),
+            ("MoveStdlib", "vector", "count", MACRO),
+            ("MoveStdlib", "vector", "destroy", MACRO),
+            ("MoveStdlib", "vector", "do", MACRO),
+            ("MoveStdlib", "vector", "do_mut", MACRO),
+            ("MoveStdlib", "vector", "do_ref", MACRO),
+            ("MoveStdlib", "vector", "filter", MACRO),
+            ("MoveStdlib", "vector", "find_index", MACRO),
+            ("MoveStdlib", "vector", "find_indices", MACRO),
+            ("MoveStdlib", "vector", "fold", MACRO),
+            ("MoveStdlib", "vector", "insertion_sort_by", MACRO),
+            ("MoveStdlib", "vector", "is_sorted_by", MACRO),
+            ("MoveStdlib", "vector", "map", MACRO),
+            ("MoveStdlib", "vector", "map_ref", MACRO),
+            ("MoveStdlib", "vector", "merge_sort_by", MACRO),
+            ("MoveStdlib", "vector", "partition", MACRO),
+            ("MoveStdlib", "vector", "skip_while", MACRO),
+            ("MoveStdlib", "vector", "tabulate", MACRO),
+            ("MoveStdlib", "vector", "take_while", MACRO),
+            ("MoveStdlib", "vector", "zip_do", MACRO),
+            ("MoveStdlib", "vector", "zip_do_mut", MACRO),
+            ("MoveStdlib", "vector", "zip_do_ref", MACRO),
+            ("MoveStdlib", "vector", "zip_do_reverse", MACRO),
+            ("MoveStdlib", "vector", "zip_map", MACRO),
+            ("MoveStdlib", "vector", "zip_map_ref", MACRO),
+            ("Sui", "dynamic_field", "borrow_mut_or_add", MACRO),
+            ("Sui", "dynamic_field", "borrow_or_add", MACRO),
+            ("Sui", "dynamic_field", "get_do", MACRO),
+            ("Sui", "dynamic_field", "get_fold", MACRO),
+            ("Sui", "dynamic_field", "get_mut_do", MACRO),
+            ("Sui", "dynamic_field", "get_mut_fold", MACRO),
+            ("Sui", "dynamic_object_field", "add_impl", MACRO),
+            ("Sui", "dynamic_object_field", "borrow_impl", MACRO),
+            ("Sui", "dynamic_object_field", "borrow_mut_impl", MACRO),
+            ("Sui", "dynamic_object_field", "borrow_mut_or_add", MACRO),
+            ("Sui", "dynamic_object_field", "borrow_or_add", MACRO),
+            (
+                "Sui",
+                "dynamic_object_field",
+                "exists_with_type_impl",
+                MACRO,
+            ),
+            ("Sui", "dynamic_object_field", "get_do", MACRO),
+            ("Sui", "dynamic_object_field", "get_fold", MACRO),
+            ("Sui", "dynamic_object_field", "get_mut_do", MACRO),
+            ("Sui", "dynamic_object_field", "get_mut_fold", MACRO),
+            ("Sui", "dynamic_object_field", "remove_impl", MACRO),
+            ("Sui", "random", "uint_from_bytes", MACRO),
+            ("Sui", "random", "uint_in_range", MACRO),
+            ("Prover", "prover", "clone", MACRO),
+            ("Prover", "prover", "exists", MACRO),
+            ("Prover", "prover", "forall", MACRO),
+            ("Prover", "prover", "invariant", MACRO),
+            ("Prover", "vector_iter", "all", MACRO),
+            ("Prover", "vector_iter", "all_range", MACRO),
+            ("Prover", "vector_iter", "any", MACRO),
+            ("Prover", "vector_iter", "any_range", MACRO),
+            ("Prover", "vector_iter", "count", MACRO),
+            ("Prover", "vector_iter", "count_range", MACRO),
+            ("Prover", "vector_iter", "filter", MACRO),
+            ("Prover", "vector_iter", "filter_range", MACRO),
+            ("Prover", "vector_iter", "find", MACRO),
+            ("Prover", "vector_iter", "find_index", MACRO),
+            ("Prover", "vector_iter", "find_index_range", MACRO),
+            ("Prover", "vector_iter", "find_indices", MACRO),
+            ("Prover", "vector_iter", "find_indices_range", MACRO),
+            ("Prover", "vector_iter", "find_range", MACRO),
+            ("Prover", "vector_iter", "map", MACRO),
+            ("Prover", "vector_iter", "map_range", MACRO),
+            ("Prover", "vector_iter", "range_count", MACRO),
+            ("Prover", "vector_iter", "range_map", MACRO),
+            ("Prover", "vector_iter", "range_sum_map", MACRO),
+            ("Prover", "vector_iter", "sum_map", MACRO),
+            ("Prover", "vector_iter", "sum_map_range", MACRO),
+            // Reachable natives the bundle does not model yet. Public ones fail a
+            // client the way `vector::take` did; this list may only shrink.
+            ("MoveStdlib", "integer", "max", KNOWN_GAP),
+            ("MoveStdlib", "integer", "min", KNOWN_GAP),
+            ("MoveStdlib", "real", "max", KNOWN_GAP),
+            ("MoveStdlib", "real", "min", KNOWN_GAP),
+            ("MoveStdlib", "real", "to_u128", KNOWN_GAP),
+            ("MoveStdlib", "real", "to_u16", KNOWN_GAP),
+            ("MoveStdlib", "real", "to_u256", KNOWN_GAP),
+            ("MoveStdlib", "real", "to_u32", KNOWN_GAP),
+            ("MoveStdlib", "real", "to_u64", KNOWN_GAP),
+            ("MoveStdlib", "real", "to_u8", KNOWN_GAP),
+            ("MoveStdlib", "string", "insert", KNOWN_GAP),
+            ("MoveStdlib", "string", "sub_string", KNOWN_GAP),
+            ("MoveStdlib", "string", "to_ascii", KNOWN_GAP),
+            ("MoveStdlib", "type_name", "get_module", KNOWN_GAP),
+            ("Sui", "address", "hex_char_value", KNOWN_GAP),
+            ("Sui", "bls12381", "g1_add", KNOWN_GAP),
+            ("Sui", "bls12381", "g1_div", KNOWN_GAP),
+            ("Sui", "bls12381", "g1_generator", KNOWN_GAP),
+            ("Sui", "bls12381", "g1_mul", KNOWN_GAP),
+            (
+                "Sui",
+                "bls12381",
+                "g1_multi_scalar_multiplication",
+                KNOWN_GAP,
+            ),
+            ("Sui", "bls12381", "g1_neg", KNOWN_GAP),
+            ("Sui", "bls12381", "g2_add", KNOWN_GAP),
+            ("Sui", "bls12381", "g2_div", KNOWN_GAP),
+            ("Sui", "bls12381", "g2_from_bytes", KNOWN_GAP),
+            ("Sui", "bls12381", "g2_generator", KNOWN_GAP),
+            ("Sui", "bls12381", "g2_identity", KNOWN_GAP),
+            ("Sui", "bls12381", "g2_mul", KNOWN_GAP),
+            (
+                "Sui",
+                "bls12381",
+                "g2_multi_scalar_multiplication",
+                KNOWN_GAP,
+            ),
+            ("Sui", "bls12381", "g2_neg", KNOWN_GAP),
+            ("Sui", "bls12381", "g2_sub", KNOWN_GAP),
+            ("Sui", "bls12381", "gt_add", KNOWN_GAP),
+            ("Sui", "bls12381", "gt_div", KNOWN_GAP),
+            ("Sui", "bls12381", "gt_generator", KNOWN_GAP),
+            ("Sui", "bls12381", "gt_identity", KNOWN_GAP),
+            ("Sui", "bls12381", "gt_mul", KNOWN_GAP),
+            ("Sui", "bls12381", "gt_neg", KNOWN_GAP),
+            ("Sui", "bls12381", "gt_sub", KNOWN_GAP),
+            ("Sui", "bls12381", "hash_to_g1", KNOWN_GAP),
+            ("Sui", "bls12381", "hash_to_g2", KNOWN_GAP),
+            ("Sui", "bls12381", "pairing", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_add", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_div", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_from_bytes", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_from_u64", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_inv", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_mul", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_neg", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_one", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_sub", KNOWN_GAP),
+            ("Sui", "bls12381", "scalar_zero", KNOWN_GAP),
+            ("Sui", "event", "emit_authenticated", KNOWN_GAP),
+            ("Sui", "funds_accumulator", "create_withdrawal", KNOWN_GAP),
+            ("Sui", "funds_accumulator", "withdraw_impl", KNOWN_GAP),
+            ("Sui", "funds_accumulator", "withdrawal_join", KNOWN_GAP),
+            ("Sui", "funds_accumulator", "withdrawal_limit", KNOWN_GAP),
+            ("Sui", "funds_accumulator", "withdrawal_owner", KNOWN_GAP),
+            ("Sui", "funds_accumulator", "withdrawal_split", KNOWN_GAP),
+            ("Sui", "groth16", "bls12381", KNOWN_GAP),
+            ("Sui", "groth16", "bn254", KNOWN_GAP),
+            ("Sui", "groth16", "prepare_verifying_key", KNOWN_GAP),
+            ("Sui", "groth16", "proof_points_from_bytes", KNOWN_GAP),
+            (
+                "Sui",
+                "groth16",
+                "public_proof_inputs_from_bytes",
+                KNOWN_GAP,
+            ),
+            ("Sui", "groth16", "pvk_from_bytes", KNOWN_GAP),
+            ("Sui", "groth16", "pvk_to_bytes", KNOWN_GAP),
+            ("Sui", "groth16", "verify_groth16_proof", KNOWN_GAP),
+            ("Sui", "group_ops", "add", KNOWN_GAP),
+            ("Sui", "group_ops", "convert", KNOWN_GAP),
+            ("Sui", "group_ops", "div", KNOWN_GAP),
+            ("Sui", "group_ops", "from_bytes", KNOWN_GAP),
+            ("Sui", "group_ops", "hash_to", KNOWN_GAP),
+            ("Sui", "group_ops", "mul", KNOWN_GAP),
+            ("Sui", "group_ops", "multi_scalar_multiplication", KNOWN_GAP),
+            ("Sui", "group_ops", "pairing", KNOWN_GAP),
+            ("Sui", "group_ops", "set_as_prefix", KNOWN_GAP),
+            ("Sui", "group_ops", "sub", KNOWN_GAP),
+            ("Sui", "group_ops", "sum", KNOWN_GAP),
+            ("Sui", "nitro_attestation", "digest", KNOWN_GAP),
+            ("Sui", "nitro_attestation", "index", KNOWN_GAP),
+            (
+                "Sui",
+                "nitro_attestation",
+                "load_nitro_attestation",
+                KNOWN_GAP,
+            ),
+            ("Sui", "nitro_attestation", "module_id", KNOWN_GAP),
+            ("Sui", "nitro_attestation", "nonce", KNOWN_GAP),
+            ("Sui", "nitro_attestation", "pcrs", KNOWN_GAP),
+            ("Sui", "nitro_attestation", "public_key", KNOWN_GAP),
+            ("Sui", "nitro_attestation", "timestamp", KNOWN_GAP),
+            ("Sui", "nitro_attestation", "user_data", KNOWN_GAP),
+            ("Sui", "nitro_attestation", "value", KNOWN_GAP),
+            ("Sui", "object", "address_alias_state", KNOWN_GAP),
+            ("Sui", "object", "authenticator_state", KNOWN_GAP),
+            ("Sui", "object", "bridge", KNOWN_GAP),
+            ("Sui", "object", "clock", KNOWN_GAP),
+            ("Sui", "object", "last_created", KNOWN_GAP),
+            ("Sui", "object", "randomness_state", KNOWN_GAP),
+            ("Sui", "object", "sui_accumulator_root_object_id", KNOWN_GAP),
+            ("Sui", "object", "sui_coin_registry_object_id", KNOWN_GAP),
+            ("Sui", "object", "sui_deny_list_object_id", KNOWN_GAP),
+            ("Sui", "object", "sui_display_registry_address", KNOWN_GAP),
+            ("Sui", "object", "sui_display_registry_object_id", KNOWN_GAP),
+            ("Sui", "object", "sui_system_state", KNOWN_GAP),
+            ("Sui", "poseidon", "poseidon_bn254", KNOWN_GAP),
+            ("Sui", "random", "create", KNOWN_GAP),
+            ("Sui", "random", "derive_next_block", KNOWN_GAP),
+            ("Sui", "random", "generator_buffer", KNOWN_GAP),
+            ("Sui", "random", "generator_counter", KNOWN_GAP),
+            ("Sui", "random", "generator_seed", KNOWN_GAP),
+            ("Sui", "random", "load_inner", KNOWN_GAP),
+            ("Sui", "random", "load_inner_mut", KNOWN_GAP),
+            ("Sui", "random", "new_generator_for_testing", KNOWN_GAP),
+            (
+                "Sui",
+                "random",
+                "new_generator_from_seed_for_testing",
+                KNOWN_GAP,
+            ),
+            ("Sui", "random", "shuffle", KNOWN_GAP),
+            ("Sui", "random", "update_randomness_state", KNOWN_GAP),
+            (
+                "Sui",
+                "random",
+                "update_randomness_state_for_testing",
+                KNOWN_GAP,
+            ),
+            ("Sui", "transfer", "party_transfer", KNOWN_GAP),
+            ("Sui", "transfer", "public_party_transfer", KNOWN_GAP),
+            ("Sui", "transfer", "receiving_id", KNOWN_GAP),
+            ("Sui", "transfer", "receiving_object_id", KNOWN_GAP),
+            ("Sui", "tx_context", "create", KNOWN_GAP),
+            ("Sui", "tx_context", "dummy_tx_hash_with_hint", KNOWN_GAP),
+            ("Sui", "tx_context", "gas_budget", KNOWN_GAP),
+            ("Sui", "tx_context", "get_ids_created", KNOWN_GAP),
+            ("Sui", "tx_context", "increment_epoch_timestamp", KNOWN_GAP),
+            ("Sui", "tx_context", "last_created_object_id", KNOWN_GAP),
+            ("Sui", "tx_context", "new", KNOWN_GAP),
+            ("Sui", "tx_context", "option_sponsor", KNOWN_GAP),
+            ("Sui", "vdf", "hash_to_input", KNOWN_GAP),
+            ("Sui", "vdf", "vdf_verify", KNOWN_GAP),
+            ("Sui", "zklogin_verified_id", "audience", KNOWN_GAP),
+            ("Sui", "zklogin_verified_id", "delete", KNOWN_GAP),
+            ("Sui", "zklogin_verified_id", "issuer", KNOWN_GAP),
+            ("Sui", "zklogin_verified_id", "key_claim_name", KNOWN_GAP),
+            ("Sui", "zklogin_verified_id", "key_claim_value", KNOWN_GAP),
+            ("Sui", "zklogin_verified_id", "owner", KNOWN_GAP),
+            (
+                "Sui",
+                "zklogin_verified_issuer",
+                "check_zklogin_issuer",
+                KNOWN_GAP,
+            ),
+            ("Sui", "zklogin_verified_issuer", "delete", KNOWN_GAP),
+            ("Sui", "zklogin_verified_issuer", "issuer", KNOWN_GAP),
+            ("Sui", "zklogin_verified_issuer", "owner", KNOWN_GAP),
+            (
+                "Sui",
+                "zklogin_verified_issuer",
+                "verify_zklogin_issuer",
+                KNOWN_GAP,
+            ),
+            ("Prover", "prover", "drop_spec", KNOWN_GAP),
+            ("Prover", "prover", "fresh_spec", KNOWN_GAP),
+            ("Prover", "prover", "ref_spec", KNOWN_GAP),
+            ("Prover", "prover", "val_spec", KNOWN_GAP),
+            ("Prover", "vector_iter", "begin_all_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "begin_all_range_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "begin_any_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "begin_any_range_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "begin_count_lambda", KNOWN_GAP),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_count_range_lambda",
+                KNOWN_GAP,
+            ),
+            ("Prover", "vector_iter", "begin_filter_lambda", KNOWN_GAP),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_filter_range_lambda",
+                KNOWN_GAP,
+            ),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_find_index_lambda",
+                KNOWN_GAP,
+            ),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_find_index_range_lambda",
+                KNOWN_GAP,
+            ),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_find_indices_lambda",
+                KNOWN_GAP,
+            ),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_find_indices_range_lambda",
+                KNOWN_GAP,
+            ),
+            ("Prover", "vector_iter", "begin_find_lambda", KNOWN_GAP),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_find_range_lambda",
+                KNOWN_GAP,
+            ),
+            ("Prover", "vector_iter", "begin_map_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "begin_map_range_lambda", KNOWN_GAP),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_range_count_lambda",
+                KNOWN_GAP,
+            ),
+            ("Prover", "vector_iter", "begin_range_map_lambda", KNOWN_GAP),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_range_sum_map_lambda",
+                KNOWN_GAP,
+            ),
+            ("Prover", "vector_iter", "begin_sum_map_lambda", KNOWN_GAP),
+            (
+                "Prover",
+                "vector_iter",
+                "begin_sum_map_range_lambda",
+                KNOWN_GAP,
+            ),
+            ("Prover", "vector_iter", "end_all_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "end_any_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "end_count_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "end_filter_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "end_find_index_lambda", KNOWN_GAP),
+            (
+                "Prover",
+                "vector_iter",
+                "end_find_indices_lambda",
+                KNOWN_GAP,
+            ),
+            ("Prover", "vector_iter", "end_find_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "end_map_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "end_range_count_lambda", KNOWN_GAP),
+            ("Prover", "vector_iter", "end_range_map_lambda", KNOWN_GAP),
+            (
+                "Prover",
+                "vector_iter",
+                "end_range_sum_map_lambda",
+                KNOWN_GAP,
+            ),
+            ("Prover", "vector_iter", "end_sum_map_lambda", KNOWN_GAP),
         ];
 
         let lemmas_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("lemmas");
@@ -2293,15 +2650,10 @@ mod tests {
             declared.extend(lean_public_declarations(&source));
         }
 
-        let covered: BTreeSet<(&str, &str, &str)> = COVERED_KEYS.iter().copied().collect();
         let mut missing = Vec::new();
         let mut stale = Vec::new();
         let mut in_scope_exempt = BTreeSet::new();
         for &(pkg, module, name) in NATIVE_FUNCTIONS {
-            let spec_only_helper = name.ends_with("_pure") || name.ends_with("_or_unknown");
-            if !spec_only_helper && !covered.contains(&(pkg, module, name)) {
-                continue;
-            }
             let qualified = format!(
                 "{}.{}",
                 crate::render::escape::module_name_to_namespace(module),
@@ -2325,7 +2677,7 @@ mod tests {
         for (pkg, module, name, _) in exempt {
             if !in_scope_exempt.contains(&(*pkg, *module, *name)) {
                 stale.push(format!(
-                    "({pkg}, {module}, {name}) is no longer in the checked set"
+                    "({pkg}, {module}, {name}) is no longer in `NATIVE_FUNCTIONS`"
                 ));
             }
         }
