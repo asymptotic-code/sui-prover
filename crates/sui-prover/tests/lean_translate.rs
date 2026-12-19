@@ -3427,6 +3427,24 @@ public fun attach_spec<Venue, Position: key + store>(holder: &mut Holder, positi
 }
 "#;
 
+/// blast_migrators `Bluefin` shape: `vector::take` / `vector::skip` are
+/// framework `fun`s listed as natives, so their bodies are discarded and the
+/// calls render against `MoveVector.take` / `MoveVector.skip`.
+const TAKE_SKIP_SOURCE: &str = r#"module playground::take_skip;
+
+use prover::prover::asserts;
+
+public fun split_at(v: vector<u64>, n: u64): (vector<u64>, vector<u64>) {
+    (vector::take(copy v, n), vector::skip(v, n))
+}
+
+#[spec(prove, target = playground::take_skip::split_at)]
+public fun split_at_spec(v: vector<u64>, n: u64): (vector<u64>, vector<u64>) {
+    asserts(n <= v.length());
+    split_at(v, n)
+}
+"#;
+
 /// End-to-end regressions for translation failures first seen on client
 /// packages (blast-v2-contracts, deepbookv3). Each module reproduces one of
 /// them from Move source; all must generate under strict mode and type-check.
@@ -3460,6 +3478,7 @@ fn client_regression_shapes_lake_build() {
         ("conj_guarded.move", CONJ_GUARDED_SOURCE),
         ("derived_key.move", DERIVED_KEY_SOURCE),
         ("dof_param.move", DOF_PARAM_SOURCE),
+        ("take_skip.move", TAKE_SKIP_SOURCE),
     ] {
         std::fs::write(sources.join(file_name), source).expect("write Move test source");
     }
@@ -3595,6 +3614,13 @@ fn client_regression_shapes_lake_build() {
         "a stored object param must bind both universes:\n{attach}"
     );
 
+    let take_skip = rendered("playground/Take_skip.lean");
+    assert!(
+        take_skip.contains("_root_.MoveVector.take.aborts")
+            && !take_skip.contains("_root_.MoveVector.skip.aborts"),
+        "`take` must splice its abort face and total `skip` must not:\n{take_skip}"
+    );
+
     let status = std::process::Command::new("lake")
         .args([
             "build",
@@ -3605,6 +3631,7 @@ fn client_regression_shapes_lake_build() {
             "playground.Conj_guarded",
             "playground.Derived_key",
             "playground.Dof_param",
+            "playground.Take_skip",
         ])
         .current_dir(&out)
         .status()

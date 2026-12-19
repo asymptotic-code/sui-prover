@@ -150,6 +150,24 @@ def swap_remove.aborts (tv0 : Type) [BEq tv0] [Inhabited tv0]
     (v : List tv0) (i : BoundedNat (2^64)) : Bool :=
   v.isEmpty = true ∨ i.val ≥ v.length
 
+/-- `std::vector::take<T: drop>(v: vector<T>, n: u64): vector<T>` -- the
+first `n` elements of `v`, the rest dropped. Aborts iff `n > length(v)`
+(`assert!(n <= v.length())` on both framework forks). -/
+def take (tv0 : Type) [BEq tv0] [Inhabited tv0]
+    (v : List tv0) (n : BoundedNat (2^64)) : List tv0 :=
+  v.take n.val
+
+def take.aborts (tv0 : Type) [BEq tv0] [Inhabited tv0]
+    (v : List tv0) (n : BoundedNat (2^64)) : Bool :=
+  n.val > v.length
+
+/-- `std::vector::skip<T: drop>(v: vector<T>, n: u64): vector<T>` -- `v`
+without its first `n` elements; the empty vector when `n >= length(v)`.
+Never aborts, so it has no `.aborts` face. -/
+def skip (tv0 : Type) [BEq tv0] [Inhabited tv0]
+    (v : List tv0) (n : BoundedNat (2^64)) : List tv0 :=
+  v.drop n.val
+
 /-! Spec-only total helpers of the prover's framework fork
 (`#[mode(spec), ext(spec_only)] public native fun` in `std::vector`). None
 aborts, so each is classified `EFF_TDN` in `natives.rs` (pure, total, no
@@ -240,6 +258,18 @@ theorem move_vector_remove_no_abort_of_lt_length
     simpa [_root_.MoveVector.length] using h_lt_val
   unfold _root_.MoveVector.remove.aborts
   exact decide_eq_false (Nat.not_le_of_gt h_lt_nat)
+
+theorem move_vector_take_no_abort_of_le_length
+    (alpha : Type) [BEq alpha] [Inhabited alpha]
+    (xs : List alpha)
+    (n : BoundedNat (2^64))
+    (h_le :
+      BoundedNat.le n (_root_.MoveVector.length alpha xs) = true) :
+    _root_.MoveVector.take.aborts alpha xs n = false := by
+  have h_le_nat : n.val ≤ xs.length := by
+    simpa [_root_.MoveVector.length] using (bn_le_iff _ _).mp h_le
+  unfold _root_.MoveVector.take.aborts
+  exact decide_eq_false (Nat.not_lt_of_ge h_le_nat)
 
 @[simp]
 theorem move_vector_index_of_fst_eq_contains
