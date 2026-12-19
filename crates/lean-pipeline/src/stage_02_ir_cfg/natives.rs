@@ -1216,6 +1216,11 @@ pub fn native_effects(package: &str, module_name: &str, function_name: &str) -> 
         ("MoveStdlib", "vector", "index_of") => Some(EFF_TDN),
         ("MoveStdlib", "vector", "insert") => Some(EFF_PDM_LOCAL),
         ("MoveStdlib", "vector", "flatten") => Some(EFF_TDN),
+        // `take` / `skip` take and return the vector by value. `take` aborts
+        // iff `n > length` (`assert!(n <= v.length())`); `skip` returns the
+        // empty vector for `n >= length` and never aborts.
+        ("MoveStdlib", "vector", "take") => Some(EFF_PDN),
+        ("MoveStdlib", "vector", "skip") => Some(EFF_TDN),
         // Spec-only total helpers (`#[mode(spec), ext(spec_only)]` in the
         // prover's `std::vector`): by-value, never abort, no world. They carry
         // `ext(spec_only)`, not `ext(pure)`, so without these rows they fell to
@@ -1613,6 +1618,7 @@ const NATIVES_WITH_ABORTS_COMPANIONS: &[(&str, &str, &str)] = &[
     ("MoveStdlib", "vector", "remove"),
     ("MoveStdlib", "vector", "swap"),
     ("MoveStdlib", "vector", "swap_remove"),
+    ("MoveStdlib", "vector", "take"),
     // ---- Sui::dynamic_field ----
     // Companions live in lemmas/natives/Sui/Dynamic_fieldNatives.lean
     // (`add.aborts`, `borrow.aborts`, `remove.aborts`). The
@@ -3835,6 +3841,8 @@ end MoveString
         ("MoveStdlib", "vector", "index_of"),
         ("MoveStdlib", "vector", "insert"),
         ("MoveStdlib", "vector", "flatten"),
+        ("MoveStdlib", "vector", "take"),
+        ("MoveStdlib", "vector", "skip"),
         ("MoveStdlib", "vector", "borrow_or_unknown"),
         ("MoveStdlib", "vector", "append_pure"),
         ("MoveStdlib", "vector", "push_back_pure"),
@@ -4148,6 +4156,6 @@ end MoveString
         }
         // The exact count is whatever the table currently has --
         // pin it so we notice churn.
-        assert_eq!(covered, 322);
+        assert_eq!(covered, 324);
     }
 }
