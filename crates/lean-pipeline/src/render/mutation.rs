@@ -229,6 +229,46 @@ pub(crate) fn dyn_key_struct_ids(
         .collect()
 }
 
+/// Outermost struct ids of the keys a LEMMA-package function borrows a map
+/// entry by and cannot encode: a struct over a type param gets the
+/// `AnyKey.unit` placeholder there (`render_anykey_wrap`), never
+/// `AnyKey.ofDyn`. A writeback that recovers a key of one of these structs
+/// with `AnyKey.toDyn?` could meet the placeholder on a path a user-package
+/// callee only passed on, and drop the write.
+pub(crate) fn placeholder_key_struct_ids(program: &Program) -> BTreeSet<crate::ir::StructId> {
+    struct BorrowKeys {
+        ids: BTreeSet<crate::ir::StructId>,
+    }
+    impl Visitor for BorrowKeys {
+        fn visit_expr(&mut self, e: &Expr) {
+            if let Expr::Borrow {
+                step: crate::ir::path::PathStep::MapKey { key_type, .. },
+                ..
+            } = e
+            {
+                if let Type::Struct { struct_id, .. } = strip_key_refs(key_type) {
+                    if !is_concrete_key_type(key_type) {
+                        self.ids.insert(*struct_id);
+                    }
+                }
+            }
+            walk_expr_default(self, e);
+        }
+    }
+    let mut keys = BorrowKeys {
+        ids: BTreeSet::new(),
+    };
+    for func in program.functions.values() {
+        let lemma_pkg = program.modules.get(&func.module).map_or(true, |m| {
+            super::function::name_is_lemma_package(&m.package_name)
+        });
+        if lemma_pkg {
+            keys.visit_block(&func.body);
+        }
+    }
+    keys.ids
+}
+
 /// Can the CONCRETE key `ty` (`TreasuryKey<FUN_SUI>`) reach a writeback in
 /// the `AnyKey.k_dyn` encoding as well as its own `k_<mangled>` one?
 ///

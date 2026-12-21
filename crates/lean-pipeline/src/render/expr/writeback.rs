@@ -1666,12 +1666,39 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
             // `&mut self.objects[Key {}]`), or the child reached this
             // writeback through another `&mut`-returning call the capture
             // does not trace (`cap.supply_mut().decrease_supply(b)`).
+            //
+            // `toDyn?` answers `none` for anything but that `ofDyn` wrap, and
+            // `none` leaves the map as it was. So the recovery is taken only
+            // for a child whose path a user-package borrow is known to have
+            // produced (`collect_user_borrow_carriers`), and never for a key
+            // struct some lemma-package function leaves the `AnyKey.unit`
+            // placeholder for. Every other child keeps the render error.
             let dyn_key = _key_ctor_str.is_none() && is_dyn_key(key_type, ctx);
-            let thread_dyn_child = parent_native_info.is_some()
-                && dyn_key
-                && captured_key_text.is_none()
-                && thread_source.is_some()
-                && !child_is_mut;
+            let mut dyn_key_carriers = std::collections::BTreeSet::new();
+            if dyn_key && parent_native_info.is_some() && captured_key_text.is_none() {
+                let placeholder_possible = match key_type {
+                    crate::ir::Type::Struct { struct_id, .. } => ctx
+                        .render_context
+                        .placeholder_key_structs()
+                        .contains(struct_id),
+                    _ => true,
+                };
+                if !placeholder_possible {
+                    if let Some(function) = ctx.program.functions.get(&ctx.current_fn_id) {
+                        collect_user_borrow_carriers(
+                            ctx.program,
+                            &function.body,
+                            &mut dyn_key_carriers,
+                        );
+                    }
+                }
+            }
+            let dyn_child_carries_key = child_is_mut
+                && matches!(child_val, crate::ir::Expr::Var(v) if dyn_key_carriers.contains(v));
+            let thread_dyn_child = !child_is_mut
+                && thread_source
+                    .as_ref()
+                    .is_some_and(|source| dyn_key_carriers.contains(source));
             // Dispatch the MapKey writeback into one of three shapes:
             //   - Auto: `writeBackMapKeyLast` recovers the key from the
             //     child's LAST path edge at runtime (concrete key, struct
@@ -1711,7 +1738,7 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
                 // (audit #4).
                 (Some(_), _, Some(_), Some(insert)) if child_is_mut => MapWb::Auto(insert),
                 (Some(_), None, None, Some(insert))
-                    if dyn_key && (child_is_mut || thread_dyn_child) =>
+                    if dyn_child_carries_key || thread_dyn_child =>
                 {
                     MapWb::Auto(insert)
                 }

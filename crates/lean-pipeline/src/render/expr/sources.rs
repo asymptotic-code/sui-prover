@@ -496,6 +496,132 @@ pub(in crate::render) fn collect_borrow_mut_origins(
     w.visit_block(block);
 }
 
+/// `&mut` variables whose runtime path a user-package borrow produced and
+/// every later step kept. A struct map key over a type param rides that
+/// path as `AnyKey.ofDyn` only when a user-package function wrapped it
+/// (`render_anykey_wrap`); a lemma-package function has no encoding for it
+/// and leaves the `AnyKey.unit` placeholder. The map-key writeback recovers
+/// such a key with `AnyKey.toDyn?` only for a child found here, because on
+/// any other path the recovery answers `none` and the write is dropped.
+///
+/// A variable carries when it is
+///
+/// - bound by a map-key borrow in this body;
+/// - a `&mut` a user-package callee returns that is not one of its own
+///   `&mut` params handed back (stage 3 appends those after the declared
+///   returns, in param order);
+/// - a carrier handed back by a call it was passed to as a `&mut` argument,
+///   whatever package the callee is in: `Mutation.set` keeps the path;
+/// - a `WriteBack` / `WriteRef` / `Update` rebinding of a carrier.
+///
+/// Anything else is left out: a `&mut` a lemma-package callee returns, a
+/// native's result, a branch join.
+pub(in crate::render) fn collect_user_borrow_carriers(
+    program: &Program,
+    block: &Block,
+    out: &mut std::collections::BTreeSet<VarId>,
+) {
+    struct W<'a> {
+        program: &'a Program,
+        out: &'a mut std::collections::BTreeSet<VarId>,
+    }
+    impl W<'_> {
+        fn record_call(&mut self, pattern: &[Option<VarId>], fun: crate::ir::FunId, args: &[Expr]) {
+            let Some(callee) = self.program.functions.get(&fun) else {
+                return;
+            };
+            let single;
+            let returns: &[crate::ir::Type] = match &callee.signature.return_type {
+                crate::ir::Type::Tuple(slots) => slots,
+                other => {
+                    single = [other.clone()];
+                    &single
+                }
+            };
+            let params = &callee.signature.params;
+            if returns.len() != pattern.len() || args.len() != params.len() {
+                return;
+            }
+            let is_mut = |ty: &crate::ir::Type| matches!(ty, crate::ir::Type::MutableRef { .. });
+            let mut_slots: Vec<usize> = (0..returns.len())
+                .filter(|slot| is_mut(&returns[*slot]))
+                .collect();
+            let mut_params: Vec<usize> = (0..params.len())
+                .filter(|param| is_mut(&params[*param].ty))
+                .collect();
+            if mut_slots.len() < mut_params.len() {
+                return;
+            }
+            let declared = mut_slots.len() - mut_params.len();
+            let user_callee =
+                self.program.modules.get(&callee.module).is_some_and(|m| {
+                    !crate::render::function::name_is_lemma_package(&m.package_name)
+                });
+            for (n, &slot) in mut_slots.iter().enumerate() {
+                let Some(Some(bound)) = pattern.get(slot) else {
+                    continue;
+                };
+                let carries = if n < declared {
+                    user_callee
+                } else {
+                    let param = mut_params[n - declared];
+                    returns[slot] == params[param].ty
+                        && matches!(&args[param], Expr::Var(arg) if self.out.contains(arg))
+                };
+                if carries {
+                    self.out.insert(bound.clone());
+                }
+            }
+        }
+    }
+    impl Visitor for W<'_> {
+        fn visit_block(&mut self, b: &Block) {
+            for s in &b.stmts {
+                if let Stmt::Let { pattern, value } = s {
+                    if let Expr::Call { fun, args, .. } = value {
+                        self.record_call(pattern, *fun, args);
+                    } else if let [Some(v)] = pattern.as_slice() {
+                        let carries = match value {
+                            Expr::Borrow {
+                                step: crate::ir::path::PathStep::MapKey { .. },
+                                ..
+                            } => true,
+                            Expr::WriteBack {
+                                node: crate::ir::BorrowNode::Reference(parent),
+                                ..
+                            } => self.out.contains(parent),
+                            Expr::WriteRef { reference, .. } => {
+                                matches!(reference.as_ref(), Expr::Var(r) if self.out.contains(r))
+                            }
+                            Expr::Update { base, .. } => {
+                                let mut root = base.as_ref();
+                                while let Expr::Update { base, .. } | Expr::ReadRef(base) = root {
+                                    root = base.as_ref();
+                                }
+                                matches!(root, Expr::Var(r) if self.out.contains(r))
+                            }
+                            _ => false,
+                        };
+                        if carries {
+                            self.out.insert(v.clone());
+                        }
+                    }
+                    self.visit_expr(value);
+                } else if let Stmt::Eval(e) = s {
+                    self.visit_expr(e);
+                }
+            }
+            walk_tail_value(self, &b.tail);
+        }
+
+        fn visit_expr(&mut self, e: &Expr) {
+            walk_nested_blocks(self, e);
+        }
+    }
+    let mut w = W { program, out };
+    w.visit_block(block);
+}
+
 /// Classifies a Sui-framework mutating native by where the
 /// post-mutation container value lands in the let-destructuring of
 /// its result. Returned indices are 0-based positions in the
@@ -1383,6 +1509,78 @@ mod conversion_tests {
             out.get(&VarId::from("m2")).and_then(|o| o.key.clone()),
             Some(var("k"))
         );
+    }
+
+    /// `collect_user_borrow_carriers`: a `&mut` a user-package callee
+    /// returns carries, and stays a carrier through a lemma-package call
+    /// that hands it back and through a `WriteRef`. A `&mut` a
+    /// lemma-package callee returns does not carry, nor does anything
+    /// derived from it, nor a callee's own `&mut` param handed back.
+    #[test]
+    fn user_borrow_carriers_stop_at_a_lemma_package_borrow() {
+        use crate::ir::Type;
+        let mut_of = |ty: Type| Type::MutableRef {
+            inner: Box::new(ty.clone()),
+            root: Box::new(ty),
+        };
+        let holder = mut_of(Type::Vector(Box::new(Type::UInt(64))));
+        let entry = mut_of(Type::UInt(64));
+        let part = mut_of(Type::UInt(8));
+        let function = |module: usize, param: Type, returned: Type| crate::ir::Function {
+            module,
+            name: "f".to_string(),
+            signature: crate::ir::Signature {
+                type_params: Vec::new(),
+                params: vec![crate::ir::Param {
+                    name: "p".to_string(),
+                    var: VarId::from("p"),
+                    ty: param.clone(),
+                }],
+                return_type: Type::Tuple(vec![returned, param]),
+            },
+            body: block(vec![], tail_value(Expr::Unit)),
+            kind: crate::ir::FunctionKind::Source,
+            effects: crate::ir::Effects::CONSERVATIVE,
+            explicit_pure: false,
+        };
+        let module = |package: &str| crate::ir::Module {
+            name: "m".to_string(),
+            package_name: package.to_string(),
+            address: String::new(),
+            required_imports: Vec::new(),
+            is_native: false,
+        };
+        let mut prog = Program::default();
+        prog.modules.insert(0, module("client"));
+        prog.modules.insert(1, module("Sui"));
+        // 0: user `entry_mut(&mut Holder): &mut Entry`
+        prog.functions
+            .insert(0, function(0, holder.clone(), entry.clone()));
+        // 1: lemma-package `entry_mut(&mut Holder): &mut Entry`
+        prog.functions.insert(1, function(1, holder, entry.clone()));
+        // 2: lemma-package `part_mut(&mut Entry): &mut Part`
+        prog.functions.insert(2, function(1, entry, part));
+        let b = block(
+            vec![
+                let_stmt_pat(vec![Some("c0"), Some("h1")], call(0, vec![var("h0")])),
+                let_stmt_pat(vec![Some("s0"), Some("c1")], call(2, vec![var("c0")])),
+                let_stmt(
+                    &["c2"],
+                    Expr::WriteRef {
+                        reference: Box::new(var("c1")),
+                        value: Box::new(var("x")),
+                    },
+                ),
+                let_stmt_pat(vec![Some("d0"), Some("h2")], call(1, vec![var("h1")])),
+                let_stmt_pat(vec![Some("t0"), Some("d1")], call(2, vec![var("d0")])),
+            ],
+            tail_value(Expr::Unit),
+        );
+        let mut out = std::collections::BTreeSet::new();
+        collect_user_borrow_carriers(&prog, &b, &mut out);
+        let expected: std::collections::BTreeSet<VarId> =
+            ["c0", "c1", "c2"].into_iter().map(VarId::from).collect();
+        assert_eq!(out, expected);
     }
 
     /// `gather_borrowloc_candidates`: a `let v := BorrowLoc(x)` nested
