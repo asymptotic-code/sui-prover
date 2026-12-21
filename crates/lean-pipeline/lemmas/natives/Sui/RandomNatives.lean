@@ -11,6 +11,7 @@ import Sui.ObjectNatives
 import Sui.Tx_contextNatives
 import Sui.Versioned
 import Sui.RandomInnerNatives
+import Sui.HmacNatives
 import Prelude.Universe
 import Sui.BagNatives
 import Sui.TransferNatives
@@ -47,6 +48,10 @@ instance : Inhabited RandomGenerator where
 def generate_rand_seed_for_testing : List (BoundedNat (2^8)) :=
   List.replicate 32 ⟨0, by decide⟩
 
+/-- BCS of a `u16`: two bytes, little-endian. -/
+def counter_bytes (c : BoundedNat (2^16)) : List (BoundedNat (2^8)) :=
+  [⟨c.val % 2^8, Nat.mod_lt _ (by decide)⟩, ⟨c.val / 2^8 % 2^8, Nat.mod_lt _ (by decide)⟩]
+
 -- ---------------------------------------------------------------------------
 -- RNG natives.
 --
@@ -54,40 +59,200 @@ def generate_rand_seed_for_testing : List (BoundedNat (2^8)) :=
 -- and the `random::generate_u<N>(gen: &mut RandomGenerator): u<N>`
 -- family. Stage 3 mut-to-let augments any `&mut` parameter; the
 -- natives below ship the augmented value-form return shape (one
--- output per `&mut` slot). Bytes returned are abstract defaults --
--- the verification harness models real randomness as ghost state.
+-- output per `&mut` slot). The `generate_u<N>` values are abstract
+-- defaults -- the verification harness models real randomness as ghost
+-- state. `generate_bytes` and the generator's shape (`new_generator`'s
+-- zero counter and empty buffer, the counter and buffer after a draw)
+-- follow the framework source, because contracts are stated about them.
 -- ---------------------------------------------------------------------------
 
 /-- `random::new_generator(rnd: &Random, ctx: &mut TxContext): RandomGenerator`.
 Stage 3 augments TxContext return. -/
 def new_generator (_rnd : Random) (ctx : Tx_context.TxContext)
     : RandomGenerator × Tx_context.TxContext :=
-  -- Seed the generator's counter from the tx sender so distinct
-  -- transactions/senders produce distinct byte streams. The prior stub
-  -- returned `default` (counter 0) for every call, so any test that
-  -- generated two random values across transactions got identical
-  -- output and tripped uniqueness checks. Deterministic (no real
-  -- entropy) but varying -- enough for tests that only assert on
-  -- length / uniqueness, not specific random values.
-  ({ seed := [], counter := ⟨ctx.sender.bytes.val % 2^16, Nat.mod_lt _ (by decide)⟩, buffer := [] }, ctx)
+  -- Source: `RandomGenerator { seed, counter: 0, buffer: vector[] }`, with
+  -- `seed = hmac_sha3_256(inner.random_bytes, fresh_object_address)`.
+  -- The counter and the buffer are the source's: `generate_bytes` aborts
+  -- on a counter overflow, so a counter that started anywhere else would
+  -- give every caller an abort the code does not have.
+  -- The seed is a stand-in derived from the tx sender, so distinct
+  -- transactions/senders produce distinct byte streams. Deterministic (no
+  -- real entropy) but varying -- enough for tests that only assert on
+  -- length / uniqueness, not specific random values. (It used to ride in
+  -- the counter, with an empty seed.)
+  ({ seed := counter_bytes ⟨ctx.sender.bytes.val % 2^16, Nat.mod_lt _ (by decide)⟩,
+     counter := ⟨0, by decide⟩, buffer := [] }, ctx)
 
 def new_generator.aborts (_rnd : Random) (_ctx : Tx_context.TxContext) : Bool := false
 
-/-- `random::generate_bytes(gen: &mut RandomGenerator, num_of_bytes: u16): vector<u8>`.
-Returns `(bytes, augmented_gen)`. -/
-def generate_bytes (gen : RandomGenerator) (_num_of_bytes : BoundedNat (2^16))
-    : List (BoundedNat (2^8)) × RandomGenerator :=
-  ([], gen)
+/-- `random::generator_seed(r: &RandomGenerator): &vector<u8>` (test-only accessor). -/
+def generator_seed (r : RandomGenerator) : List (BoundedNat (2^8)) := r.seed
 
-def generate_bytes.aborts (_gen : RandomGenerator) (_num_of_bytes : BoundedNat (2^16)) : Bool := false
+def generator_seed.aborts (_r : RandomGenerator) : Bool := false
+
+/-- `random::generator_counter(r: &RandomGenerator): u16` (test-only accessor). -/
+def generator_counter (r : RandomGenerator) : BoundedNat (2^16) := r.counter
+
+def generator_counter.aborts (_r : RandomGenerator) : Bool := false
+
+/-- `random::generator_buffer(r: &RandomGenerator): &vector<u8>` (test-only accessor). -/
+def generator_buffer (r : RandomGenerator) : List (BoundedNat (2^8)) := r.buffer
+
+def generator_buffer.aborts (_r : RandomGenerator) : Bool := false
+
+/-- The block `random::derive_next_block` derives, and the generator after it:
+`g.counter = g.counter + 1; hmac_sha3_256(&g.seed, &bcs::to_bytes(&g.counter))`.
+The `+ 1` is a `u16` add and aborts at 65535; `generate_bytes.aborts` carries
+that, and the counter here wraps so the value stays total. -/
+def next_block (g : RandomGenerator) : List (BoundedNat (2^8)) × RandomGenerator :=
+  (Hmac.hmac_sha3_256_pure g.seed
+     (counter_bytes ⟨(g.counter.val + 1) % 2^16, Nat.mod_lt _ (by decide)⟩),
+   { g with counter := ⟨(g.counter.val + 1) % 2^16, Nat.mod_lt _ (by decide)⟩ })
+
+/-- `k` blocks derived one after another: their bytes in order, and the
+generator after the last. -/
+def next_blocks : Nat → RandomGenerator → List (BoundedNat (2^8)) × RandomGenerator
+  | 0, g => ([], g)
+  | k + 1, g =>
+    ((next_block g).1 ++ (next_blocks k (next_block g).2).1, (next_blocks k (next_block g).2).2)
+
+/-- The generator after `generate_bytes` tops its buffer up for a tail of
+`remaining` bytes: one more block appended when the buffer is shorter. -/
+def refill (g : RandomGenerator) (remaining : Nat) : RandomGenerator :=
+  if g.buffer.length < remaining then
+    { (next_block g).2 with buffer := g.buffer ++ (next_block g).1 }
+  else g
+
+/-- Blocks `generate_bytes` derives, one counter increment each: one per whole
+32-byte block, plus one refill when the buffer is shorter than the tail. -/
+def blocks_needed (gen : RandomGenerator) (num_of_bytes : BoundedNat (2^16)) : Nat :=
+  num_of_bytes.val / 32 + (if gen.buffer.length < num_of_bytes.val % 32 then 1 else 0)
+
+/-- `random::generate_bytes(gen: &mut RandomGenerator, num_of_bytes: u16): vector<u8>`.
+Returns `(bytes, augmented_gen)`. Follows the source step by step:
+
+    let num_of_blocks = num_of_bytes / RAND_OUTPUT_LEN;
+    num_of_blocks.do!(|_| result.append(g.derive_next_block()));
+    let remaining = num_of_bytes - result.length();
+    if (g.buffer.length() < remaining) { g.buffer.append(g.derive_next_block()) };
+    remaining.do!(|_| result.push_back(g.buffer.pop_back()));
+
+The tail is popped off the back of the buffer, so it comes out reversed. -/
+def generate_bytes (gen : RandomGenerator) (num_of_bytes : BoundedNat (2^16))
+    : List (BoundedNat (2^8)) × RandomGenerator :=
+  ((next_blocks (num_of_bytes.val / 32) gen).1 ++
+     ((refill (next_blocks (num_of_bytes.val / 32) gen).2 (num_of_bytes.val % 32)).buffer.reverse.take
+       (num_of_bytes.val % 32)),
+   { refill (next_blocks (num_of_bytes.val / 32) gen).2 (num_of_bytes.val % 32) with
+     buffer :=
+       (refill (next_blocks (num_of_bytes.val / 32) gen).2 (num_of_bytes.val % 32)).buffer.take
+         ((refill (next_blocks (num_of_bytes.val / 32) gen).2 (num_of_bytes.val % 32)).buffer.length
+           - num_of_bytes.val % 32) })
+
+/-- The one abort of `generate_bytes`: a `derive_next_block` whose `u16`
+counter increment overflows. -/
+def generate_bytes.aborts (gen : RandomGenerator) (num_of_bytes : BoundedNat (2^16)) : Bool :=
+  decide (2^16 ≤ gen.counter.val + blocks_needed gen num_of_bytes)
+
+-- ---------------------------------------------------------------------------
+-- What `generate_bytes` does to the generator, as facts a proof can cite:
+-- the length of the result, and the counter, buffer and seed afterwards.
+-- ---------------------------------------------------------------------------
+
+theorem next_block_length (g : RandomGenerator) : (next_block g).1.length = 32 :=
+  Hmac.hmac_sha3_256_pure_length _ _
+
+@[simp] theorem next_block_seed (g : RandomGenerator) : (next_block g).2.seed = g.seed := rfl
+
+@[simp] theorem next_block_buffer (g : RandomGenerator) : (next_block g).2.buffer = g.buffer := rfl
+
+theorem next_block_counter (g : RandomGenerator) :
+    (next_block g).2.counter.val = (g.counter.val + 1) % 2^16 := rfl
+
+theorem next_blocks_length (k : Nat) (g : RandomGenerator) :
+    (next_blocks k g).1.length = 32 * k := by
+  induction k generalizing g with
+  | zero => rfl
+  | succ k ih =>
+    have hb := next_block_length g
+    simp only [next_blocks, List.length_append, ih, hb]; omega
+
+@[simp] theorem next_blocks_seed (k : Nat) (g : RandomGenerator) :
+    (next_blocks k g).2.seed = g.seed := by
+  induction k generalizing g with
+  | zero => rfl
+  | succ k ih => simp [next_blocks, ih]
+
+@[simp] theorem next_blocks_buffer (k : Nat) (g : RandomGenerator) :
+    (next_blocks k g).2.buffer = g.buffer := by
+  induction k generalizing g with
+  | zero => rfl
+  | succ k ih => simp [next_blocks, ih]
+
+theorem next_blocks_counter (k : Nat) (g : RandomGenerator) (h : g.counter.val + k < 2^16) :
+    (next_blocks k g).2.counter.val = g.counter.val + k := by
+  induction k generalizing g with
+  | zero => rfl
+  | succ k ih =>
+    have h1 : (next_block g).2.counter.val = g.counter.val + 1 := by
+      rw [next_block_counter]; omega
+    simp only [next_blocks]
+    rw [ih _ (by omega), h1]; omega
+
+/-- `generate_bytes` returns as many bytes as were asked for. -/
+theorem generate_bytes_length (g : RandomGenerator) (n : BoundedNat (2^16)) :
+    (generate_bytes g n).1.length = n.val := by
+  have hmod : n.val % 32 < 32 := Nat.mod_lt _ (by decide)
+  have hdiv := Nat.div_add_mod n.val 32
+  have hb := next_block_length (next_blocks (n.val / 32) g).2
+  have hw := next_blocks_length (n.val / 32) g
+  simp only [generate_bytes, refill, next_blocks_buffer]
+  split
+  · simp only [List.length_append, List.length_take, List.length_reverse, hw, hb]; omega
+  · simp only [List.length_append, List.length_take, List.length_reverse, hw, next_blocks_buffer]; omega
+
+/-- The seed is never written. -/
+theorem generate_bytes_seed (g : RandomGenerator) (n : BoundedNat (2^16)) :
+    (generate_bytes g n).2.seed = g.seed := by
+  simp only [generate_bytes, refill, next_blocks_buffer]
+  split <;> simp
+
+/-- The tail is popped off the buffer, after one 32-byte refill when the
+buffer was shorter than the tail. -/
+theorem generate_bytes_buffer_length (g : RandomGenerator) (n : BoundedNat (2^16)) :
+    (generate_bytes g n).2.buffer.length =
+      if g.buffer.length < n.val % 32 then g.buffer.length + 32 - n.val % 32
+      else g.buffer.length - n.val % 32 := by
+  have hmod : n.val % 32 < 32 := Nat.mod_lt _ (by decide)
+  have hb := next_block_length (next_blocks (n.val / 32) g).2
+  simp only [generate_bytes, refill, next_blocks_buffer]
+  split
+  · simp only [List.length_append, List.length_take, hb]; omega
+  · simp only [List.length_take, next_blocks_buffer]; omega
+
+/-- Without the abort, the counter moved by one per derived block. -/
+theorem generate_bytes_counter (g : RandomGenerator) (n : BoundedNat (2^16))
+    (h : generate_bytes.aborts g n = false) :
+    (generate_bytes g n).2.counter.val = g.counter.val + blocks_needed g n := by
+  simp only [generate_bytes.aborts, blocks_needed, decide_eq_false_iff_not, Nat.not_le] at h
+  simp only [generate_bytes, refill, next_blocks_buffer, blocks_needed]
+  split
+  · rename_i hlt
+    simp only [hlt, if_true] at h
+    simp only [next_block_counter]
+    rw [next_blocks_counter _ _ (by omega)]; omega
+  · rename_i hge
+    simp only [hge, if_false] at h
+    rw [next_blocks_counter _ _ (by omega)]; omega
 
 /-- `random::generate_u8(gen: &mut RandomGenerator): u8`.
 Stage 3 augments: `(u8, RandomGenerator)`. -/
 def generate_u8 (gen : RandomGenerator) : BoundedNat (2^8) × RandomGenerator :=
-  -- Derive a byte from the counter and advance it, so successive draws
-  -- differ. Deterministic but non-constant (the prior stub returned a
-  -- fixed `default`, making every generated string identical).
-  (⟨gen.counter.val % 2^8, Nat.mod_lt _ (by decide)⟩,
+  -- Derive a byte from the seed and the counter and advance the counter,
+  -- so successive draws differ and so do draws of generators with
+  -- different seeds. Deterministic but non-constant (the prior stub
+  -- returned a fixed `default`, making every generated string identical).
+  (⟨(((gen.seed.head?).map (·.val)).getD 0 + gen.counter.val) % 2^8, Nat.mod_lt _ (by decide)⟩,
    { gen with counter := ⟨(gen.counter.val + 1) % 2^16, Nat.mod_lt _ (by decide)⟩ })
 
 def generate_u8.aborts (_gen : RandomGenerator) : Bool := false

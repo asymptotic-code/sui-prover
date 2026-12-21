@@ -1513,6 +1513,10 @@ pub fn native_effects(package: &str, module_name: &str, function_name: &str) -> 
         ("Sui", "random", "generate_u64") => Some(EFF_PNM_LOCAL),
         ("Sui", "random", "generate_u128") => Some(EFF_PNM_LOCAL),
         ("Sui", "random", "generate_u256") => Some(EFF_PNM_LOCAL),
+        // Test-only field readers of `RandomGenerator`: pure and total.
+        ("Sui", "random", "generator_buffer") => Some(EFF_TDN),
+        ("Sui", "random", "generator_counter") => Some(EFF_TDN),
+        ("Sui", "random", "generator_seed") => Some(EFF_TDN),
         // The `*_in_range` family has the same shape as the plain
         // `generate_u<N>` above -- `&mut RandomGenerator` plus two bounds --
         // and the same classification: `Partial` (the framework's
@@ -1724,6 +1728,12 @@ const NATIVES_WITH_ABORTS_COMPANIONS: &[(&str, &str, &str)] = &[
     ("Sui", "bag", "length"),
     ("Sui", "bag", "new"),
     ("Sui", "bag", "remove"),
+    // ---- Sui::random ----
+    // Companion lives in lemmas/natives/Sui/RandomNatives.lean:
+    // `generate_bytes` aborts when a `derive_next_block` overflows the
+    // generator's `u16` counter. The `generate_u<N>` companions are the
+    // constant `false` and need no row.
+    ("Sui", "random", "generate_bytes"),
     // ---- SuiSystem::validator ----
     // `validate_metadata_bcs.aborts` is hand-written in the proof package's
     // dependency overlay at `lean/natives/SuiSystem/ValidatorNatives.lean`
@@ -4065,6 +4075,9 @@ end MoveString
         ("Sui", "random", "generate_u64"),
         ("Sui", "random", "generate_u128"),
         ("Sui", "random", "generate_u256"),
+        ("Sui", "random", "generator_buffer"),
+        ("Sui", "random", "generator_counter"),
+        ("Sui", "random", "generator_seed"),
         ("MoveStdlib", "string", "into_bytes"),
         ("SuiSystem", "validator", "validate_metadata_bcs"),
     ];
