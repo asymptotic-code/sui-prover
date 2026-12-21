@@ -4511,6 +4511,134 @@ fn generic_struct_map_key_writeback_lake_builds() {
     );
 }
 
+/// A map-entry borrow helper in a LEMMA package (`Pyth` is one by name):
+/// it has no encoding for `Key<T>` and leaves the `AnyKey.unit` placeholder
+/// on the path it returns.
+const LEMMA_PACKAGE_MAP_KEY_HELPER: &str = r#"module pyth::store;
+
+use sui::table::Table;
+
+public struct Key<phantom T> has copy, drop, store {}
+
+public struct Store<phantom T> has store {
+    entries: Table<Key<T>, u64>,
+}
+
+public fun entry_mut<T>(self: &mut Store<T>): &mut u64 {
+    &mut self.entries[Key<T> {}]
+}
+"#;
+
+const LEMMA_PACKAGE_MAP_KEY_CALLER: &str = r#"module playground::uses_store;
+
+use pyth::store::Store;
+
+public fun bump<T>(s: &mut Store<T>) {
+    let e = s.entry_mut();
+    *e = *e + 1;
+}
+
+#[spec(prove, target = playground::uses_store::bump, ignore_abort)]
+public fun bump_spec<T>(s: &mut Store<T>) {
+    bump(s)
+}
+"#;
+
+/// The `AnyKey.toDyn?` recovery of `generic_struct_map_key_writeback_lake_builds`
+/// must not be taken for a `&mut` a lemma-package helper returned: the key on
+/// that path is the `AnyKey.unit` placeholder, `toDyn?` answers `none`, and the
+/// write would be dropped without a trace (a spec saying the table is unchanged
+/// would prove). The caller keeps its render error instead.
+#[test]
+fn generic_struct_map_key_from_lemma_package_stays_unrendered() {
+    let _cwd = lock_process_cwd();
+    if which("lake").is_none() {
+        eprintln!("lake not on PATH; skipping Lean generation test");
+        return;
+    }
+    let temp = TempDir::new().expect("tempdir");
+    let helper = temp.path().join("Pyth");
+    std::fs::create_dir_all(helper.join("sources")).expect("create helper package");
+    std::fs::write(
+        helper.join("Move.toml"),
+        "[package]\nname = \"Pyth\"\nedition = \"2024.beta\"\n\n\
+         [addresses]\npyth = \"0x0\"\n\n[dependencies]\n",
+    )
+    .expect("write helper Move.toml");
+    std::fs::write(
+        helper.join("sources").join("store.move"),
+        LEMMA_PACKAGE_MAP_KEY_HELPER,
+    )
+    .expect("write helper source");
+    let pkg = temp.path().join("caller");
+    std::fs::create_dir_all(pkg.join("sources")).expect("create caller package");
+    std::fs::write(
+        pkg.join("Move.toml"),
+        "[package]\nname = \"playground\"\nedition = \"2024.beta\"\n\n\
+         [addresses]\nplayground = \"0x0\"\n\n\
+         [dependencies]\nPyth = { local = \"../Pyth\" }\n",
+    )
+    .expect("write caller Move.toml");
+    std::fs::write(
+        pkg.join("sources").join("uses_store.move"),
+        LEMMA_PACKAGE_MAP_KEY_CALLER,
+    )
+    .expect("write caller source");
+    let out = temp.path().join("caller-output");
+    std::fs::create_dir_all(&out).expect("create output dir");
+
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(execute(
+            Some(&pkg),
+            LeanConfig {
+                keep_temp: false,
+                generate_only: true,
+                verbose: false,
+                dump_bytecode: false,
+                stats: false,
+                ci: true,
+                build_olean_seed: None,
+                generation_mode: LeanGenerationMode::All,
+                include_all: false,
+                strict: false,
+                audit_proofs: false,
+                audit_existing: false,
+                audit_strict_statements: false,
+                audit_clean_room: false,
+                clean_room_generation: false,
+                dump_ir: None,
+                dump_ir_stages: None,
+                dump_ir_function: None,
+            },
+            test_build_config(),
+            TargetFilterOptions::default(),
+            TestConfig::default(),
+            Some(&out),
+        ))
+        .expect("render");
+
+    let helper_module = std::fs::read_to_string(out.join("Pyth/Store.lean"))
+        .expect("read rendered Pyth/Store.lean");
+    assert!(
+        helper_module.contains("AnyKey.unit (fun p _ => _root_.Table.borrow"),
+        "the lemma-package helper is expected to leave the placeholder key:\n{helper_module}"
+    );
+    let module = std::fs::read_to_string(out.join("playground/Uses_store.lean"))
+        .expect("read rendered playground/Uses_store.lean");
+    let bump = module
+        .split_once("\ndef bump ")
+        .expect("bump body")
+        .1
+        .split_once("\n\n")
+        .expect("end of bump")
+        .0;
+    assert!(
+        bump.contains("MapKey writeback into a non-native-map parent") && !bump.contains("toDyn?"),
+        "a key the helper never wrapped with ofDyn must not be recovered with toDyn?:\n{bump}"
+    );
+}
+
 const PEEL_VEC_LENGTH_SOURCE: &str = r#"module playground::peel_vec_length;
 
 use sui::bcs;
