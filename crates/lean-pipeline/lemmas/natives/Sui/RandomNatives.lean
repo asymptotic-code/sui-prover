@@ -245,6 +245,16 @@ theorem generate_bytes_counter (g : RandomGenerator) (n : BoundedNat (2^16))
     simp only [hge, if_false] at h
     rw [next_blocks_counter _ _ (by omega)]; omega
 
+/-- A new generator starts at counter 0 with an empty buffer, so no single
+`generate_bytes` on it can overflow the counter. The fact a caller of
+`new_generator` + `generate_bytes` needs for its abort contract. -/
+@[simp] theorem generate_bytes_aborts_new_generator (rnd : Random) (ctx : Tx_context.TxContext)
+    (n : BoundedNat (2^16)) : generate_bytes.aborts (new_generator rnd ctx).1 n = false := by
+  have hn : n.val < 65536 := n.property
+  simp only [generate_bytes.aborts, blocks_needed, new_generator, decide_eq_false_iff_not,
+    Nat.not_le]
+  split <;> omega
+
 /-- `random::generate_u8(gen: &mut RandomGenerator): u8`.
 Stage 3 augments: `(u8, RandomGenerator)`. -/
 def generate_u8 (gen : RandomGenerator) : BoundedNat (2^8) × RandomGenerator :=

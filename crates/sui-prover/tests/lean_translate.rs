@@ -4735,6 +4735,13 @@ theorem fresh_32_correct_holds (r : _root_.Random.Random)
     Prover.Mutation.Mutation.ofLocal, hlen]
   rfl
 
+/-- The library's fact for callers of `new_generator` + `generate_bytes`, as
+`simp` uses it on a rendered abort face. -/
+theorem fresh_32_asserts_correct_by_the_library_lemma (r : _root_.Random.Random)
+    (ctx : Mutation _root_.Tx_context.TxContext) : fresh_32_asserts_correct r ctx := by
+  simp [fresh_32_asserts_correct, fresh_32.aborts, Prover.Mutation.Mutation.ofLocal,
+    _root_.Random.generate_bytes_aborts_new_generator]
+
 /-- `fresh_32` never aborts: a new generator starts at counter 0 with an empty
 buffer, so its first block cannot overflow the counter. -/
 theorem fresh_32_asserts_correct_holds (r : _root_.Random.Random)
