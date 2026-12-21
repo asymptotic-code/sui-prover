@@ -4166,6 +4166,6 @@ end MoveString
         }
         // The exact count is whatever the table currently has --
         // pin it so we notice churn.
-        assert_eq!(covered, 324);
+        assert_eq!(covered, 327);
     }
 }

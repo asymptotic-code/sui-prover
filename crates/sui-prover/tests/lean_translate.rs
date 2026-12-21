@@ -4682,7 +4682,9 @@ public fun fresh_32_spec(r: &Random, ctx: &mut TxContext): vector<u8> {
 "#;
 
 /// The model's length, counter and abort facts, and the rendered obligations
-/// of the two functions above.
+/// of the two functions above: `draw_asserts_correct` is the abort contract
+/// stated through the accessors (it aborts exactly when deriving the blocks it
+/// needs would overflow the counter).
 const RANDOM_BYTES_PROOFS: &str = r#"import playground.Random_bytes
 
 set_option linter.unusedSimpArgs false
@@ -4739,6 +4741,61 @@ theorem fresh_32_asserts_correct_holds (r : _root_.Random.Random)
     (ctx : Mutation _root_.Tx_context.TxContext) : fresh_32_asserts_correct r ctx := by
   simp [fresh_32_asserts_correct, fresh_32.aborts, Prover.Mutation.Mutation.ofLocal,
     _root_.Random.generate_bytes.aborts, _root_.Random.blocks_needed, _root_.Random.new_generator]
+  rfl
+
+/-- The spec helper computes the model's block count. -/
+theorem draw_blocks_needed_val (g : _root_.Random.RandomGenerator) (n : BoundedNat (2^16)) :
+    (draw_blocks_needed g n).val = _root_.Random.blocks_needed g n := by
+  have hn : n.val < 65536 := n.property
+  have hc : (BoundedNat.convert n : BoundedU64).val = n.val :=
+    BoundedNat.convert_val_of_lt n (by omega)
+  have hdiv : (BoundedNat.div (BoundedNat.convert n : BoundedU64) (32 : BoundedNat (2^64))).val
+      = n.val / 32 := by
+    show (BoundedNat.convert n : BoundedU64).val / (32 : BoundedNat (2^64)).val = _
+    rw [hc]; rfl
+  have hmod : (BoundedNat.mod (BoundedNat.convert n : BoundedU64) (32 : BoundedNat (2^64))).val
+      = n.val % 32 := by
+    show (BoundedNat.convert n : BoundedU64).val % (32 : BoundedNat (2^64)).val = _
+    rw [hc]; rfl
+  have hlen : (_root_.MoveVector.length (BoundedNat (2^8)) g.buffer).val = g.buffer.length := rfl
+  have hadd : (BoundedNat.add (BoundedNat.div (BoundedNat.convert n : BoundedU64)
+      (32 : BoundedNat (2^64))) (1 : BoundedNat (2^64))).val = n.val / 32 + 1 := by
+    have h1 : (1 : BoundedNat (2^64)).val = 1 := rfl
+    have := BoundedNat.add_val_of_no_overflow (BoundedNat.div (BoundedNat.convert n : BoundedU64)
+      (32 : BoundedNat (2^64))) (1 : BoundedNat (2^64)) (by rw [hdiv, h1]; omega)
+    rw [hdiv, h1] at this
+    exact this
+  unfold draw_blocks_needed _root_.Random.blocks_needed
+  simp only [_root_.Random.generator_buffer, BoundedNat.lt, Nat.blt_eq, hlen, hmod]
+  by_cases hlt : g.buffer.length < n.val % 32
+  · simp only [hlt, decide_true, if_true, hadd]
+  · simp only [hlt, decide_false, if_false, hdiv, Nat.add_zero]
+
+/-- `draw` aborts exactly when the spec's assert fails: when deriving the blocks
+it needs would overflow the generator's `u16` counter. -/
+theorem draw_asserts_correct_holds (g : Mutation _root_.Random.RandomGenerator)
+    (n : BoundedNat (2^16)) : draw_asserts_correct g n := by
+  have hn : n.val < 65536 := n.property
+  have hcounter : g.val.counter.val < 65536 := g.val.counter.property
+  have hblocks := draw_blocks_needed_val g.val n
+  have hsmall : _root_.Random.blocks_needed g.val n ≤ 2048 := by
+    unfold _root_.Random.blocks_needed; split <;> omega
+  have hc : (BoundedNat.convert (_root_.Random.generator_counter g.val) : BoundedU64).val
+      = g.val.counter.val :=
+    BoundedNat.convert_val_of_lt _ (by simp only [_root_.Random.generator_counter]; omega)
+  have hsum : (BoundedNat.add (BoundedNat.convert (_root_.Random.generator_counter g.val) : BoundedU64)
+      (draw_blocks_needed g.val n)).val = g.val.counter.val + _root_.Random.blocks_needed g.val n := by
+    have := BoundedNat.add_val_of_no_overflow
+      (BoundedNat.convert (_root_.Random.generator_counter g.val) : BoundedU64)
+      (draw_blocks_needed g.val n) (by rw [hc, hblocks]; omega)
+    rw [hc, hblocks] at this
+    exact this
+  unfold draw_asserts_correct
+  simp only [draw.aborts, draw_spec.asserts, _root_.Random.generate_bytes.aborts, BoundedNat.le,
+    Nat.ble_eq, hsum, large_uint_u64_65535_val]
+  by_cases h : 2^16 ≤ g.val.counter.val + _root_.Random.blocks_needed g.val n
+  · simp [h]; omega
+  · simp [h]; omega
 "#;
 
 /// Regression: the Lean model of `sui::random::generate_bytes` was the stub
