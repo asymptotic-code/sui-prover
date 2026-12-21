@@ -19,6 +19,7 @@ pub(crate) struct RenderAnalyses {
     bag_containing_structs: HashSet<StructId>,
     dyn_universe: super::dyn_type_universe::DynTypeUniverse,
     dyn_key_structs: BTreeSet<StructId>,
+    placeholder_key_structs: BTreeSet<StructId>,
 }
 
 impl RenderAnalyses {
@@ -50,6 +51,7 @@ impl RenderAnalyses {
             ),
             dyn_universe,
             dyn_key_structs,
+            placeholder_key_structs: super::mutation::placeholder_key_struct_ids(program),
         }
     }
 }
@@ -165,6 +167,12 @@ impl<'p> RenderContext<'p> {
     /// `AnyKey.ofDyn` (`mutation::dyn_key_struct_ids`).
     pub(crate) fn dyn_key_structs(&self) -> &BTreeSet<StructId> {
         &self.analyses.dyn_key_structs
+    }
+
+    /// Outermost struct ids of the keys a lemma-package function leaves the
+    /// `AnyKey.unit` placeholder for (`mutation::placeholder_key_struct_ids`).
+    pub(crate) fn placeholder_key_structs(&self) -> &BTreeSet<StructId> {
+        &self.analyses.placeholder_key_structs
     }
 
     pub(crate) fn anykey_typeparam_deps(&self) -> &HashMap<FunId, Vec<bool>> {
