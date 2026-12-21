@@ -1003,6 +1003,61 @@ pub(in crate::render) fn native_map_set_for(
     native_map_ops_for_type(&bty, ctx.program).map(|o| o.set_fn)
 }
 
+/// The `insert` function `writeBackMapKeyLast` applies to a native map: it
+/// recovers the typed key from the `AnyKey` on the child's last path edge and
+/// stores the child with `native_set`. A key of another type takes the no-op
+/// arm. The recovery follows the encoding the borrow site wrapped the key in
+/// (`render_anykey_wrap`):
+///
+/// - a concrete key has its own `k_<mangled>` constructor;
+/// - a struct key over a type param (`Key<TreasuryCap<T>>`) has none and
+///   rides `AnyKey.ofDyn`, so it is recovered with `AnyKey.toDyn?`;
+/// - a concrete instantiation of such a struct (`Key<TreasuryCap<BTC>>`)
+///   arrives in either encoding: its own constructor from a monomorphic
+///   borrow, `k_dyn` from a generic borrow helper. Matching the constructor
+///   alone drops the write of every caller that borrowed through the helper.
+///
+/// `None` when the key has no encoding to match on (a bare type param, or a
+/// struct `HasCode TyCode` cannot be derived for).
+fn native_map_key_insert(
+    native_set: &str,
+    key_type: &crate::ir::Type,
+    ctx: &ExprCtx<'_>,
+) -> Option<String> {
+    let ks = key_slot(ctx);
+    let key_arg = || {
+        let mut buf = LeanWriter::new(String::new());
+        ctx.render_type_as_arg(key_type, &mut buf);
+        buf.into_inner()
+    };
+    if crate::render::mutation::is_concrete_key_payload(key_type) {
+        let ctor = crate::render::mutation::any_key_ctor_name(key_type, ctx.program);
+        let either_encoding = !ctx.caller_is_lemma_pkg
+            && crate::render::mutation::concrete_key_may_be_dyn(
+                key_type,
+                ctx.render_context.dyn_universe(),
+                ctx.render_context.dyn_key_structs(),
+            );
+        if either_encoding {
+            Some(format!(
+                "(fun p k v => match (match k with | {ks}.{ctor} k_c => some k_c | k_d => {ks}.toDyn? (A := {key}) k_d) with | some k_v => {native_set} _ _ p k_v v | none => p)",
+                key = key_arg(),
+            ))
+        } else {
+            Some(format!(
+                "(fun p k v => match k with | {ks}.{ctor} k_v => {native_set} _ _ p k_v v | _ => p)"
+            ))
+        }
+    } else if is_dyn_key(key_type, ctx) {
+        Some(format!(
+            "(fun p k v => match {ks}.toDyn? (A := {key}) k with | some k_v => {native_set} _ _ p k_v v | none => p)",
+            key = key_arg(),
+        ))
+    } else {
+        None
+    }
+}
+
 /// Smart `writeBackMapKey` for Sui native maps (Table, VecMap) when
 /// the parent's inner type can be resolved. For these maps, the real
 /// `.set` primitive is available — emit
@@ -1135,21 +1190,22 @@ pub(in crate::render) fn try_render_native_map_writeback<W: Write>(
         ));
         return Ok(true);
     }
-    if crate::render::mutation::is_concrete_key_payload(&key_type) {
-        // Concrete key, no captured key: writeBackMapKey path-
-        // recovers the key from `child.path` at runtime, dispatching via
-        // an AnyKey ctor match to the native's `.set` primitive.
-        let key_ctor = crate::render::mutation::any_key_ctor_name(&key_type, ctx.program);
-        w.write(&format!(
-            "(@Prover.Mutation.Mutation.writeBackMapKeyLast {} _ _ (fun p k v => match k with | {}.{} k_v => {} _ _ p k_v v | _ => p) ",
-            key_slot(ctx),
-            key_slot(ctx),
-            key_ctor,
-            native_set,
-        ));
+    // Concrete key, no captured key: writeBackMapKey path-
+    // recovers the key from `child.path` at runtime, dispatching via
+    // an AnyKey ctor match to the native's `.set` primitive.
+    let insert = if crate::render::mutation::is_concrete_key_payload(&key_type) {
+        native_map_key_insert(native_set, &key_type, ctx)
     } else {
+        None
+    };
+    let Some(insert) = insert else {
         return Ok(false);
-    }
+    };
+    w.write(&format!(
+        "(@Prover.Mutation.Mutation.writeBackMapKeyLast {} _ _ {} ",
+        key_slot(ctx),
+        insert,
+    ));
     render_in_form(
         parent,
         ExpectedForm::Mutation {
@@ -1601,10 +1657,26 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
                 && _key_ctor_str.is_some()
                 && thread_source.is_some()
                 && !child_is_mut;
+            // A struct key over a type param (`Key<TreasuryCap<T>>`) has no
+            // constructor of its own; the borrow site wrapped it with
+            // `AnyKey.ofDyn`, so it rides the runtime path like a concrete
+            // key and the same two recoveries apply. They are what is left
+            // when no key was captured at a local borrow site: the borrow
+            // happened in a callee (`treasury_cap<T>()` returning
+            // `&mut self.objects[Key {}]`), or the child reached this
+            // writeback through another `&mut`-returning call the capture
+            // does not trace (`cap.supply_mut().decrease_supply(b)`).
+            let dyn_key = _key_ctor_str.is_none() && is_dyn_key(key_type, ctx);
+            let thread_dyn_child = parent_native_info.is_some()
+                && dyn_key
+                && captured_key_text.is_none()
+                && thread_source.is_some()
+                && !child_is_mut;
             // Dispatch the MapKey writeback into one of three shapes:
             //   - Auto: `writeBackMapKeyLast` recovers the key from the
-            //     child's LAST path edge at runtime (concrete key, or struct
-            //     key threaded via `Mutation.set source child`).
+            //     child's LAST path edge at runtime (concrete key, struct
+            //     key threaded via `Mutation.set source child`, or a key
+            //     over a type param in its `AnyKey.ofDyn` encoding).
             //   - inline `set`: the key is statically captured, so
             //     `(writeBackMapKeyLast (fun p _ v => set p key v) parent child).val`
             //     == `set parent.val key child.val` -- emit the `set` directly
@@ -1617,14 +1689,16 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
                 InlineSet(&'static str, String),
                 Drop,
             }
-            let wb = match (&parent_native_info, &captured_key_text, &_key_ctor_str) {
-                (Some(native_set), _, Some(ctor)) if thread_child => MapWb::Auto(format!(
-                    "(fun p k v => match k with | {}.{} k_v => {} _ _ p k_v v | _ => p)",
-                    key_slot(ctx),
-                    ctor,
-                    native_set,
-                )),
-                (Some(native_set), Some(key_text), ctor) if key_is_struct || ctor.is_none() => {
+            let auto_insert = parent_native_info
+                .and_then(|native_set| native_map_key_insert(native_set, key_type, ctx));
+            let wb = match (
+                &parent_native_info,
+                &captured_key_text,
+                &_key_ctor_str,
+                auto_insert,
+            ) {
+                (Some(_), _, Some(_), Some(insert)) if thread_child => MapWb::Auto(insert),
+                (Some(native_set), Some(key_text), ctor, _) if key_is_struct || ctor.is_none() => {
                     MapWb::InlineSet(native_set, key_text.clone())
                 }
                 // Plain Auto: `writeBackMapKeyLast` recovers the key from
@@ -1635,12 +1709,12 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
                 // `| _ => p`. Require `child_is_mut` here and fail loud in
                 // the guaranteed-drop case rather than emit a wrong no-op
                 // (audit #4).
-                (Some(native_set), _, Some(ctor)) if child_is_mut => MapWb::Auto(format!(
-                    "(fun p k v => match k with | {}.{} k_v => {} _ _ p k_v v | _ => p)",
-                    key_slot(ctx),
-                    ctor,
-                    native_set,
-                )),
+                (Some(_), _, Some(_), Some(insert)) if child_is_mut => MapWb::Auto(insert),
+                (Some(_), None, None, Some(insert))
+                    if dyn_key && (child_is_mut || thread_dyn_child) =>
+                {
+                    MapWb::Auto(insert)
+                }
                 _ => MapWb::Drop,
             };
             let lambda = match wb {
@@ -1699,7 +1773,7 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
             // recovers the key from `child.path`, and the captured-key case is
             // now inlined to a direct `set` above.)
             w.write(" ");
-            if thread_child {
+            if thread_child || thread_dyn_child {
                 // Thread the borrow path: `Mutation.set <source> <child_val>`
                 // preserves loc+path (the `.mapKey` edge carrying the key) while
                 // setting the new value, so writeBackMapKey recovers the key.

@@ -4223,6 +4223,294 @@ fn monomorphic_caller_of_generic_df_key_writeback_lake_builds() {
     );
 }
 
+/// hashi `treasury::{mint_balance, burn}` shape: a map entry keyed by a struct
+/// over a type param (`Key<TreasuryCap<T>>`), borrowed `&mut` in one function
+/// and written back by another. `Shelf` is the same shape over a `Table` with
+/// a value-form child (`push_back` returns the new list, not a reference).
+const GENERIC_MAP_KEY_SOURCE: &str = r#"module playground::generic_map_key;
+
+use sui::balance::Balance;
+use sui::coin::TreasuryCap;
+use sui::object_bag::ObjectBag;
+use sui::table::Table;
+
+public struct Marker has drop {}
+
+public struct Key<phantom T> has copy, drop, store {}
+
+public struct Treasury has store {
+    objects: ObjectBag,
+}
+
+fun treasury_cap<T>(self: &mut Treasury): &mut TreasuryCap<T> {
+    &mut self.objects[Key<TreasuryCap<T>> {}]
+}
+
+public fun mint_balance<T>(self: &mut Treasury, amount: u64): Balance<T> {
+    self.treasury_cap<T>().mint_balance(amount)
+}
+
+public fun burn<T>(self: &mut Treasury, balance: Balance<T>) {
+    self.treasury_cap<T>().supply_mut().decrease_supply(balance);
+}
+
+public fun burn_inline<T>(self: &mut Treasury, balance: Balance<T>) {
+    let cap: &mut TreasuryCap<T> = &mut self.objects[Key<TreasuryCap<T>> {}];
+    cap.supply_mut().decrease_supply(balance);
+}
+
+public fun burn_marker(self: &mut Treasury, balance: Balance<Marker>) {
+    self.treasury_cap<Marker>().supply_mut().decrease_supply(balance);
+}
+
+public struct PageKey<phantom T> has copy, drop, store {}
+
+public struct Shelf<phantom T> has store {
+    pages: Table<PageKey<T>, vector<u64>>,
+}
+
+fun pages_mut<T>(self: &mut Shelf<T>): &mut vector<u64> {
+    &mut self.pages[PageKey<T> {}]
+}
+
+public fun add_page<T>(self: &mut Shelf<T>, n: u64) {
+    self.pages_mut().push_back(n);
+}
+
+#[spec(prove, target = playground::generic_map_key::mint_balance, ignore_abort)]
+public fun mint_balance_spec<T>(self: &mut Treasury, amount: u64): Balance<T> {
+    mint_balance(self, amount)
+}
+
+#[spec(prove, target = playground::generic_map_key::burn, ignore_abort)]
+public fun burn_spec<T>(self: &mut Treasury, balance: Balance<T>) {
+    burn(self, balance)
+}
+
+#[spec(prove, target = playground::generic_map_key::burn_inline, ignore_abort)]
+public fun burn_inline_spec<T>(self: &mut Treasury, balance: Balance<T>) {
+    burn_inline(self, balance)
+}
+
+#[spec(prove, target = playground::generic_map_key::burn_marker, ignore_abort)]
+public fun burn_marker_spec(self: &mut Treasury, balance: Balance<Marker>) {
+    burn_marker(self, balance)
+}
+
+#[spec(prove, target = playground::generic_map_key::add_page, ignore_abort)]
+public fun add_page_spec<T>(self: &mut Shelf<T>, n: u64) {
+    add_page(self, n)
+}
+"#;
+
+/// Each function's result holds the entry stored back under the key the
+/// borrow used. A writeback that fails to recover the key leaves the map as
+/// it was, and none of these is provable.
+const GENERIC_MAP_KEY_PROOFS: &str = r#"import playground.Generic_map_key
+
+open playground.Generic_map_key
+
+theorem mint_balance_stores_the_cap (T : Type) [DecidableEq T] [Inhabited T]
+    [HasCode _root_.TyCode T] [HasCode _root_.BagU T] (self : Mutation Treasury)
+    (amount : BoundedNat (2^64)) :
+    ∃ cap, (mint_balance T self amount).2.val.objects =
+      _root_.Object_bag.set (Key (_root_.Coin.TreasuryCap T)) (_root_.Coin.TreasuryCap T)
+        self.val.objects { dummy_field := false } cap := by
+  apply Exists.intro
+  simp [mint_balance, treasury_cap, _root_.Coin.mint_balance,
+    Prover.Mutation.Mutation.writeBackMapKeyLast, Prover.Mutation.Mutation.borrowMapKey,
+    Prover.Mutation.Mutation.borrowField, Prover.Mutation.Mutation.set,
+    Prover.Mutation.Mutation.updateValue, Prover.Mutation.Mutation.ofLocal]
+  exact rfl
+
+theorem burn_stores_the_cap (T : Type) [DecidableEq T] [Inhabited T]
+    [HasCode _root_.TyCode T] [HasCode _root_.BagU T] (self : Mutation Treasury)
+    (balance : _root_.Balance.Balance T) :
+    ∃ cap, (burn T self balance).val.objects =
+      _root_.Object_bag.set (Key (_root_.Coin.TreasuryCap T)) (_root_.Coin.TreasuryCap T)
+        self.val.objects { dummy_field := false } cap := by
+  apply Exists.intro
+  simp [burn, treasury_cap, _root_.Coin.supply_mut,
+    Prover.Mutation.Mutation.writeBackMapKeyLast, Prover.Mutation.Mutation.borrowMapKey,
+    Prover.Mutation.Mutation.borrowField, Prover.Mutation.Mutation.set,
+    Prover.Mutation.Mutation.updateValue, Prover.Mutation.Mutation.ofLocal]
+  exact rfl
+
+theorem burn_inline_stores_the_cap (T : Type) [DecidableEq T] [Inhabited T]
+    [HasCode _root_.TyCode T] [HasCode _root_.BagU T] (self : Mutation Treasury)
+    (balance : _root_.Balance.Balance T) :
+    ∃ cap, (burn_inline T self balance).val.objects =
+      _root_.Object_bag.set (Key (_root_.Coin.TreasuryCap T)) (_root_.Coin.TreasuryCap T)
+        self.val.objects { dummy_field := false } cap := by
+  apply Exists.intro
+  simp [burn_inline, _root_.Coin.supply_mut,
+    Prover.Mutation.Mutation.writeBackMapKeyLast, Prover.Mutation.Mutation.borrowMapKey,
+    Prover.Mutation.Mutation.borrowField, Prover.Mutation.Mutation.set,
+    Prover.Mutation.Mutation.updateValue, Prover.Mutation.Mutation.ofLocal]
+  exact rfl
+
+theorem burn_marker_stores_the_cap (self : Mutation Treasury)
+    (balance : _root_.Balance.Balance Marker) :
+    ∃ cap, (burn_marker self balance).val.objects =
+      _root_.Object_bag.set (Key (_root_.Coin.TreasuryCap Marker)) (_root_.Coin.TreasuryCap Marker)
+        self.val.objects { dummy_field := false } cap := by
+  apply Exists.intro
+  simp [burn_marker, treasury_cap, _root_.Coin.supply_mut,
+    Prover.Mutation.Mutation.writeBackMapKeyLast, Prover.Mutation.Mutation.borrowMapKey,
+    Prover.Mutation.Mutation.borrowField, Prover.Mutation.Mutation.set,
+    Prover.Mutation.Mutation.updateValue, Prover.Mutation.Mutation.ofLocal]
+  exact rfl
+
+theorem add_page_stores_the_pages (T : Type) [DecidableEq T] [Inhabited T]
+    [HasCode _root_.TyCode T] (self : Mutation (Shelf T)) (n : BoundedNat (2^64)) :
+    (add_page T self n).val.pages =
+      _root_.Table.set (PageKey T) (List (BoundedNat (2^64))) self.val.pages
+        { dummy_field := false }
+        (_root_.MoveVector.push_back _
+          (_root_.Table.borrow (PageKey T) (List (BoundedNat (2^64))) self.val.pages
+            { dummy_field := false }) n) := by
+  simp [add_page, pages_mut,
+    Prover.Mutation.Mutation.writeBackMapKeyLast, Prover.Mutation.Mutation.borrowMapKey,
+    Prover.Mutation.Mutation.borrowField, Prover.Mutation.Mutation.set,
+    Prover.Mutation.Mutation.updateValue, Prover.Mutation.Mutation.ofLocal]
+"#;
+
+/// Regression: a `&mut` map entry whose key is a struct over a type param,
+/// written back where the key was not captured at a local borrow site.
+/// `mint_balance` / `burn` borrow in the callee `treasury_cap<T>()`;
+/// `burn_inline` borrows locally but mutates through `supply_mut()`, a second
+/// `&mut`-returning call; `add_page` writes back a value-form child. Each
+/// rendered `sorry` ("MapKey writeback into a non-native-map parent (no
+/// recoverable key)"), because the writeback matched only a per-type `AnyKey`
+/// constructor and such a key has none. `burn_marker`, the monomorphic caller,
+/// rendered, matched its own constructor against the `AnyKey.ofDyn` key the
+/// generic helper had wrapped, and took the no-op arm: the burn never reached
+/// the bag. The writeback now recovers the key in the encoding the borrow
+/// used, and the proofs below check the entry is stored.
+#[test]
+fn generic_struct_map_key_writeback_lake_builds() {
+    let _cwd = lock_process_cwd();
+    if std::env::var("FOXY_SKIP_LAKE_TEST").is_ok() {
+        eprintln!("FOXY_SKIP_LAKE_TEST set; skipping");
+        return;
+    }
+    if which("lake").is_none() {
+        eprintln!("lake not on PATH; skipping Lean lake test");
+        return;
+    }
+    let temp = TempDir::new().expect("tempdir");
+    let pkg = temp.path().join("generic-map-key-package");
+    let sources = pkg.join("sources");
+    std::fs::create_dir_all(&sources).expect("create package sources");
+    std::fs::copy(
+        get_local_packages_dir()
+            .join("playground")
+            .join("Move.toml"),
+        pkg.join("Move.toml"),
+    )
+    .expect("copy Move.toml");
+    std::fs::write(sources.join("generic_map_key.move"), GENERIC_MAP_KEY_SOURCE)
+        .expect("write Move test source");
+    let out = temp.path().join("generic-map-key-output");
+    std::fs::create_dir_all(&out).expect("create output dir");
+
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(execute(
+            Some(&pkg),
+            LeanConfig {
+                keep_temp: false,
+                generate_only: true,
+                verbose: false,
+                dump_bytecode: false,
+                stats: false,
+                ci: true,
+                build_olean_seed: None,
+                generation_mode: LeanGenerationMode::All,
+                include_all: false,
+                strict: true,
+                audit_proofs: false,
+                audit_existing: false,
+                audit_strict_statements: false,
+                audit_clean_room: false,
+                clean_room_generation: false,
+                dump_ir: None,
+                dump_ir_stages: None,
+                dump_ir_function: None,
+            },
+            test_build_config(),
+            TargetFilterOptions::default(),
+            TestConfig::default(),
+            Some(&out),
+        ))
+        .expect("strict render");
+
+    let module = std::fs::read_to_string(out.join("playground/Generic_map_key.lean"))
+        .expect("read rendered playground/Generic_map_key.lean");
+    assert!(
+        !module.contains("sorry"),
+        "no function may fall back to sorry:\n{module}"
+    );
+    let body = |name: &str| -> String {
+        module
+            .split_once(&format!("\ndef {name} "))
+            .unwrap_or_else(|| panic!("{name} body"))
+            .1
+            .split_once("\n\n")
+            .unwrap_or_else(|| panic!("end of {name}"))
+            .0
+            .to_string()
+    };
+    let cap_key = "AnyKey.toDyn? (A := ((Key ((_root_.Coin.TreasuryCap t_tv0)))))";
+    for name in ["mint_balance", "burn", "burn_inline"] {
+        let rendered = body(name);
+        assert!(
+            rendered.contains(cap_key)
+                && rendered.contains("| some k_v => _root_.Object_bag.set _ _ p k_v v | none => p"),
+            "{name} must recover the ofDyn key and store the cap:\n{rendered}"
+        );
+    }
+    let marker = body("burn_marker");
+    assert!(
+        marker.contains("| AnyKey.k_S_playground__generic_map_key__Key_S_coin__TreasuryCap_S_playground__generic_map_key__Marker k_c => some k_c")
+            && marker.contains("| k_d => AnyKey.toDyn? (A := ((Key ((_root_.Coin.TreasuryCap Marker))))) k_d")
+            && marker.contains("| some k_v => _root_.Object_bag.set _ _ p k_v v | none => p"),
+        "the monomorphic writeback must accept the key in either encoding:\n{marker}"
+    );
+    let add_page = body("add_page");
+    assert!(
+        add_page.contains("AnyKey.toDyn? (A := ((PageKey t_tv0)))")
+            && add_page.contains("| some k_v => _root_.Table.set _ _ p k_v v | none => p")
+            && add_page.contains("(@Prover.Mutation.Mutation.set AnyKey _ t_t2_0 "),
+        "add_page must thread the borrow path into the value-form child:\n{add_page}"
+    );
+
+    let status = std::process::Command::new("lake")
+        .args(["build", "Generated.AnyKey", "playground.Generic_map_key"])
+        .current_dir(&out)
+        .status()
+        .expect("invoke lake");
+    assert!(
+        status.success(),
+        "lake build of playground.Generic_map_key failed in {}",
+        out.display()
+    );
+    std::fs::write(out.join("GenericMapKeyProofs.lean"), GENERIC_MAP_KEY_PROOFS)
+        .expect("write store-back lemmas");
+    let check = std::process::Command::new("lake")
+        .args(["env", "lean", "GenericMapKeyProofs.lean"])
+        .current_dir(&out)
+        .output()
+        .expect("invoke lake env lean");
+    assert!(
+        check.status.success(),
+        "store-back lemmas failed in {}:\n{}{}",
+        out.display(),
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr),
+    );
+}
+
 const PEEL_VEC_LENGTH_SOURCE: &str = r#"module playground::peel_vec_length;
 
 use sui::bcs;
