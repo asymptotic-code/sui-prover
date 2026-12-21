@@ -4639,6 +4639,296 @@ fn generic_struct_map_key_from_lemma_package_stays_unrendered() {
     );
 }
 
+/// hashi `withdraw::*` / `cert_submission::*` shape: 32 bytes drawn from a new
+/// generator, and a contract on `random::generate_bytes` itself that reads the
+/// generator through the framework's test-only accessors.
+const RANDOM_BYTES_SOURCE: &str = r#"module playground::random_bytes;
+
+use sui::random::{Self, Random, RandomGenerator};
+
+#[spec_only]
+use prover::prover::{asserts, ensures};
+
+public fun draw(g: &mut RandomGenerator, n: u16): vector<u8> {
+    g.generate_bytes(n)
+}
+
+public fun fresh_32(r: &Random, ctx: &mut TxContext): vector<u8> {
+    let mut g = random::new_generator(r, ctx);
+    g.generate_bytes(32)
+}
+
+// Blocks `generate_bytes` derives, one `u16` counter increment each.
+#[spec_only]
+fun draw_blocks_needed(g: &RandomGenerator, n: u16): u64 {
+    let n = n as u64;
+    if (g.generator_buffer().length() < n % 32) n / 32 + 1 else n / 32
+}
+
+#[spec(prove, target = playground::random_bytes::draw)]
+public fun draw_spec(g: &mut RandomGenerator, n: u16): vector<u8> {
+    asserts((g.generator_counter() as u64) + draw_blocks_needed(g, n) <= 65535);
+    let result = draw(g, n);
+    ensures(result.length() == (n as u64));
+    result
+}
+
+#[spec(prove, target = playground::random_bytes::fresh_32)]
+public fun fresh_32_spec(r: &Random, ctx: &mut TxContext): vector<u8> {
+    let result = fresh_32(r, ctx);
+    ensures(result.length() == 32);
+    result
+}
+"#;
+
+/// The model's length, counter and abort facts, and the rendered obligations
+/// of the two functions above: `draw_asserts_correct` is the abort contract
+/// stated through the accessors (it aborts exactly when deriving the blocks it
+/// needs would overflow the counter).
+const RANDOM_BYTES_PROOFS: &str = r#"import playground.Random_bytes
+
+set_option linter.unusedSimpArgs false
+
+open playground.Random_bytes
+
+/-- `generate_bytes` returns as many bytes as were asked for. -/
+theorem generate_bytes_returns_the_requested_length (g : _root_.Random.RandomGenerator)
+    (n : BoundedNat (2^16)) : (_root_.Random.generate_bytes g n).1.length = n.val :=
+  _root_.Random.generate_bytes_length g n
+
+/-- It aborts when a counter increment would overflow `u16`. -/
+theorem generate_bytes_aborts_on_counter_overflow :
+    _root_.Random.generate_bytes.aborts
+      { seed := [], counter := ⟨65535, by decide⟩, buffer := [] } ⟨32, by decide⟩ = true := by
+  decide
+
+/-- The counter after a draw that does not abort: one step per derived block. -/
+theorem generate_bytes_moves_the_counter_by_the_blocks_derived
+    (g : _root_.Random.RandomGenerator) (n : BoundedNat (2^16))
+    (h : _root_.Random.generate_bytes.aborts g n = false) :
+    (_root_.Random.generate_bytes g n).2.counter.val
+      = g.counter.val + _root_.Random.blocks_needed g n :=
+  _root_.Random.generate_bytes_counter g n h
+
+/-- The stand-in `generate_u8` value of a new generator is what it was when the
+sender rode in the counter. -/
+theorem first_u8_of_a_new_generator_is_unchanged (rnd : _root_.Random.Random)
+    (ctx : _root_.Tx_context.TxContext) :
+    (_root_.Random.generate_u8 (_root_.Random.new_generator rnd ctx).1).1.val
+      = ctx.sender.bytes.val % 2^8 := by
+  simp [_root_.Random.generate_u8, _root_.Random.new_generator, _root_.Random.counter_bytes]
+
+/-- `draw`'s length contract, on the rendered obligation. -/
+theorem draw_correct_holds (g : Mutation _root_.Random.RandomGenerator) (n : BoundedNat (2^16)) :
+    draw_correct g n := by
+  intro _
+  have hlen := _root_.Random.generate_bytes_length g.val n
+  have hn : n.val < 18446744073709551616 := Nat.lt_trans n.property (by decide)
+  simp [draw_spec.ensures, draw, _root_.MoveVector.length, BoundedNat.eq, BoundedNat.convert, hlen, hn]
+
+/-- A first 32-byte draw of a new generator returns 32 bytes. -/
+theorem fresh_32_correct_holds (r : _root_.Random.Random)
+    (ctx : Mutation _root_.Tx_context.TxContext) : fresh_32_correct r ctx := by
+  have hlen := _root_.Random.generate_bytes_length (_root_.Random.new_generator r ctx.val).1
+    (32 : BoundedNat (2^16))
+  simp [fresh_32_correct, fresh_32_spec.ensures, fresh_32, _root_.MoveVector.length, BoundedNat.eq,
+    Prover.Mutation.Mutation.ofLocal, hlen]
+  rfl
+
+/-- The library's fact for callers of `new_generator` + `generate_bytes`, as
+`simp` uses it on a rendered abort face. -/
+theorem fresh_32_asserts_correct_by_the_library_lemma (r : _root_.Random.Random)
+    (ctx : Mutation _root_.Tx_context.TxContext) : fresh_32_asserts_correct r ctx := by
+  simp [fresh_32_asserts_correct, fresh_32.aborts, Prover.Mutation.Mutation.ofLocal,
+    _root_.Random.generate_bytes_aborts_new_generator]
+
+/-- `fresh_32` never aborts: a new generator starts at counter 0 with an empty
+buffer, so its first block cannot overflow the counter. -/
+theorem fresh_32_asserts_correct_holds (r : _root_.Random.Random)
+    (ctx : Mutation _root_.Tx_context.TxContext) : fresh_32_asserts_correct r ctx := by
+  simp [fresh_32_asserts_correct, fresh_32.aborts, Prover.Mutation.Mutation.ofLocal,
+    _root_.Random.generate_bytes.aborts, _root_.Random.blocks_needed, _root_.Random.new_generator]
+  rfl
+
+/-- The spec helper computes the model's block count. -/
+theorem draw_blocks_needed_val (g : _root_.Random.RandomGenerator) (n : BoundedNat (2^16)) :
+    (draw_blocks_needed g n).val = _root_.Random.blocks_needed g n := by
+  have hn : n.val < 65536 := n.property
+  have hc : (BoundedNat.convert n : BoundedU64).val = n.val :=
+    BoundedNat.convert_val_of_lt n (by omega)
+  have hdiv : (BoundedNat.div (BoundedNat.convert n : BoundedU64) (32 : BoundedNat (2^64))).val
+      = n.val / 32 := by
+    show (BoundedNat.convert n : BoundedU64).val / (32 : BoundedNat (2^64)).val = _
+    rw [hc]; rfl
+  have hmod : (BoundedNat.mod (BoundedNat.convert n : BoundedU64) (32 : BoundedNat (2^64))).val
+      = n.val % 32 := by
+    show (BoundedNat.convert n : BoundedU64).val % (32 : BoundedNat (2^64)).val = _
+    rw [hc]; rfl
+  have hlen : (_root_.MoveVector.length (BoundedNat (2^8)) g.buffer).val = g.buffer.length := rfl
+  have hadd : (BoundedNat.add (BoundedNat.div (BoundedNat.convert n : BoundedU64)
+      (32 : BoundedNat (2^64))) (1 : BoundedNat (2^64))).val = n.val / 32 + 1 := by
+    have h1 : (1 : BoundedNat (2^64)).val = 1 := rfl
+    have := BoundedNat.add_val_of_no_overflow (BoundedNat.div (BoundedNat.convert n : BoundedU64)
+      (32 : BoundedNat (2^64))) (1 : BoundedNat (2^64)) (by rw [hdiv, h1]; omega)
+    rw [hdiv, h1] at this
+    exact this
+  unfold draw_blocks_needed _root_.Random.blocks_needed
+  simp only [_root_.Random.generator_buffer, BoundedNat.lt, Nat.blt_eq, hlen, hmod]
+  by_cases hlt : g.buffer.length < n.val % 32
+  · simp only [hlt, decide_true, if_true, hadd]
+  · simp only [hlt, decide_false, if_false, hdiv, Nat.add_zero]
+
+/-- `draw` aborts exactly when the spec's assert fails: when deriving the blocks
+it needs would overflow the generator's `u16` counter. -/
+theorem draw_asserts_correct_holds (g : Mutation _root_.Random.RandomGenerator)
+    (n : BoundedNat (2^16)) : draw_asserts_correct g n := by
+  have hn : n.val < 65536 := n.property
+  have hcounter : g.val.counter.val < 65536 := g.val.counter.property
+  have hblocks := draw_blocks_needed_val g.val n
+  have hsmall : _root_.Random.blocks_needed g.val n ≤ 2048 := by
+    unfold _root_.Random.blocks_needed; split <;> omega
+  have hc : (BoundedNat.convert (_root_.Random.generator_counter g.val) : BoundedU64).val
+      = g.val.counter.val :=
+    BoundedNat.convert_val_of_lt _ (by simp only [_root_.Random.generator_counter]; omega)
+  have hsum : (BoundedNat.add (BoundedNat.convert (_root_.Random.generator_counter g.val) : BoundedU64)
+      (draw_blocks_needed g.val n)).val = g.val.counter.val + _root_.Random.blocks_needed g.val n := by
+    have := BoundedNat.add_val_of_no_overflow
+      (BoundedNat.convert (_root_.Random.generator_counter g.val) : BoundedU64)
+      (draw_blocks_needed g.val n) (by rw [hc, hblocks]; omega)
+    rw [hc, hblocks] at this
+    exact this
+  unfold draw_asserts_correct
+  simp only [draw.aborts, draw_spec.asserts, _root_.Random.generate_bytes.aborts, BoundedNat.le,
+    Nat.ble_eq, hsum, large_uint_u64_65535_val]
+  by_cases h : 2^16 ≤ g.val.counter.val + _root_.Random.blocks_needed g.val n
+  · simp [h]; omega
+  · simp [h]; omega
+"#;
+
+/// Regression: the Lean model of `sui::random::generate_bytes` was the stub
+/// `([], gen)` with `generate_bytes.aborts := false`, and the bundle declared
+/// no `generator_seed` / `generator_counter` / `generator_buffer`.
+///
+/// * A spec reading the generator through the accessors failed every Lean
+///   generation of its package with `Unknown identifier
+///   _root_.Random.generator_counter`.
+/// * `result.length() == num_of_bytes` reduced to `0 = n`: unprovable as an
+///   obligation, and an inconsistent axiom when a Boogie-proved spec of the
+///   function was trusted over the stub.
+/// * The abort the source has (a `derive_next_block` whose `u16` counter
+///   increment overflows) was in no caller's `.aborts` face.
+///
+/// The model now follows the source, `new_generator` starts at counter 0 with
+/// an empty buffer as the source does, and the abort reaches the callers.
+#[test]
+fn random_generate_bytes_model_lake_builds() {
+    let _cwd = lock_process_cwd();
+    if std::env::var("FOXY_SKIP_LAKE_TEST").is_ok() {
+        eprintln!("FOXY_SKIP_LAKE_TEST set; skipping");
+        return;
+    }
+    if which("lake").is_none() {
+        eprintln!("lake not on PATH; skipping Lean lake test");
+        return;
+    }
+    let temp = TempDir::new().expect("tempdir");
+    let pkg = temp.path().join("random-bytes-package");
+    let sources = pkg.join("sources");
+    std::fs::create_dir_all(&sources).expect("create package sources");
+    std::fs::copy(
+        get_local_packages_dir()
+            .join("playground")
+            .join("Move.toml"),
+        pkg.join("Move.toml"),
+    )
+    .expect("copy Move.toml");
+    std::fs::write(sources.join("random_bytes.move"), RANDOM_BYTES_SOURCE)
+        .expect("write Move test source");
+    let out = temp.path().join("random-bytes-output");
+    std::fs::create_dir_all(&out).expect("create output dir");
+
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(execute(
+            Some(&pkg),
+            LeanConfig {
+                keep_temp: false,
+                generate_only: true,
+                verbose: false,
+                dump_bytecode: false,
+                stats: false,
+                ci: true,
+                build_olean_seed: None,
+                generation_mode: LeanGenerationMode::All,
+                include_all: false,
+                strict: true,
+                audit_proofs: false,
+                audit_existing: false,
+                audit_strict_statements: false,
+                audit_clean_room: false,
+                clean_room_generation: false,
+                dump_ir: None,
+                dump_ir_stages: None,
+                dump_ir_function: None,
+            },
+            test_build_config(),
+            TargetFilterOptions::default(),
+            TestConfig::default(),
+            Some(&out),
+        ))
+        .expect("strict render");
+
+    let module = std::fs::read_to_string(out.join("playground/Random_bytes.lean"))
+        .expect("read rendered playground/Random_bytes.lean");
+    assert!(
+        module.contains("_root_.Random.generator_counter")
+            && module.contains("_root_.Random.generator_buffer"),
+        "the spec must read the generator through the accessors:\n{module}"
+    );
+    let body = |name: &str| -> String {
+        module
+            .split_once(&format!("\ndef {name} "))
+            .unwrap_or_else(|| panic!("{name} body"))
+            .1
+            .split_once("\n\n")
+            .unwrap_or_else(|| panic!("end of {name}"))
+            .0
+            .to_string()
+    };
+    for name in ["draw.aborts", "fresh_32.aborts"] {
+        let rendered = body(name);
+        assert!(
+            rendered.contains("_root_.Random.generate_bytes.aborts"),
+            "{name} must carry the counter-overflow abort of generate_bytes:\n{rendered}"
+        );
+    }
+
+    let status = std::process::Command::new("lake")
+        .args(["build", "playground.Random_bytes"])
+        .current_dir(&out)
+        .status()
+        .expect("invoke lake");
+    assert!(
+        status.success(),
+        "lake build of playground.Random_bytes failed in {}",
+        out.display()
+    );
+    std::fs::write(out.join("RandomBytesProofs.lean"), RANDOM_BYTES_PROOFS)
+        .expect("write model and obligation proofs");
+    let check = std::process::Command::new("lake")
+        .args(["env", "lean", "RandomBytesProofs.lean"])
+        .current_dir(&out)
+        .output()
+        .expect("invoke lake env lean");
+    assert!(
+        check.status.success(),
+        "model and obligation proofs failed in {}:\n{}{}",
+        out.display(),
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr),
+    );
+}
+
 const PEEL_VEC_LENGTH_SOURCE: &str = r#"module playground::peel_vec_length;
 
 use sui::bcs;

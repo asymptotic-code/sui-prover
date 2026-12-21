@@ -220,7 +220,7 @@ jobs:
           cargo test --locked -p sui-prover --lib lean::
 
       - name: Build the generated Lean playground
-        run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture playground_lake_builds more_plain_types lean_keyword_names generic_struct_map_key
+        run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture playground_lake_builds more_plain_types lean_keyword_names generic_struct_map_key random_generate_bytes
 
       - name: Exercise proof seeding and the proof audit
         run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture proof_audit_rejects_seeded_sorries unmodelled labeled_block_hands_on return_inside_a_labeled_block
