@@ -6904,6 +6904,129 @@ fn address_length_is_modelled() {
     lake_build(&out, "addrlen.M");
 }
 
+/// The URL validator shape: a scheme must be at index 0, a marker below a bound.
+const STRING_INDEX_OF_SOURCE: &str = r#"module strindex::m;
+
+use std::string::String;
+#[spec_only]
+use prover::prover::asserts;
+
+public fun assert_scheme(url: &String, scheme: &String) {
+    assert!(url.index_of(scheme) == 0, 0);
+}
+
+public fun assert_marker_below(url: &String, marker: &String, max: u64) {
+    assert!(url.index_of(marker) < max, 1);
+}
+
+#[spec(prove, target = strindex::m::assert_scheme)]
+fun assert_scheme_spec(url: &String, scheme: &String) {
+    asserts(url.index_of(scheme) == 0);
+    assert_scheme(url, scheme)
+}
+
+#[spec(prove, target = strindex::m::assert_marker_below)]
+fun assert_marker_below_spec(url: &String, marker: &String, max: u64) {
+    asserts(url.index_of(marker) < max);
+    assert_marker_below(url, marker, max)
+}
+"#;
+
+const STRING_INDEX_OF_PROOFS: &str = r#"import strindex.M
+
+open MoveStringFacts
+
+private def bytes (l : List Nat) : List (BoundedNat (2^8)) :=
+  l.map fun n => ⟨n % 2^8, Nat.mod_lt _ (by decide)⟩
+
+private def find (s r : List Nat) : Nat :=
+  (MoveString.index_of ⟨bytes s⟩ ⟨bytes r⟩).val
+
+example : find [97, 98, 99, 100] [97, 98] = 0 := by decide
+example : find [97, 98, 99, 100] [98, 99] = 1 := by decide
+example : find [97, 98, 99, 100] [100] = 3 := by decide
+-- the first of several, and one that overlaps a failed attempt
+example : find [98, 97, 98, 97, 98] [97, 98] = 1 := by decide
+example : find [97, 97, 98] [97, 98] = 1 := by decide
+-- not found is the length, also when only a prefix of the pattern fits
+example : find [97, 98, 99, 100] [98, 99, 101] = 4 := by decide
+example : find [97, 98, 99] [98, 99, 100] = 3 := by decide
+example : find [] [97] = 0 := by decide
+-- the empty pattern
+example : find [97, 98] [] = 0 := by decide
+example : find [] [] = 0 := by decide
+-- the pattern is the string, is longer than it, or overlaps itself
+example : find [97, 98, 99] [97, 98, 99] = 0 := by decide
+example : find [97, 98, 99] [97, 98, 99, 100] = 3 := by decide
+example : find [97, 98, 97, 98, 97, 98, 99] [97, 98, 97, 98, 99] = 2 := by decide
+-- UTF-8: byte offsets, and characters that share their leading bytes
+example : find [104, 0xC3, 0xA9, 108] [108] = 3 := by decide
+example : find [0xE2, 0x82, 0xAC, 0xE2, 0x82, 0xAD] [0xE2, 0x82, 0xAD] = 3 := by decide
+
+example (world : Prover.World.World Unit Unit Unit Unit) :
+    (MoveString.internal_index_of (bytes [97, 98, 99]) (bytes [100]) world).1.val = 3 := rfl
+
+/-- A URL that starts with the scheme is accepted. -/
+example (scheme rest : List (BoundedNat (2^8))) :
+    strindex.M.assert_scheme.aborts ⟨scheme ++ rest⟩ ⟨scheme⟩ = .NoAbort := by
+  have h : BoundedNat.eq (MoveString.index_of ⟨scheme ++ rest⟩ ⟨scheme⟩) 0 = true :=
+    nat_beq_eq_true_of_eq
+      ((index_of_val_eq_zero_iff _ _).mpr (.inr (List.prefix_append _ _)))
+  simp [strindex.M.assert_scheme.aborts, h]
+
+/-- Any other nonempty URL is rejected. -/
+example (url scheme : MoveString.MoveString) (hne : url.bytes ≠ [])
+    (hno : ¬ scheme.bytes <+: url.bytes) :
+    strindex.M.assert_scheme.aborts url scheme ≠ .NoAbort := by
+  have h : BoundedNat.eq (MoveString.index_of url scheme) 0 = false :=
+    nat_beq_eq_false_of_ne (mt (index_of_val_eq_zero_iff url scheme).mp (by simp [hne, hno]))
+  simp [strindex.M.assert_scheme.aborts, h]
+
+/-- A marker found below the bound is accepted. -/
+example (url marker : MoveString.MoveString) (max : BoundedNat (2^64)) (j : Nat)
+    (hj : j < url.bytes.length) (hmax : j < max.val)
+    (h : marker.bytes <+: url.bytes.drop j) :
+    strindex.M.assert_marker_below.aborts url marker max = .NoAbort := by
+  have hmax' := max.property
+  have hidx := (index_of_val_lt_iff url marker (j + 1) hj (by omega)).mpr
+    ⟨j, Nat.lt_succ_self j, h⟩
+  have hlt : BoundedNat.lt (MoveString.index_of url marker) max = true :=
+    nat_blt_eq_true (by omega)
+  simp [strindex.M.assert_marker_below.aborts, hlt]
+
+/-- A missing marker gives the length, so it is rejected when the bound is not
+above the length. -/
+example (url marker : MoveString.MoveString) (max : BoundedNat (2^64))
+    (hmax : max.val ≤ url.bytes.length) (hlen : url.bytes.length < 2^64)
+    (hno : ¬ marker.bytes <:+: url.bytes) :
+    strindex.M.assert_marker_below.aborts url marker max ≠ .NoAbort := by
+  have hidx := (index_of_val_eq_length_iff url marker hlen).mpr
+    fun j _ hpre => hno (hpre.isInfix.trans (List.drop_suffix j _).isInfix)
+  have hlt : BoundedNat.lt (MoveString.index_of url marker) max = false :=
+    nat_blt_eq_false (by omega)
+  simp [strindex.M.assert_marker_below.aborts, hlt]
+
+/-- info: 'MoveStringFacts.index_of_val_eq_zero_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms index_of_val_eq_zero_iff
+/-- info: 'MoveStringFacts.index_of_val_eq_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms index_of_val_eq_iff
+/-- info: 'MoveStringFacts.index_of_val_eq_length_iff' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms index_of_val_eq_length_iff
+"#;
+
+/// `std::string::index_of` is the offset of the first occurrence, or the length
+/// when there is none.
+#[test]
+fn string_index_of_is_modelled() {
+    generate_and_evaluate(
+        "strindex",
+        "m",
+        STRING_INDEX_OF_SOURCE,
+        "strindex.M",
+        STRING_INDEX_OF_PROOFS,
+    );
+}
+
 const TABLE_DF_WRITE_SOURCE: &str = r#"module tablewb::m;
 
 use sui::dynamic_field as df;
