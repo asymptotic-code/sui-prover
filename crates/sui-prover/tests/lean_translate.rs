@@ -6955,6 +6955,13 @@ example : find [] [97] = 0 := by decide
 -- the empty pattern
 example : find [97, 98] [] = 0 := by decide
 example : find [] [] = 0 := by decide
+-- the pattern is the string, is longer than it, or overlaps itself
+example : find [97, 98, 99] [97, 98, 99] = 0 := by decide
+example : find [97, 98, 99] [97, 98, 99, 100] = 3 := by decide
+example : find [97, 98, 97, 98, 97, 98, 99] [97, 98, 97, 98, 99] = 2 := by decide
+-- UTF-8: byte offsets, and characters that share their leading bytes
+example : find [104, 0xC3, 0xA9, 108] [108] = 3 := by decide
+example : find [0xE2, 0x82, 0xAC, 0xE2, 0x82, 0xAD] [0xE2, 0x82, 0xAD] = 3 := by decide
 
 example (world : Prover.World.World Unit Unit Unit Unit) :
     (MoveString.internal_index_of (bytes [97, 98, 99]) (bytes [100]) world).1.val = 3 := rfl
