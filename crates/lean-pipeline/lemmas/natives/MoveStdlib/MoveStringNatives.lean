@@ -77,22 +77,12 @@ which is sufficient to reduce on closed terms. -/
     | some b => decide (b.val < 0x80) || decide (b.val ≥ 0xC0)
     | none => false
 
-/-- Find the first index of `sub` in `bytes`, or `bytes.length` if not found.
-Linear scan. -/
+/-- Offset of the first occurrence of `sub` in `bytes`, or `bytes.length` if
+there is none. The empty `sub` occurs at offset 0. The cap at `2^64 - 1` is
+the identity on every list a Move vector can hold. -/
 @[reducible] private def internal_index_of_pure (bytes : List (BoundedNat (2^8))) (sub : List (BoundedNat (2^8))) : BoundedNat (2^64) :=
-  let rec startsAt : List (BoundedNat (2^8)) → List (BoundedNat (2^8)) → Bool
-    | [], _ => true
-    | _ :: _, [] => false
-    | s :: ss, b :: bs =>
-      if s.val = b.val then startsAt ss bs else false
-  let rec scan (i : Nat) : List (BoundedNat (2^8)) → Nat
-    | [] => i + bytes.length  -- not found: return end (caller masks via `convert`)
-    | b :: rest =>
-      if startsAt sub (b :: rest) then i else scan (i + 1) rest
-  let found := scan 0 bytes
-  if h : found < 2^64 then ⟨found, h⟩
-  else if hb : (2 : Nat) ^ 64 > 0 then ⟨found % 2^64, Nat.mod_lt _ hb⟩
-  else ⟨0, Nat.two_pow_pos 64⟩
+  let found := (List.range bytes.length).findIdx fun k => sub.isPrefixOf (bytes.drop k)
+  ⟨min found (2^64 - 1), by omega⟩
 
 /-- Substring `bytes[i..j]`. If indices are out of range or `i > j`, returns
 empty list. Total. -/
@@ -273,10 +263,10 @@ def append_utf8.aborts (_s : MoveString) (bytes : List (BoundedNat (2^8))) : Boo
 
 /-- `std::string::index_of(s: &String, r: &String): u64`. Returns the
 first byte-offset of `r` in `s`, or `length(s)` if `r` is not a
-substring. Pure / total: never aborts. Abstract stub returns
-`default` (0); real verification lives in the harness. -/
-def index_of (_s : MoveString) (_r : MoveString) : BoundedNat (2^64) :=
-  default
+substring. Pure / total: never aborts. `MoveStringFacts.index_of_val_*`
+below characterize the result. -/
+def index_of (s : MoveString) (r : MoveString) : BoundedNat (2^64) :=
+  internal_index_of_pure s.bytes r.bytes
 
 def index_of.aborts (_s : MoveString) (_r : MoveString) : Bool := false
 
@@ -302,5 +292,82 @@ theorem try_utf8_snd {Ev Ob Df Be : Type}
     (bytes : List (BoundedNat (2^8)))
     (world : Prover.World.World Ev Ob Df Be) :
     (MoveString.try_utf8 bytes world).2 = world := rfl
+
+/-! `index_of`, stated on `.val` and `<+:` (`List.IsPrefix`): `r` occurs in `s`
+at offset `j` iff `r.bytes <+: s.bytes.drop j`. -/
+
+theorem index_of_val_le_length (s r : MoveString.MoveString) :
+    (MoveString.index_of s r).val ≤ s.bytes.length := by
+  have := List.findIdx_le_length (xs := List.range s.bytes.length)
+    (p := fun k => r.bytes.isPrefixOf (s.bytes.drop k))
+  simp only [List.length_range] at this
+  exact Nat.le_trans (Nat.min_le_left _ _) this
+
+/-- The result is below `b` iff `r` occurs at some offset below `b`. -/
+theorem index_of_val_lt_iff (s r : MoveString.MoveString) (b : Nat)
+    (hlen : b ≤ s.bytes.length) (hmax : b < 2^64) :
+    (MoveString.index_of s r).val < b ↔ ∃ j < b, r.bytes <+: s.bytes.drop j := by
+  have hcap : (MoveString.index_of s r).val < b ↔
+      (List.range s.bytes.length).findIdx (fun k => r.bytes.isPrefixOf (s.bytes.drop k)) < b := by
+    show min _ (2^64 - 1) < b ↔ _
+    omega
+  rw [hcap, ← Decidable.not_iff_not, Nat.not_lt]
+  constructor
+  · rintro hle ⟨j, hj, hpre⟩
+    have := List.not_of_lt_findIdx (Nat.lt_of_lt_of_le hj hle)
+    simp [List.isPrefixOf_iff_prefix.mpr hpre] at this
+  · intro hnone
+    apply Nat.le_of_not_lt
+    intro hlt
+    have hfound := List.findIdx_getElem (w := Nat.lt_of_lt_of_le hlt (by simpa using hlen))
+    simp only [List.getElem_range] at hfound
+    exact hnone ⟨_, hlt, List.isPrefixOf_iff_prefix.mp hfound⟩
+
+/-- The empty `s` gives 0 for every `r`: not found is `length(s)`. -/
+theorem index_of_val_eq_zero_iff (s r : MoveString.MoveString) :
+    (MoveString.index_of s r).val = 0 ↔ s.bytes = [] ∨ r.bytes <+: s.bytes := by
+  by_cases hnil : s.bytes = []
+  · have := index_of_val_le_length s r
+    simp only [hnil, List.length_nil, Nat.le_zero] at this
+    simp [hnil, this]
+  · have := index_of_val_lt_iff s r 1 (List.length_pos_iff.mpr hnil) (by decide)
+    simpa [hnil] using this
+
+/-- The result is an offset `k` inside `s` iff the first occurrence is at `k`. -/
+theorem index_of_val_eq_iff (s r : MoveString.MoveString) (k : Nat)
+    (hlen : k < s.bytes.length) (hmax : k < 2^64 - 1) :
+    (MoveString.index_of s r).val = k ↔
+      r.bytes <+: s.bytes.drop k ∧ ∀ j < k, ¬ r.bytes <+: s.bytes.drop j := by
+  have hlt := index_of_val_lt_iff s r k (Nat.le_of_lt hlen) (by omega)
+  have hle := index_of_val_lt_iff s r (k + 1) hlen (by omega)
+  constructor
+  · intro heq
+    have hnone : ∀ j < k, ¬ r.bytes <+: s.bytes.drop j := fun j hj hpre =>
+      absurd (hlt.mpr ⟨j, hj, hpre⟩) (by omega)
+    obtain ⟨j, hj, hpre⟩ := hle.mp (by omega)
+    have : j = k := Nat.le_antisymm (by omega) (Nat.le_of_not_lt fun h => hnone j h hpre)
+    exact ⟨this ▸ hpre, hnone⟩
+  · rintro ⟨hpre, hnone⟩
+    have hupper := hle.mpr ⟨k, Nat.lt_succ_self k, hpre⟩
+    have hlower : ¬ (MoveString.index_of s r).val < k := fun h =>
+      let ⟨j, hj, hj'⟩ := hlt.mp h
+      hnone j hj hj'
+    omega
+
+/-- The result is `length(s)` iff `r` occurs nowhere in `s`. -/
+theorem index_of_val_eq_length_iff (s r : MoveString.MoveString)
+    (hlen : s.bytes.length < 2^64) :
+    (MoveString.index_of s r).val = s.bytes.length ↔
+      ∀ j < s.bytes.length, ¬ r.bytes <+: s.bytes.drop j := by
+  have hle := index_of_val_le_length s r
+  have hlt := index_of_val_lt_iff s r _ (Nat.le_refl _) hlen
+  constructor
+  · intro heq j hj hpre
+    exact absurd (hlt.mpr ⟨j, hj, hpre⟩) (by omega)
+  · intro hnone
+    have : ¬ (MoveString.index_of s r).val < s.bytes.length := fun h =>
+      let ⟨j, hj, hpre⟩ := hlt.mp h
+      hnone j hj hpre
+    omega
 
 end MoveStringFacts
