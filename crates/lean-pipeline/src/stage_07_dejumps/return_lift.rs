@@ -1243,13 +1243,15 @@ pub(super) fn returning_value_loops(program: &Program, abort_result_ty: &Type) -
             else {
                 return None;
             };
-            let aborts = matches!(
-                program.functions[&parent].kind,
-                FunctionKind::Spec {
-                    kind: SpecKind::Aborts,
-                    ..
-                }
-            );
+            let aborts = program.functions.get(&parent).is_some_and(|parent| {
+                matches!(
+                    parent.kind,
+                    FunctionKind::Spec {
+                        kind: SpecKind::Aborts,
+                        ..
+                    }
+                )
+            });
             (aborts && f.signature.return_type != *abort_result_ty).then_some((*fid, parent))
         })
         .collect();
@@ -2835,6 +2837,7 @@ mod tests {
             next_cont_slot: 0,
             target_types: BTreeMap::new(),
             deref_vars: BTreeSet::new(),
+            returning_loops: &BTreeSet::new(),
         };
 
         let lifted = lift_arm_block(arm, CONT_FID, &[VarId::from("old_start")], &ctx);
@@ -2901,6 +2904,7 @@ mod tests {
             next_cont_slot: 0,
             target_types: BTreeMap::new(),
             deref_vars: BTreeSet::new(),
+            returning_loops: &BTreeSet::new(),
         };
 
         assert_eq!(
@@ -2949,6 +2953,7 @@ mod tests {
             next_cont_slot: 0,
             target_types: BTreeMap::new(),
             deref_vars: BTreeSet::new(),
+            returning_loops: &BTreeSet::new(),
         };
 
         let continuation = build_continuation_block(
@@ -3055,6 +3060,7 @@ mod tests {
             next_cont_slot: 0,
             target_types: BTreeMap::new(),
             deref_vars: BTreeSet::new(),
+            returning_loops: &BTreeSet::new(),
         };
         let block = Block {
             stmts: Vec::new(),
@@ -3146,6 +3152,7 @@ mod tests {
             next_cont_slot: 0,
             target_types: BTreeMap::new(),
             deref_vars: BTreeSet::new(),
+            returning_loops: &BTreeSet::new(),
         };
 
         perform_lift_let(&mut block, 0, &scope, &mut ctx);

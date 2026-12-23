@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::function::{Effects, Function, FunctionKind, Param, Signature, SpecKind};
 use crate::ir::ty::Type;
-use crate::ir::visit::{walk_tail_default, Visitor};
+use crate::ir::visit::{walk_expr_default, walk_tail_default, Visitor};
 use crate::ir::{Block, BlockTail, Expr, FunId, Program, Stmt, VarId};
 
 use super::aborts_variant::AbortsMap;
@@ -1404,15 +1404,22 @@ impl AbortVerdictLeaves {
         }
     }
 
-    /// The verdicts `b` leaves with: its value leaves and every `Return`.
+    /// The verdicts `b` leaves with: its value leaves, every `Return`, and what
+    /// `return_lift` already wrapped in a carrier.
     pub(super) fn exits_of(&self, b: &Block) -> Vec<Expr> {
-        struct Returns(Vec<Expr>);
-        impl Visitor for Returns {
+        struct Exits(Vec<Expr>);
+        impl Visitor for Exits {
             fn visit_tail(&mut self, tail: &BlockTail) {
                 if let BlockTail::Return(e) = tail {
                     push_leaves(e, &mut self.0);
                 }
                 walk_tail_default(self, tail);
+            }
+            fn visit_expr(&mut self, e: &Expr) {
+                if let Expr::Pack { fields, .. } = e {
+                    self.0.extend(fields.iter().cloned());
+                }
+                walk_expr_default(self, e);
             }
         }
         fn push_leaves(e: &Expr, out: &mut Vec<Expr>) {
@@ -1435,7 +1442,7 @@ impl AbortVerdictLeaves {
                 leaf => out.push(leaf.clone()),
             }
         }
-        let mut exits = Returns(Vec::new());
+        let mut exits = Exits(Vec::new());
         exits.visit_block(b);
         if let BlockTail::Value(e) = &b.tail {
             push_leaves(e, &mut exits.0);
