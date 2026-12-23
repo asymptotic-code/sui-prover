@@ -49,9 +49,9 @@ use crate::ir::{Block, BlockTail, Expr, FunId, Program, Stmt, VarId};
 
 use super::aborts_variant::AbortsMap;
 use super::option_aborts::{ensure_aborts_types, AbortsTypeIds};
-use super::{find_world_struct_id, Stage7Error};
+use super::{find_world_struct_id, return_lift, Stage7Error};
 
-pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
+pub fn run(program: &mut Program, in_loop_afters: &BTreeSet<FunId>) -> Result<(), Stage7Error> {
     let types = ensure_aborts_types(program);
     let abort_result_ty = types.option_abort_code_type();
 
@@ -83,6 +83,7 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
                 _ => {}
             }
         }
+        // A loop has a lower slot than the loops in the code after it.
         for (_slot, (while_opt, after_opt)) in slots {
             let (Some(while_fid), Some(after_fid)) = (while_opt, after_opt) else {
                 continue;
@@ -118,9 +119,34 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
             if !nested_first && !after_is_abort_result(program, after_fid, &abort_result_ty) {
                 try_fold_live(program, while_fid, after_fid, &abort_result_ty);
             }
+            // The code after the loop delivers a verdict now, so a branch in it
+            // that goes on in another loop gets the continuation the fold of
+            // that loop needs. Not the rest of an enclosing loop's body, nor any
+            // loop body: their callee aborts are spliced in later, where they
+            // still stand.
+            if after_is_abort_result(program, after_fid, &abort_result_ty)
+                && !in_loop_afters.contains(&after_fid)
+                && goes_on_in_unfolded_loop(program, parent_fid, after_fid, &abort_result_ty)
+            {
+                return_lift::run_on(program, after_fid)?;
+            }
         }
     }
     Ok(())
+}
+
+fn goes_on_in_unfolded_loop(
+    program: &Program,
+    parent_fid: FunId,
+    after_fid: FunId,
+    abort_result_ty: &Type,
+) -> bool {
+    let unfolded = super::aborts_labeled_verdict::loops_of(program, parent_fid)
+        .into_iter()
+        .filter(|fid| program.functions[fid].signature.return_type != *abort_result_ty)
+        .collect();
+    let after = &loop_after(program, after_fid).body;
+    !super::aborts_variant::count_calls_to(after, &unfolded).is_empty()
 }
 
 fn loop_after(program: &Program, after_fid: FunId) -> &crate::ir::Function {
@@ -690,6 +716,7 @@ fn fold_live_threading(
                 ty: ty.clone(),
             });
         }
+        super::aborts_variant::unwrap_tail(&mut f.body);
         append_trailing_args(&mut f.body, &targets, &wp);
         f.signature.return_type = abort_result_ty.clone();
     }
@@ -722,25 +749,41 @@ fn fold_live_threading(
     (wp, ap)
 }
 
-/// The helpers of the loops inside the body of `while_fid`. They go round by
-/// calling it, so they carry and deliver what it does.
+/// The helpers in the body of `while_fid` that lead back to it: the loops inside
+/// it, the code after them, and the continuations that was split into. They go
+/// round by calling it, so they carry and deliver what it does.
 fn inner_loops(program: &Program, while_fid: FunId, after_fid: FunId) -> Vec<FunId> {
-    let FunctionKind::LoopBody { parent, .. } = program.functions[&while_fid].kind else {
-        return Vec::new();
-    };
-    let mut others: BTreeSet<FunId> = super::aborts_labeled_verdict::loops_of(program, parent)
-        .into_iter()
-        .filter(|fid| *fid != while_fid && *fid != after_fid)
+    let helpers: BTreeSet<FunId> = program
+        .functions
+        .iter()
+        .filter(|(_, f)| {
+            matches!(
+                f.kind,
+                FunctionKind::LoopBody { .. }
+                    | FunctionKind::LoopAfter { .. }
+                    | FunctionKind::Synthetic
+            )
+        })
+        .map(|(fid, _)| *fid)
         .collect();
-    let mut inner = Vec::new();
+    let mut calls: BTreeMap<FunId, Vec<FunId>> = BTreeMap::new();
     let mut todo = vec![while_fid];
     while let Some(fid) = todo.pop() {
-        let called = super::aborts_variant::count_calls_to(&program.functions[&fid].body, &others);
-        for callee in called.into_keys() {
-            others.remove(&callee);
-            inner.push(callee);
-            todo.push(callee);
+        if fid == after_fid || calls.contains_key(&fid) {
+            continue;
         }
+        let called = super::aborts_variant::count_calls_to(&program.functions[&fid].body, &helpers);
+        let called: Vec<FunId> = called.into_keys().collect();
+        todo.extend(called.iter().copied());
+        calls.insert(fid, called);
+    }
+    let mut leads_back = BTreeSet::from([while_fid, after_fid]);
+    let mut inner = Vec::new();
+    while let Some(fid) = calls.iter().find_map(|(fid, called)| {
+        (!leads_back.contains(fid) && called.iter().any(|c| leads_back.contains(c))).then_some(*fid)
+    }) {
+        leads_back.insert(fid);
+        inner.push(fid);
     }
     inner
 }
@@ -921,6 +964,21 @@ fn try_fold_live_world(
         (extra_types, lifecycle_extra)
     };
 
+    // The loops `.after` can go on in that deliver what it does.
+    let tuple_loops: BTreeSet<FunId> = {
+        let accumulator = &program.functions[&after_fid].signature.return_type;
+        program
+            .functions
+            .iter()
+            .filter(|(fid, f)| {
+                matches!(f.kind, FunctionKind::LoopBody { .. })
+                    && **fid != while_fid
+                    && f.signature.return_type == *accumulator
+            })
+            .map(|(fid, _)| *fid)
+            .collect()
+    };
+
     let (_wp, ap) = fold_live_threading(
         program,
         None,
@@ -936,7 +994,14 @@ fn try_fold_live_world(
     {
         let f = program.functions.get_mut(&after_fid).unwrap();
         let prefix: Vec<Expr> = ap.iter().map(|v| Expr::Var(v.clone())).collect();
-        wrap_tuple_leaves_in_cont(&mut f.body, cont_fid, &cont_type_args, &prefix, k1);
+        wrap_tuple_leaves_in_cont(
+            &mut f.body,
+            cont_fid,
+            &cont_type_args,
+            &prefix,
+            k1,
+            &tuple_loops,
+        );
     }
 
     // holder: drop `let (val.., world) := while_N(loop_args)` and replace the
@@ -1052,17 +1117,36 @@ fn match_world_site(b: &Block, while_fid: FunId) -> Option<WorldSite> {
 }
 
 /// Unpack every TUPLE value-leaf `(a, b, ..)` of `b` into
-/// `Call(cont, [prefix.., a, b, ..])`. Non-tuple value-leaves (already-typed
-/// abort propagations) and `Return` tails are left untouched.
+/// `Call(cont, [prefix.., a, b, ..])`. A leaf that goes on in one of
+/// `tuple_loops` is bound first, `let (v0, v1, ..) := while_M(..)`, which is the
+/// site the fold of that loop looks for. Other non-tuple value-leaves
+/// (already-typed abort propagations) and `Return` tails are left untouched.
 fn wrap_tuple_leaves_in_cont(
     b: &mut Block,
     cont: FunId,
     type_args: &[Type],
     prefix: &[Expr],
     want_arity: usize,
+    tuple_loops: &BTreeSet<FunId>,
 ) {
-    if let BlockTail::Value(e) = &mut b.tail {
-        wrap_leaf_expr(e, cont, type_args, prefix, want_arity);
+    let BlockTail::Value(e) = &mut b.tail else {
+        return;
+    };
+    wrap_leaf_expr(e, cont, type_args, prefix, want_arity, tuple_loops);
+    if matches!(e, Expr::Call { fun, .. } if tuple_loops.contains(fun)) {
+        let bound: Vec<VarId> = (0..want_arity)
+            .map(|i| std::rc::Rc::from(format!("__la_v{i}").as_str()))
+            .collect();
+        let args = bound.iter().cloned().map(Expr::Var);
+        let call = Expr::Call {
+            fun: cont,
+            type_args: type_args.to_vec(),
+            args: prefix.iter().cloned().chain(args).collect(),
+        };
+        b.stmts.push(Stmt::Let {
+            pattern: bound.into_iter().map(Some).collect(),
+            value: std::mem::replace(e, call),
+        });
     }
 }
 
@@ -1085,6 +1169,7 @@ fn wrap_leaf_expr(
     type_args: &[Type],
     prefix: &[Expr],
     want_arity: usize,
+    tuple_loops: &BTreeSet<FunId>,
 ) {
     // Peel spurious singleton tuples (`(x)` == `x`) so we descend into the
     // control-flow / accumulator they wrap. Never peel when the accumulator
@@ -1103,12 +1188,33 @@ fn wrap_leaf_expr(
             else_branch,
             ..
         } => {
-            wrap_tuple_leaves_in_cont(then_branch, cont, type_args, prefix, want_arity);
-            wrap_tuple_leaves_in_cont(else_branch, cont, type_args, prefix, want_arity);
+            wrap_tuple_leaves_in_cont(
+                then_branch,
+                cont,
+                type_args,
+                prefix,
+                want_arity,
+                tuple_loops,
+            );
+            wrap_tuple_leaves_in_cont(
+                else_branch,
+                cont,
+                type_args,
+                prefix,
+                want_arity,
+                tuple_loops,
+            );
         }
         Expr::Match { cases, .. } => {
             for a in cases.iter_mut() {
-                wrap_tuple_leaves_in_cont(&mut a.body, cont, type_args, prefix, want_arity);
+                wrap_tuple_leaves_in_cont(
+                    &mut a.body,
+                    cont,
+                    type_args,
+                    prefix,
+                    want_arity,
+                    tuple_loops,
+                );
             }
         }
         Expr::Tuple(elems) if elems.len() == want_arity => {

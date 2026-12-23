@@ -62,6 +62,19 @@ use super::option_aborts::{
 use super::{find_world_struct_id, Stage7Error};
 
 pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
+    lift_unprocessed(program, BTreeSet::new())
+}
+
+/// [`run`] over one function and the continuations it is split into.
+pub(super) fn run_on(program: &mut Program, fid: FunId) -> Result<(), Stage7Error> {
+    let others = program.functions.keys().copied().filter(|id| *id != fid);
+    lift_unprocessed(program, others.collect())
+}
+
+fn lift_unprocessed(
+    program: &mut Program,
+    mut processed: BTreeSet<FunId>,
+) -> Result<(), Stage7Error> {
     let option_id = match program.struct_id_by_qualified_name(OPTION_QUALIFIED_NAME) {
         Some(id) => id,
         None => return Ok(()),
@@ -74,7 +87,6 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
     let abort_result_ty = ensure_aborts_types(program).option_abort_code_type();
     let returning_loops = returning_value_loops(program, &abort_result_ty);
 
-    let mut processed: BTreeSet<FunId> = BTreeSet::new();
     const OUTER_MAX_ITER: usize = 64;
     for _ in 0..OUTER_MAX_ITER {
         let pending: Vec<FunId> = program
@@ -1233,7 +1245,7 @@ fn stmt_contains_inner_return_match(s: &Stmt) -> bool {
 /// A companion with a source `return` in such a loop has none: its value
 /// function goes on after the branch instead of returning, so the companion
 /// must stay rejected.
-pub(super) fn returning_value_loops(program: &Program, abort_result_ty: &Type) -> BTreeSet<FunId> {
+fn returning_value_loops(program: &Program, abort_result_ty: &Type) -> BTreeSet<FunId> {
     let mut members: BTreeMap<FunId, FunId> = program
         .functions
         .iter()

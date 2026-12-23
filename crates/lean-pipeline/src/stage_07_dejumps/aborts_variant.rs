@@ -1092,6 +1092,35 @@ pub(super) enum AccumulatorLeaf<'a> {
     },
 }
 
+/// `loop_extract` wraps a tail of tuple type in a one-element tuple. What it
+/// wraps is the tail: taken for a leaf, a nested loop's exit into the enclosing
+/// loop became `NoAbort` and lost every later iteration.
+pub(super) fn unwrap_tail(b: &mut Block) {
+    while let BlockTail::Value(Expr::Tuple(items)) = &mut b.tail {
+        if !matches!(
+            items.as_slice(),
+            [Expr::Call { .. } | Expr::If { .. } | Expr::Match { .. } | Expr::Tuple(_)]
+        ) {
+            break;
+        }
+        b.tail = BlockTail::Value(items.remove(0));
+    }
+    match &mut b.tail {
+        BlockTail::Value(Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        }) => {
+            unwrap_tail(then_branch);
+            unwrap_tail(else_branch);
+        }
+        BlockTail::Value(Expr::Match { cases, .. }) => {
+            cases.iter_mut().for_each(|c| unwrap_tail(&mut c.body));
+        }
+        _ => {}
+    }
+}
+
 /// Convert a loop/after block to its `AbortResult`-propagating form.
 /// Preserves calls to the functions of the loop's own `chain` (the loop, its
 /// exit, a nested loop); rewrites every other leaf per `leaf` so the block
@@ -1107,18 +1136,7 @@ pub(super) fn retype_loop_accumulator_leaves(
     // Stmts are left untouched -- the callee-abort splice (run right after
     // this pass) threads their triggers.
     //
-    // `loop_extract` wraps a tail of tuple type in a one-element tuple. What it
-    // wraps is the tail: taken for a leaf, a nested loop's exit into the
-    // enclosing loop became `NoAbort` and lost every later iteration.
-    while let BlockTail::Value(Expr::Tuple(items)) = &mut b.tail {
-        if !matches!(
-            items.as_slice(),
-            [Expr::Call { .. } | Expr::If { .. } | Expr::Match { .. } | Expr::Tuple(_)]
-        ) {
-            break;
-        }
-        b.tail = BlockTail::Value(items.remove(0));
-    }
+    unwrap_tail(b);
     let value_tail_is_leaf = match &b.tail {
         BlockTail::Value(e) => {
             !matches!(e, Expr::If { .. } | Expr::Match { .. })

@@ -301,7 +301,7 @@ fn passthrough_after_folds_and_retypes_the_chain() {
     // renderer accumulator-typed under an `.aborts.` name.
     let (mut p, abort_result) = cluster_b_program(true, passthrough_after());
 
-    aborts_live_loop::run(&mut p).expect("run");
+    aborts_live_loop::run(&mut p, &Default::default()).expect("run");
 
     assert_eq!(
         p.functions[&WHILE].signature.return_type, abort_result,
@@ -370,7 +370,7 @@ fn passthrough_after_folds_with_no_extra_args() {
     // alone, so the fold threads nothing and only retypes.
     let (mut p, abort_result) = cluster_b_program(false, passthrough_after());
 
-    aborts_live_loop::run(&mut p).expect("run");
+    aborts_live_loop::run(&mut p, &Default::default()).expect("run");
 
     assert_eq!(p.functions[&WHILE].signature.return_type, abort_result);
     assert_eq!(p.functions[&AFTER].signature.return_type, abort_result);
@@ -408,7 +408,7 @@ fn after_with_post_loop_abort_return_still_folds() {
     };
     let (mut p, abort_result) = cluster_b_program(true, after);
 
-    aborts_live_loop::run(&mut p).expect("run");
+    aborts_live_loop::run(&mut p, &Default::default()).expect("run");
 
     assert_eq!(p.functions[&WHILE].signature.return_type, abort_result);
     assert_eq!(p.functions[&AFTER].signature.return_type, abort_result);
@@ -450,7 +450,7 @@ fn two_consumption_sites_decline() {
     );
     let before = p.functions[&WHILE].signature.return_type.clone();
 
-    aborts_live_loop::run(&mut p).expect("run");
+    aborts_live_loop::run(&mut p, &Default::default()).expect("run");
 
     assert_eq!(
         p.functions[&WHILE].signature.return_type, before,
@@ -465,7 +465,7 @@ fn already_abort_result_after_is_untouched() {
     p.functions.get_mut(&AFTER).unwrap().signature.return_type = abort_result;
     let before = p.functions[&HOLDER].body.clone();
 
-    aborts_live_loop::run(&mut p).expect("run");
+    aborts_live_loop::run(&mut p, &Default::default()).expect("run");
 
     assert_eq!(param_names(&p, WHILE), vec!["acc", "i", "stop"]);
     assert_eq!(
@@ -490,7 +490,7 @@ fn collapsed_abort_value_leaf_is_not_routed_into_the_continuation() {
     });
     let (mut p, abort_result) = cluster_b_program(true, after);
 
-    aborts_live_loop::run(&mut p).expect("run");
+    aborts_live_loop::run(&mut p, &Default::default()).expect("run");
 
     assert_eq!(p.functions[&AFTER].signature.return_type, abort_result);
     let Expr::If {
