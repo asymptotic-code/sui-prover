@@ -628,6 +628,7 @@ pub(in crate::render) fn render_encodable_df_writeback<W: Write>(
         .mutref_rebind_source
         .get(child)
         .cloned()
+        .flatten()
         .filter(|src| {
             matches!(
                 ctx.var_types.borrow().get(src),
@@ -1606,7 +1607,7 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
             {
                 ctx.borrow_mut_derivatives
                     .get(v)
-                    .or_else(|| ctx.mutref_rebind_source.get(v))
+                    .or_else(|| ctx.mutref_rebind_source.get(v)?.as_ref())
                     .cloned()
             } else {
                 None

@@ -497,7 +497,9 @@ pub fn type_of(
         // UpdateVec (the updated container's own type).
         Expr::Borrow { step, base } => {
             use crate::ir::path::PathStep;
-            let base_ty = type_of(base, scope, program)?;
+            // `v.push_back(x)` rebinds `v` to the augmented call's
+            // `Tuple([MutableRef])`: borrowing from it borrows from the slot.
+            let base_ty = strip_singleton_tuple(&type_of(base, scope, program)?).clone();
             let inner = match step {
                 PathStep::Field {
                     struct_id,

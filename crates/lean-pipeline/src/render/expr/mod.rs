@@ -136,22 +136,9 @@ pub(super) struct ExprCtx<'a> {
     /// Transitive: chained mutating-native calls all resolve to
     /// the original borrow source.
     pub borrow_mut_derivatives: BTreeMap<VarId, VarId>,
-    /// `VarId` -> source borrowed-mut `VarId`: maps a let-bound
-    /// variable whose RHS is a `&mut`-param mutating native
-    /// (`table::add`, `bag::add`, ...) applied to a Mutation var
-    /// `src` to that `src`. Unlike `borrow_mut_derivatives`, this is
-    /// NOT gated on `src` being a recognized container borrow
-    /// source -- any Mutation-typed first arg qualifies (e.g. a
-    /// user function returning `&mut Table`, like
-    /// `liquidity_miner::get_reward_table_mut`).
-    ///
-    /// Read ONLY by the `Expr::IsParent` child renderer: when the
-    /// child is a value-form mutating-native rebind result, wrap it
-    /// as `Mutation.set src child` (which preserves `src`'s borrow
-    /// path) instead of `Mutation.ofLocal` (which resets loc+path
-    /// and makes `isParent` always false -- silently dropping the
-    /// conditional writeback). See `collect_mutref_rebind_sources`.
-    pub mutref_rebind_source: BTreeMap<VarId, VarId>,
+    /// The bare new value of a `&mut` -> the `Mutation` it replaces, `None`
+    /// when that is not known. See `collect_mutref_rebind_sources`.
+    pub mutref_rebind_source: BTreeMap<VarId, Option<VarId>>,
     /// True iff the function being rendered is a `.aborts` companion
     /// (its `name.ends_with(".aborts")`). The Class A peephole in
     /// `apply_edge_inner_only` skips its ghost-field rewrite in this
@@ -1146,52 +1133,22 @@ pub(super) fn render_expr<W: Write>(
             // the var's runtime type may be `Mutation T` (typical
             // post-borrow) OR a plain value-form `T` (when the
             // borrow's child was inlined to a struct slot's value).
-            // Wrap with `Mutation.ofLocal` when the var's type is
-            // value-form; otherwise pass the bare name.
+            // `render_in_form` wraps a value-form child, on the borrow path
+            // of the `&mut` it is the new value of: with an empty path
+            // `isParent` would be false and drop the conditional writeback.
             let child_expr = Expr::Var(child.clone());
-            let child_is_mutation = rendered_form(&child_expr, ctx) == RenderedForm::Mutation;
-            // When the child is a value-form result of a `&mut`-param
-            // mutating native (e.g. `let $t7 = table::add($t7, ..)`),
-            // `ofLocal` would reset its loc + path -- making `isParent`
-            // always false and silently dropping a conditional
-            // writeback. Recover the originating Mutation `src` via
-            // `mutref_rebind_source` and wrap as `Mutation.set src
-            // child`, which preserves `src`'s borrow path so `isParent`
-            // can compare it. Only fires when `src` is itself a
-            // Mutation; otherwise falls back to `ofLocal`. See
-            // `collect_mutref_rebind_sources` (liquidity_miner
-            // `support_coin` / `get_reward_manager_mut`).
-            let rebind_src: Option<VarId> = if child_is_mutation {
-                None
-            } else {
-                ctx.mutref_rebind_source.get(child).cloned().filter(|src| {
-                    rendered_form(&Expr::Var(src.clone()), ctx) == RenderedForm::Mutation
-                })
-            };
-            let render_child = |w: &mut LeanWriter<W>| -> RenderResult<()> {
-                if let Some(src) = &rebind_src {
-                    w.write(&format!(
-                        "(@Prover.Mutation.Mutation.set {} _ ",
-                        key_slot(ctx)
-                    ));
-                    w.write(&escape::escape_identifier(src));
-                    w.write(" ");
-                    w.write(&escape::escape_identifier(child));
-                    w.write(")");
-                } else {
-                    render_in_form(
-                        &child_expr,
-                        ExpectedForm::Mutation {
-                            value_target: None,
-                            slot: MutationSlot::DerivedFromExpr,
-                        },
-                        ExprSyntax::Contextual,
-                        ExprSyntax::Contextual,
-                        ctx,
-                        w,
-                    )?;
-                }
-                Ok(())
+            let render_child = |w: &mut LeanWriter<W>| {
+                render_in_form(
+                    &child_expr,
+                    ExpectedForm::Mutation {
+                        value_target: None,
+                        slot: MutationSlot::DerivedFromExpr,
+                    },
+                    ExprSyntax::Contextual,
+                    ExprSyntax::Contextual,
+                    ctx,
+                    w,
+                )
             };
             match edge {
                 BorrowEdge::Hyper(es) => {

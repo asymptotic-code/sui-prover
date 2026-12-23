@@ -231,6 +231,9 @@ jobs:
       - name: Evaluate loop header writes and aborts after loops against Move
         run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture loop_header_writes loop_in_a_branch
 
+      - name: Evaluate writes to container entries against Move
+        run: cargo test --locked -p sui-prover --test lean_translate container_entry -- --nocapture
+
   internal-tests-stackless-bytecode:
     needs: build-prover
     runs-on: macos-latest

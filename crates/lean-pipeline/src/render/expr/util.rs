@@ -225,7 +225,7 @@ pub(in crate::render) fn resolve_vec_index_source<'a>(
     // this hop the VecIndex writeback for such a child falls through
     // to the path-recovering `writeBackVecIndexLast` with a path-less
     // `ofLocal` wrap and silently drops the write.
-    if let Some(src) = ctx.mutref_rebind_source.get(name) {
+    if let Some(Some(src)) = ctx.mutref_rebind_source.get(name) {
         if let Some(RuntimeBorrowSource::VecIndex { index }) = ctx.borrow_sources.get(src) {
             return Some(index);
         }
