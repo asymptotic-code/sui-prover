@@ -280,7 +280,8 @@ fn args_of(e: &Expr, fun: usize) -> Vec<Expr> {
 fn tail_expr(b: &Block) -> &Expr {
     match &b.tail {
         BlockTail::Value(e) => e,
-        other => panic!("expected Value tail, got {other:?}"),
+        BlockTail::Return(e) => e,
+        other => panic!("expected a delivering tail, got {other:?}"),
     }
 }
 

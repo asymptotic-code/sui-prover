@@ -410,7 +410,7 @@ pub(super) fn splice_callee_aborts_in_late_loops(
 /// `AbortResult`, so it can never mistype a value-accumulating loop
 /// helper. A top-level loop's `LoopAfter` is left out: its body is
 /// post-loop code `materialise` already spliced.
-fn abort_result_loop_bodies(
+pub(super) fn abort_result_loop_bodies(
     program: &mut Program,
     in_loop_afters: &BTreeSet<FunId>,
 ) -> BTreeSet<FunId> {

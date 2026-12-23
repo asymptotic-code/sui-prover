@@ -7584,6 +7584,58 @@ public fun nested_then_loop(p: &mut Shop, xs: &vector<u64>, paid: u64) {
     pay(p, paid);
 }
 
+/// The second loop delivers its result through the first one's, and the code
+/// after the branch reads it.
+public fun two_loops_then_call(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        xs.do_ref!(|x| p.till = p.till + *x);
+        xs.do_ref!(|x| { assert!(*x != 4, 5); p.till = p.till + *x; });
+    };
+    pay(p, paid);
+}
+
+public fun three_loops_then_call(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        check(xs.length());
+        xs.do_ref!(|x| p.till = p.till + *x);
+        xs.do_ref!(|x| p.till = p.till + *x);
+        xs.do_ref!(|x| { assert!(*x != 4, 5); p.till = p.till + *x; });
+    };
+    pay(p, paid);
+}
+
+public fun call_before_two_loops(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        check(xs.length());
+        xs.do_ref!(|x| p.till = p.till + *x);
+        xs.do_ref!(|x| p.till = p.till + *x);
+    };
+    pay(p, paid);
+}
+
+public fun two_loops_then_loop(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        xs.do_ref!(|x| p.till = p.till + *x);
+        xs.do_ref!(|x| { assert!(*x != 4, 5); p.till = p.till + *x; });
+    };
+    xs.do_ref!(|x| check(*x));
+    pay(p, paid);
+}
+
+/// `find_index!` is a labeled block, and its verdict needs the rest of the
+/// outer loop's body as a continuation, `pay` included.
+public fun find_in_nested_loops(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        check(p.till);
+        xs.do_ref!(|x| {
+            xs.do_ref!(|y| p.till = p.till + *y);
+            let found = xs.find_index!(|y| *y == *x + 1);
+            if (found.is_some()) { p.till = found.destroy_some(); } else { pay(p, *x); };
+        });
+    };
+    pay(p, paid);
+}
+
 /// Nothing leaves the arm after its loop: the loop keeps its value.
 public fun loop_only(p: &mut Shop, xs: &vector<u64>, paid: u64) {
     if (p.open) {
@@ -7672,6 +7724,21 @@ fun no_mut_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { no_mut(p, xs, paid)
 
 #[spec(prove, target = loopexit::m::nested_then_loop)]
 fun nested_then_loop_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { nested_then_loop(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::two_loops_then_call)]
+fun two_loops_then_call_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { two_loops_then_call(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::three_loops_then_call)]
+fun three_loops_then_call_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { three_loops_then_call(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::call_before_two_loops)]
+fun call_before_two_loops_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { call_before_two_loops(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::two_loops_then_loop)]
+fun two_loops_then_loop_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { two_loops_then_loop(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::find_in_nested_loops)]
+fun find_in_nested_loops_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { find_in_nested_loops(p, xs, paid) }
 
 #[spec(prove, target = loopexit::m::loop_only)]
 fun loop_only_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { loop_only(p, xs, paid) }
@@ -7779,6 +7846,21 @@ abbrev shops := outcomes shop (fun p => s!"{p.till.val}/{p.shelf.items.length}")
 #guard shops nested_then_loop nested_then_loop.aborts =
   ["48/1", "!3", "58/1", "0/1", "!9", "!9", "69/1", "11/1", "80/1", "22/1", "!5", "!5", "!0", "!0",
    "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard shops two_loops_then_call two_loops_then_call.aborts =
+  ["48/1", "!3", "54/1", "!3", "!5", "!5", "88/1", "30/1", "56/1", "!3", "56/1", "!3", "!0", "!0",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard shops three_loops_then_call three_loops_then_call.aborts =
+  ["!9", "!9", "57/1", "!3", "!5", "!5", "108/1", "50/1", "60/1", "2/1", "60/1", "2/1", "!0", "!0",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard shops call_before_two_loops call_before_two_loops.aborts =
+  ["!9", "!9", "54/1", "!3", "56/1", "!3", "88/1", "30/1", "56/1", "!3", "56/1", "!3", "!0", "!0",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard shops two_loops_then_loop two_loops_then_loop.aborts =
+  ["48/1", "!3", "54/1", "!3", "!5", "!5", "88/1", "30/1", "56/1", "!3", "56/1", "!3", "!0", "!0",
+   "48/1", "!3", "48/1", "!3", "!9", "!9", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard shops find_in_nested_loops find_in_nested_loops.aborts =
+  ["48/1", "!3", "0/1", "!3", "52/1", "!3", "48/1", "!3", "60/1", "2/1", "52/1", "!3", "!0", "!0",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
 #guard shops loop_only loop_only.aborts =
   ["48/0", "!3", "48/2", "!3", "48/2", "!3", "48/1", "!3", "48/4", "!3", "48/2", "!3", "48/2", "!3",
    "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
@@ -7809,36 +7891,65 @@ fn aborts_after_a_loop_in_a_branch() {
 
 /// A source `return` in or after such a loop has to skip the code after the
 /// branch. The value function does not (the `return` becomes the loop's value),
-/// and only the rejected `.aborts` companion says so: it must stay rejected.
+/// and only the `.aborts` companion says so: it is refused or left unmodelled,
+/// never a verdict that leaves out what the loop or the code after it aborts on.
 #[test]
-fn a_return_in_or_after_a_loop_in_a_branch_is_rejected() {
+fn a_return_in_or_after_a_loop_in_a_branch_has_no_verdict() {
+    const LOOP: &str = "let mut i = 0; while (i < xs.length()) { let x = xs[i]; i = i + 1; \
+        if (x == 5) return; check(x); n = n + x; };";
     let temp = TempDir::new().expect("tempdir");
-    for (name, looped, after) in [
-        ("inside", "if (*x == 5) return; n = n + *x;", ""),
-        ("after", "n = n + *x;", "if (n == 5) return;"),
+    for (name, branch) in [
+        ("inside", LOOP.to_string()),
+        (
+            "after",
+            LOOP.replace("if (x == 5) return;", "") + "if (n == 5) return;",
+        ),
+        (
+            "abort_before",
+            format!("assert!(xs.length() > 0, 2); {LOOP}"),
+        ),
+        (
+            "nested",
+            format!(
+                "assert!(xs.length() > 0, 2); let mut j = 0; \
+                 while (j < xs.length()) {{ {LOOP} j = j + 1; }};"
+            ),
+        ),
+        (
+            "after_nested",
+            "assert!(xs.length() > 0, 2); let mut j = 0; \
+             while (j < xs.length()) { let y = xs[j]; j = j + 1; let mut i = 0; \
+             while (i < xs.length()) { check(xs[i]); n = n + xs[i]; i = i + 1; }; \
+             if (y == 5) return; };"
+                .to_string(),
+        ),
     ] {
         let source = format!(
             r#"module xslots::m;
 
+public fun check(x: u64) {{ assert!(x != 0, 9); }}
+
 public fun leave(till: &mut u64, xs: &vector<u64>, open: bool) {{
-    if (open) {{
-        let mut n = 0;
-        let mut i = 0;
-        while (i < xs.length()) {{ let x = &xs[i]; i = i + 1; {looped} }};
-        {after}
-        *till = *till / n;
-    }};
-    *till = *till - 1;
+    let mut n = 0;
+    if (open) {{ {branch} }};
+    *till = *till + n;
 }}
 
 #[spec(prove, target = xslots::m::leave)]
 fun leave_spec(till: &mut u64, xs: &vector<u64>, open: bool) {{ leave(till, xs, open) }}
 "#
         );
-        let refused = run_lean_generate(&temp, name, &source);
-        let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(!refused.status.success(), "{name} generated:\n{stderr}");
-        assert!(stderr.contains("leave.aborts.while_0"), "{name}:\n{stderr}");
+        let generated = run_lean_generate(&temp, name, &source);
+        let output = lean_transcript(&generated);
+        assert!(
+            if generated.status.success() {
+                output.contains("`leave.aborts` drops an abort inside a helper")
+            } else {
+                output.contains("leave.aborts.while_")
+            },
+            "{name} has a verdict, or failed for another reason:
+{output}"
+        );
     }
 }
 

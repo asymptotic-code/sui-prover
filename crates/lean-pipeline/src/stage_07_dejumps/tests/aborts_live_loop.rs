@@ -398,7 +398,8 @@ fn postcondition_rejects_the_live_chain_and_the_fold_clears_it() {
             "got {err:?}"
         );
 
-        aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+        aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+            .expect("fold");
         // The downstream phases the driver runs before `postcondition::check`:
         // 3b.6's `return_lift` plus 3c's arm lift + tail collapse are what
         // resolve the `Return(Aborted)`s this pass's loop splice injects.
@@ -424,7 +425,8 @@ fn cont_inline_after_the_fold_keeps_loop_parents_resolvable() {
         let (mut p, aborts_map, _) = chain_program(shape, Consumption::Live, true);
         let ids = ProverFnIds::default();
 
-        aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+        aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+            .expect("fold");
         return_lift::run(&mut p).expect("return_lift");
         asymmetric_arms::run(&mut p).expect("asymmetric_arms");
         return_collapse::run(&mut p).expect("return_collapse");
@@ -458,7 +460,8 @@ fn try_string_shape_retypes_the_whole_chain_through_the_wrapper() {
     let (mut p, aborts_map, types) = chain_program(Shape::TryString, Consumption::Live, true);
     let abort_result_ty = types.option_abort_code_type();
 
-    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+        .expect("fold");
 
     for fid in [WRAPPER, LOOP, AFTER] {
         assert_eq!(
@@ -533,7 +536,8 @@ fn try_string_shape_splices_the_dropped_callee_abort_into_the_loop() {
     // Before: the loop calls `g` and never its abort companion.
     assert!(!callees(&p.functions[&LOOP].body).contains(&G_ABORTS));
 
-    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+        .expect("fold");
 
     let body = &p.functions[&LOOP].body;
     assert!(
@@ -569,7 +573,8 @@ fn insert_shape_discharges_the_fabricated_abort_placeholder() {
         "fixture must start from the fabricated abort-code-0 placeholder"
     );
 
-    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+        .expect("fold");
 
     let cont = manufactured_cont(&p);
     for fid in [WRAPPER, LOOP, AFTER, cont] {
@@ -607,7 +612,8 @@ fn insert_shape_discharges_the_fabricated_abort_placeholder() {
 fn insert_shape_anf_lifts_a_tail_position_abortable_leaf() {
     let (mut p, aborts_map, _) = chain_program(Shape::Insert, Consumption::Live, true);
 
-    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+        .expect("fold");
 
     // The early-exit leaf `g(v)` was a tail-position call, which the
     // callee-aborts splice detects only in STATEMENT position. Lifting it
@@ -636,7 +642,8 @@ fn declines_a_dead_consumption() {
     let (mut p, aborts_map, _) = chain_program(Shape::TryString, Consumption::Dead, true);
     let before = return_types(&p);
 
-    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+        .expect("fold");
 
     assert_eq!(before, return_types(&p));
 }
@@ -651,7 +658,8 @@ fn declines_a_chain_with_no_dropped_callee_abort() {
         .map(|fid| p.functions[fid].clone())
         .collect();
 
-    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+        .expect("fold");
 
     let after: Vec<Function> = [WRAPPER, LOOP, AFTER, F_ABORTS]
         .iter()
@@ -667,7 +675,8 @@ fn declines_when_the_wrapper_has_more_than_one_call_site() {
     let (mut p, aborts_map, _) = chain_program(Shape::TryString, Consumption::LiveTwice, true);
     let before = return_types(&p);
 
-    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+        .expect("fold");
 
     assert_eq!(before, return_types(&p));
 }
@@ -688,7 +697,8 @@ fn declines_when_the_loop_is_reachable_from_outside_the_chain() {
     );
     let before = return_types(&p);
 
-    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map).expect("fold");
+    aborts_live_loop::run_labeled_wrapper_loops(&mut p, &aborts_map, Default::default())
+        .expect("fold");
 
     assert_eq!(before, return_types(&p));
 }

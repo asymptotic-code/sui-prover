@@ -1271,17 +1271,12 @@ fn returning_value_loops(program: &Program, abort_result_ty: &Type) -> BTreeSet<
     let mut returning = BTreeSet::new();
     let mut returned = BTreeSet::new();
     for (fid, parent) in &members {
-        for exit in verdicts.exits_of(&program.functions[fid].body) {
+        let body = &program.functions[fid].body;
+        if !verdicts.exits_of(body).is_empty() {
             returning.insert(*fid);
-            if matches!(
-                exit,
-                Expr::Pack {
-                    variant: Some(OPTION_NONE_TAG),
-                    ..
-                }
-            ) {
-                returned.insert(*parent);
-            }
+        }
+        if verdicts.leaves_without_abort(body) {
+            returned.insert(*parent);
         }
     }
     members.retain(|_, parent| !returned.contains(parent));

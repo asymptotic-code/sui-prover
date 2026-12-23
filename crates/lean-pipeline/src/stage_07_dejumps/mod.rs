@@ -336,7 +336,9 @@ pub fn run_with_payload_mode(
     // the `Return(Aborted)`s this pass's own loop splice injects, and before
     // `cont_inline` / `rethread_loop_self_calls` (3d / 3d.5), which flatten
     // and re-thread the `__la_*` extras it adds. See aborts_live_loop.rs.
-    aborts_live_loop::run_labeled_wrapper_loops(program, &aborts_map)?;
+    let unspliced =
+        &aborts_variant::abort_result_loop_bodies(program, &in_loop_afters) - &spliced_loops;
+    aborts_live_loop::run_labeled_wrapper_loops(program, &aborts_map, unspliced)?;
 
     // Phase 3b.5c: every labeled block and loop nest the folds above leave
     // value-typed and that can abort gets a verdict beside its value, and its
