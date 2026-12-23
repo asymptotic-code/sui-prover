@@ -4639,6 +4639,422 @@ fn generic_struct_map_key_from_lemma_package_stays_unrendered() {
     );
 }
 
+const ENTRY_AFTER_REMOVAL_SOURCE: &str = r#"module ledger::m;
+
+use sui::bag::Bag;
+use sui::table::Table;
+
+public enum Side has copy, drop { Front, Back }
+public struct Book has store {
+    rows: Table<u64, vector<u64>>,
+    grids: Table<u64, vector<vector<u64>>>,
+    notes: Bag,
+}
+
+fun set_head(v: &mut vector<u64>, n: u64) {
+    let head = &mut v[0];
+    *head = n;
+}
+
+public fun remove_then_write(b: &mut Book, k: u64, n: u64): u64 {
+    let v = b.rows.borrow_mut(k);
+    let gone = v.remove(0);
+    let head = &mut v[0];
+    *head = n;
+    gone
+}
+
+public fun swap_remove_then_call(b: &mut Book, k: u64, n: u64) {
+    let v = b.rows.borrow_mut(k);
+    v.swap_remove(0);
+    set_head(v, n);
+}
+
+public fun write_between_pops(b: &mut Book, k: u64, n: u64) {
+    let v = b.rows.borrow_mut(k);
+    v.pop_back();
+    let head = &mut v[0];
+    *head = n;
+    v.pop_back();
+}
+
+public fun inner_vector(b: &mut Book, k: u64, n: u64) {
+    let row = &mut b.grids.borrow_mut(k)[1];
+    row.remove(0);
+    let head = &mut row[0];
+    *head = n;
+}
+
+public fun bag_entry(b: &mut Book, k: u64, n: u64) {
+    let v: &mut vector<u64> = b.notes.borrow_mut(k);
+    v.remove(0);
+    set_head(v, n);
+}
+
+public fun branches(b: &mut Book, k: u64, front: bool, n: u64) {
+    let v = b.rows.borrow_mut(k);
+    if (front) { v.remove(0); } else { set_head(v, 0); v.pop_back(); };
+    let last = v.length() - 1;
+    let tail = &mut v[last];
+    *tail = n;
+}
+
+public fun match_arms(b: &mut Book, k: u64, side: Side, n: u64) {
+    let v = b.rows.borrow_mut(k);
+    match (side) {
+        Side::Front => { v.remove(0); },
+        Side::Back => { v.pop_back(); },
+    };
+    set_head(v, n);
+}
+
+/// Take `amount` off the front, splitting the entry it runs out in.
+public fun take(b: &mut Book, k: u64, amount: u64): u64 {
+    let v = b.rows.borrow_mut(k);
+    let mut left = amount;
+    while (left > 0 && v.length() > 0) {
+        let head = &mut v[0];
+        if (*head <= left) {
+            left = left - *head;
+            v.remove(0);
+        } else {
+            *head = *head - left;
+            left = 0;
+        };
+    };
+    left
+}
+
+#[spec(prove, target = ledger::m::remove_then_write, ignore_abort)]
+fun remove_then_write_spec(b: &mut Book, k: u64, n: u64): u64 { remove_then_write(b, k, n) }
+
+#[spec(prove, target = ledger::m::swap_remove_then_call, ignore_abort)]
+fun swap_remove_then_call_spec(b: &mut Book, k: u64, n: u64) { swap_remove_then_call(b, k, n) }
+
+#[spec(prove, target = ledger::m::write_between_pops, ignore_abort)]
+fun write_between_pops_spec(b: &mut Book, k: u64, n: u64) { write_between_pops(b, k, n) }
+
+#[spec(prove, target = ledger::m::inner_vector, ignore_abort)]
+fun inner_vector_spec(b: &mut Book, k: u64, n: u64) { inner_vector(b, k, n) }
+
+#[spec(prove, target = ledger::m::bag_entry, ignore_abort)]
+fun bag_entry_spec(b: &mut Book, k: u64, n: u64) { bag_entry(b, k, n) }
+
+#[spec(prove, target = ledger::m::branches, ignore_abort)]
+fun branches_spec(b: &mut Book, k: u64, front: bool, n: u64) { branches(b, k, front, n) }
+
+#[spec(prove, target = ledger::m::match_arms, ignore_abort)]
+fun match_arms_spec(b: &mut Book, k: u64, side: Side, n: u64) { match_arms(b, k, side, n) }
+
+#[spec(prove, target = ledger::m::take, ignore_abort)]
+fun take_spec(b: &mut Book, k: u64, amount: u64): u64 { take(b, k, amount) }
+"#;
+
+const ENTRY_AFTER_REMOVAL_EVAL: &str = r#"import ledger.M
+
+open ledger.M
+
+abbrev N := BoundedNat (2^64)
+
+def entry (T : Type) [Inhabited T] (v : T) : Table.Table N T :=
+  { (default : Table.Table N T) with dynamic_fields := [(3, default), (7, v)] }
+
+def book : Mutation Book := Prover.Mutation.Mutation.ofParam 0
+  { rows := entry (List N) [10, 20, 30]
+    grids := entry (List (List N)) [[1], [2, 3, 4]]
+    notes := Bag.add N (List N) default 7 [10, 20, 30] }
+
+def row (b : Mutation Book) : List N := Table.borrow N (List N) b.val.rows 7
+
+#guard row book = [10, 20, 30]
+#guard (remove_then_write book 7 5).1 = 10
+#guard row (remove_then_write book 7 5).2 = [5, 30]
+#guard row (swap_remove_then_call book 7 5) = [5, 20]
+#guard row (write_between_pops book 7 5) = [5]
+#guard Table.borrow N (List (List N)) (inner_vector book 7 5).val.grids 7 = [[1], [5, 4]]
+#guard Bag.borrow N (List N) (bag_entry book 7 5).val.notes 7 = [5, 30]
+#guard row (branches book 7 true 5) = [20, 5]
+#guard row (branches book 7 false 5) = [0, 5]
+#guard row (match_arms book 7 .Front 5) = [5, 30]
+#guard row (match_arms book 7 .Back 5) = [5, 20]
+#guard row (take book 7 15).2 = [15, 30]
+#guard row (take book 7 30).2 = [30]
+#guard (take book 7 70).1 = 10
+#guard row (take book 7 70).2 = []
+"#;
+
+/// Regression: a `&mut` into a container entry, passed to a native (`remove`)
+/// and then written through again. The native hands back the bare new value, and
+/// the next use wrapped it as a new root (`Mutation.ofLocal`) with no borrow
+/// path. The writeback into the container reads its key from that path, so it
+/// returned the container unchanged: `remove_then_write` left `[10, 20, 30]`
+/// where Move leaves `[5, 30]`, and dropped the removal along with the write.
+#[test]
+fn container_entry_writes_after_a_removal_reach_the_container() {
+    generate_and_evaluate(
+        "ledger",
+        "m",
+        ENTRY_AFTER_REMOVAL_SOURCE,
+        "ledger.M",
+        ENTRY_AFTER_REMOVAL_EVAL,
+    );
+}
+
+const ENTRY_AFTER_UNIT_CALL_SOURCE: &str = r#"module ledger::m;
+
+use sui::object_table::ObjectTable;
+use sui::table::Table;
+use sui::vec_set::VecSet;
+
+public struct Entry has key, store { id: UID, n: u64 }
+public struct Book has store {
+    rows: Table<u64, vector<u64>>,
+    sets: Table<u64, VecSet<u64>>,
+    counts: Table<u64, Table<u64, u64>>,
+    entries: Table<u64, ObjectTable<u64, Entry>>,
+}
+
+fun insert_twice(s: &mut VecSet<u64>, n: u64) {
+    s.insert(n);
+    s.insert(n + 1);
+}
+
+public fun push_back_then_write(b: &mut Book, k: u64, n: u64) {
+    let v = b.rows.borrow_mut(k);
+    v.push_back(n);
+    let head = &mut v[0];
+    *head = n;
+}
+
+public fun reorder_then_write(b: &mut Book, k: u64, n: u64) {
+    let v = b.rows.borrow_mut(k);
+    v.append(vector[n]);
+    v.insert(n, 0);
+    v.reverse();
+    v.swap(0, 1);
+    let head = &mut v[0];
+    *head = 0;
+}
+
+public fun merge(b: &mut Book, k: u64, n: u64) {
+    let v = b.rows.borrow_mut(k);
+    v.push_back(n);
+    if (v.length() > 3) {
+        let gone = v.remove(0);
+        let head = &mut v[0];
+        *head = *head + gone;
+    };
+}
+
+public fun set_entry(b: &mut Book, k: u64, n: u64) {
+    let s = b.sets.borrow_mut(k);
+    s.remove(&1);
+    insert_twice(s, n);
+}
+
+public fun table_entry(b: &mut Book, k: u64, n: u64) {
+    let t = b.counts.borrow_mut(k);
+    t.add(3, 0);
+    let count = t.borrow_mut(2);
+    *count = n;
+}
+
+public fun object_table_entry(b: &mut Book, k: u64, e: Entry, n: u64) {
+    let t = b.entries.borrow_mut(k);
+    t.add(3, e);
+    let entry = t.borrow_mut(3);
+    entry.n = n;
+}
+
+#[spec(prove, target = ledger::m::push_back_then_write, ignore_abort)]
+fun push_back_then_write_spec(b: &mut Book, k: u64, n: u64) { push_back_then_write(b, k, n) }
+
+#[spec(prove, target = ledger::m::reorder_then_write, ignore_abort)]
+fun reorder_then_write_spec(b: &mut Book, k: u64, n: u64) { reorder_then_write(b, k, n) }
+
+#[spec(prove, target = ledger::m::merge, ignore_abort)]
+fun merge_spec(b: &mut Book, k: u64, n: u64) { merge(b, k, n) }
+
+#[spec(prove, target = ledger::m::set_entry, ignore_abort)]
+fun set_entry_spec(b: &mut Book, k: u64, n: u64) { set_entry(b, k, n) }
+
+#[spec(prove, target = ledger::m::table_entry, ignore_abort)]
+fun table_entry_spec(b: &mut Book, k: u64, n: u64) { table_entry(b, k, n) }
+
+#[spec(prove, target = ledger::m::object_table_entry, ignore_abort)]
+fun object_table_entry_spec(
+    b: &mut Book,
+    k: u64,
+    e: Entry,
+    n: u64,
+) { object_table_entry(b, k, e, n) }
+"#;
+
+const ENTRY_AFTER_UNIT_CALL_EVAL: &str = r#"import ledger.M
+
+open ledger.M
+
+abbrev N := BoundedNat (2^64)
+
+def entry (T : Type) [Inhabited T] (v : T) : Table.Table N T :=
+  { (default : Table.Table N T) with dynamic_fields := [(3, default), (7, v)] }
+
+def book : Mutation Book := Prover.Mutation.Mutation.ofParam 0
+  { rows := entry (List N) [10, 20, 30]
+    sets := entry (Vec_set.VecSet N) { contents := [1, 2] }
+    counts := entry (Table.Table N N) { (default : Table.Table N N) with dynamic_fields := [(1, 11), (2, 22)] }
+    entries := entry (Object_table.ObjectTable N Entry) default }
+
+def row (b : Mutation Book) : List N := Table.borrow N (List N) b.val.rows 7
+
+#guard row (push_back_then_write book 7 5) = [5, 20, 30, 5]
+#guard row (reorder_then_write book 7 5) = [0, 5, 20, 10, 5]
+#guard row (merge book 7 5) = [30, 30, 5]
+#guard (Table.borrow N (Vec_set.VecSet N) (set_entry book 7 5).val.sets 7).contents = [2, 5, 6]
+#guard (Table.borrow N (Table.Table N N) (table_entry book 7 5).val.counts 7).dynamic_fields
+  = [(1, 11), (2, 5), (3, 0)]
+#guard (Object_table.borrow N Entry
+  (Table.borrow N (Object_table.ObjectTable N Entry)
+    (object_table_entry book 7 default 5).val.entries 7) 3).n = 5
+"#;
+
+/// The same for natives that return nothing in Move (`push_back`, `insert`).
+/// Borrowing from what they hand back did not even generate: stage 7 panicked on
+/// "Borrow VecIndex of non-vector type Tuple([MutableRef ..])".
+#[test]
+fn container_entry_writes_after_a_unit_call_reach_the_container() {
+    generate_and_evaluate(
+        "ledger",
+        "m",
+        ENTRY_AFTER_UNIT_CALL_SOURCE,
+        "ledger.M",
+        ENTRY_AFTER_UNIT_CALL_EVAL,
+    );
+}
+
+const ENTRY_RENDER_SOURCE: &str = r#"module ledger::m;
+
+use sui::table::Table;
+
+public fun write_only(t: &mut Table<u64, vector<u64>>, k: u64, n: u64) {
+    let v = t.borrow_mut(k);
+    let head = &mut v[0];
+    *head = n;
+}
+
+public fun remove_only(t: &mut Table<u64, vector<u64>>, k: u64): u64 {
+    t.borrow_mut(k).remove(0)
+}
+
+public fun local_only(n: u64): vector<u64> {
+    let mut v = vector[n, n];
+    v.push_back(n);
+    set_head(&mut v, 0);
+    v
+}
+
+fun set_head(v: &mut vector<u64>, n: u64) {
+    let head = &mut v[0];
+    *head = n;
+}
+
+/// Which table `v` was borrowed from is only known when it runs.
+public fun either(
+    t: &mut Table<u64, vector<u64>>,
+    u: &mut Table<u64, vector<u64>>,
+    k: u64,
+    first: bool,
+    n: u64,
+) {
+    let v = if (first) {
+        let v = t.borrow_mut(k);
+        v.remove(0);
+        v
+    } else {
+        let v = u.borrow_mut(k);
+        v.pop_back();
+        v
+    };
+    set_head(v, n);
+}
+
+#[spec(prove, target = ledger::m::write_only, ignore_abort)]
+fun write_only_spec(t: &mut Table<u64, vector<u64>>, k: u64, n: u64) { write_only(t, k, n) }
+
+#[spec(prove, target = ledger::m::remove_only, ignore_abort)]
+fun remove_only_spec(t: &mut Table<u64, vector<u64>>, k: u64): u64 { remove_only(t, k) }
+
+#[spec(prove, target = ledger::m::local_only, ignore_abort)]
+fun local_only_spec(n: u64): vector<u64> { local_only(n) }
+
+#[spec(prove, target = ledger::m::either, ignore_abort)]
+fun either_spec(
+    t: &mut Table<u64, vector<u64>>,
+    u: &mut Table<u64, vector<u64>>,
+    k: u64,
+    first: bool,
+    n: u64,
+) { either(t, u, k, first, n) }
+"#;
+
+/// What the render gave for these before the tests above were fixed, to the
+/// character: a native's result that goes straight back into its container, a
+/// write with no native before it, and a local, which has no borrow path.
+const ENTRY_RENDER_UNCHANGED: [&str; 3] = [
+    r#"def write_only (t : (Mutation ((_root_.Table.Table (BoundedNat (2^64)) (List (BoundedNat (2^64))))))) (k : BoundedNat (2^64)) (n : BoundedNat (2^64)) : (Mutation ((_root_.Table.Table (BoundedNat (2^64)) (List (BoundedNat (2^64)))))) :=
+  let t_t4_0 := (@Prover.Mutation.Mutation.borrowMapKey AnyKey _ (List (BoundedNat (2^64))) t (AnyKey.k_u64 k) (fun p k => match k with | AnyKey.k_u64 k_v => _root_.Table.borrow _ _ p k_v | _ => default))
+  let t_t6_0 := (@Prover.Mutation.Mutation.borrowVecIndex AnyKey _ t_t4_0 ((0 : BoundedNat (2^64))).val _)
+  let t_t6_1 := (@Prover.Mutation.Mutation.set AnyKey _ t_t6_0 n)
+  let t_t4_1 := (@Prover.Mutation.Mutation.set AnyKey _ t_t4_0 ((List.set (t_t4_0.val) ((0 : BoundedNat (2^64))).val (t_t6_1.val))))
+  let t_t0_1 := (@Prover.Mutation.Mutation.set AnyKey _ t ((_root_.Table.set (BoundedNat (2^64)) (List (BoundedNat (2^64))) (t.val) k (t_t4_1.val))))
+  (t_t0_1)"#,
+    r#"def remove_only (t : (Mutation ((_root_.Table.Table (BoundedNat (2^64)) (List (BoundedNat (2^64))))))) (k : BoundedNat (2^64)) : (BoundedNat (2^64) × (Mutation ((_root_.Table.Table (BoundedNat (2^64)) (List (BoundedNat (2^64))))))) :=
+  let t_t2_0 := (@Prover.Mutation.Mutation.borrowMapKey AnyKey _ (List (BoundedNat (2^64))) t (AnyKey.k_u64 k) (fun p k => match k with | AnyKey.k_u64 k_v => _root_.Table.borrow _ _ p k_v | _ => default))
+  let (t_t4_0, t_t2_1) := (_root_.MoveVector.remove (BoundedNat (2^64)) t_t2_0.val (0 : BoundedNat (2^64)))
+  let t_t0_1 := (@Prover.Mutation.Mutation.set AnyKey _ t (@Prover.Mutation.Mutation.writeBackMapKeyLast AnyKey _ _ (fun p k v => match k with | AnyKey.k_u64 k_v => _root_.Table.set _ _ p k_v v | _ => p) t (@Prover.Mutation.Mutation.set AnyKey _ t_t2_0 t_t2_1)).val)
+  (t_t4_0, t_t0_1)"#,
+    r#"def local_only (n : BoundedNat (2^64)) : (List (BoundedNat (2^64))) :=
+  let t_t2_0 := (_root_.MoveVector.empty (BoundedNat (2^64)))
+  let t_t3_0 := (@Prover.Mutation.Mutation.ofLocal AnyKey _ 181071710 t_t2_0)
+  let t_t3_1 := (_root_.MoveVector.push_back (BoundedNat (2^64)) t_t3_0.val n)
+  let t_t3_2 := (_root_.MoveVector.push_back (BoundedNat (2^64)) t_t3_1 n)
+  let t_t2_1 := (t_t3_2)
+  let t_t4_0 := (@Prover.Mutation.Mutation.ofLocal AnyKey _ 181071711 t_t2_1)
+  let t_t4_1 := (_root_.MoveVector.push_back (BoundedNat (2^64)) t_t4_0.val n)
+  let t_t1_1 := (t_t4_1)
+  let t_t5_0 := (@Prover.Mutation.Mutation.ofLocal AnyKey _ 181070622 t_t1_1)
+  let t_t5_1 := (ledger.M.set_head t_t5_0 (0 : BoundedNat (2^64)))
+  (t_t5_1.val)"#,
+];
+
+/// A value that may be the new state of either of two borrows is refused rather
+/// than written back to neither, and the shapes that were right do not change.
+#[test]
+fn container_entry_of_an_unknown_container_is_refused() {
+    let _cwd = lock_process_cwd();
+    let temp = TempDir::new().expect("tempdir");
+    let (out, generated) = generate_one_module_package(&temp, "ledger", "m", ENTRY_RENDER_SOURCE);
+    generated.expect("generate");
+    let module = std::fs::read_to_string(out.join("ledger/M.lean")).expect("read ledger/M.lean");
+    let either = module
+        .split_once("\ndef either ")
+        .expect("either")
+        .1
+        .split_once("\n\n")
+        .expect("end of either")
+        .0;
+    assert!(
+        either.contains("sorry  -- render fallback") && either.contains("borrow path is not known"),
+        "a write to one of two containers must not be rendered as a write to neither:\n{either}"
+    );
+    for expected in ENTRY_RENDER_UNCHANGED {
+        assert!(
+            module.contains(&format!("\n{expected}\n")),
+            "expected, unchanged:\n{expected}\ngot:\n{module}"
+        );
+    }
+}
+
 /// hashi `withdraw::*` / `cert_submission::*` shape: 32 bytes drawn from a new
 /// generator, and a contract on `random::generate_bytes` itself that reads the
 /// generator through the framework's test-only accessors.

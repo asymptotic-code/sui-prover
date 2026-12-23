@@ -2054,15 +2054,9 @@ pub fn render_function<W: Write>(
         &borrow_mut_origins,
         &mut borrow_mut_derivatives,
     );
-    // Pre-pass: map value-form `&mut`-param mutating-native rebinds
-    // (`let $t = table::add($t, ..)`) back to the borrowed Mutation
-    // var they replace, regardless of whether that var is a
-    // recognized container borrow source. Consumed only by the
-    // `Expr::IsParent` child renderer to preserve the borrow path
-    // via `Mutation.set` (otherwise `ofLocal` resets it and the
-    // conditional writeback is silently dropped). See
-    // `collect_mutref_rebind_sources`.
-    let mut mutref_rebind_source: BTreeMap<crate::ir::VarId, crate::ir::VarId> = BTreeMap::new();
+    // Pre-pass: map the bare new value a native returns for a `&mut` back to
+    // the `Mutation` it replaces.
+    let mut mutref_rebind_source = BTreeMap::new();
     super::expr::collect_mutref_rebind_sources(program, &func.body, &mut mutref_rebind_source);
     // Pre-pass: find let-bound `BorrowLoc(x)` temps whose every use
     // is `ReadRef(Var(v))`. The renderer drops the wrap and emits

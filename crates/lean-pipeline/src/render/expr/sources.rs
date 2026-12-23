@@ -3,7 +3,7 @@
 
 use super::{BorrowMutOrigin, RuntimeBorrowSource};
 use crate::ir::visit::Visitor;
-use crate::ir::{Block, BlockTail, Const, Expr, Program, Stmt, VarId};
+use crate::ir::{Block, BlockTail, BorrowNode, Const, Expr, FunId, Program, Stmt, Type, VarId};
 use ethnum::U256;
 use std::collections::BTreeMap;
 
@@ -622,165 +622,77 @@ pub(in crate::render) fn collect_user_borrow_carriers(
     w.visit_block(block);
 }
 
-/// Classifies a Sui-framework mutating native by where the
-/// post-mutation container value lands in the let-destructuring of
-/// its result. Returned indices are 0-based positions in the
-/// `Stmt::Let { pattern }` slice.
-///
-/// * `Single0` — the call returns just the new container; bound by
-///   a 1-slot let `let new_bag := Bag.add ...`.
-/// * `TupleSlot(n)` — the call returns a tuple whose `n`-th slot
-///   is the new container. E.g. `Bag.remove` returns `(V, Bag)`,
-///   so the new bag is slot 1 in
-///   `let (removed_val, new_bag) := Bag.remove ...`.
-///
-/// Used by `collect_borrow_mut_derivatives` to record the right
-/// derived variable as a derivative of the borrow source.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::render) enum MutatingNativeReturnShape {
-    Single0,
-    TupleSlot(usize),
+fn mut_inner(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::MutableRef { inner, .. } => Some(inner),
+        _ => None,
+    }
 }
 
-pub(in crate::render) fn mutating_native_return_shape(
-    program: &Program,
-    fid: crate::ir::FunId,
-) -> Option<MutatingNativeReturnShape> {
-    use MutatingNativeReturnShape::*;
-    // Native mutating container ops (bag / table / dynamic_field / ...).
-    if let Some(decl) = program.natives.decls.get(&fid) {
-        if let Some(m) = program.modules.get(&decl.module) {
-            if m.package_name == "Sui" {
-                match (m.name.as_str(), decl.name.as_str()) {
-                    // 1-slot: native returns the new container directly.
-                    ("bag", "add") => return Some(Single0),
-                    ("object_bag", "add") => return Some(Single0),
-                    ("table", "add") => return Some(Single0),
-                    ("vec_map", "insert") => return Some(Single0),
-                    // `vec_set::{insert,remove}(self: &mut VecSet, k): ()`
-                    // lower to `Vec_set.{insert,remove}(self, k): VecSet`
-                    // (Single0). Recognising them threads
-                    // `borrow_mut_derivatives` from the new VecSet back
-                    // to the originating `borrow_mut` source, so a
-                    // `vec_set::insert(table::borrow_mut(&mut t, k), x)`
-                    // writeback recovers the (non-concrete) container key
-                    // and emits `Table.set` instead of the identity no-op
-                    // (cetus-clmm factory `add_allowed_pair_config`'s
-                    // `allowed_pair_config: Table<TypeName, VecSet<u32>>`).
-                    ("vec_set", "insert") => return Some(Single0),
-                    ("vec_set", "remove") => return Some(Single0),
-                    ("dynamic_field", "add") => return Some(Single0),
-                    ("dynamic_object_field", "add") => return Some(Single0),
-                    // 2-slot: native returns `(removed_value, new_container)`.
-                    // The new container is at slot 1.
-                    ("bag", "remove") => return Some(TupleSlot(1)),
-                    ("object_bag", "remove") => return Some(TupleSlot(1)),
-                    ("table", "remove") => return Some(TupleSlot(1)),
-                    // `vec_map::remove(&mut self, &K): (K, V)` returns a
-                    // PAIR, so the augmented `&mut self` VecMap lands at
-                    // slot 2 (after K, V) -- not slot 1 like the
-                    // single-value `remove`s above. Recording the
-                    // derivative at slot 1 (the V) instead of the VecMap
-                    // means a subsequent writeback can't recover the
-                    // borrow path and silently drops the mutation
-                    // (current-lending referral `claim_rebates`'s
-                    // `user_rebates.remove(&coin_type)`).
-                    ("vec_map", "remove") => return Some(TupleSlot(2)),
-                    ("dynamic_field", "remove") => return Some(TupleSlot(1)),
-                    ("dynamic_object_field", "remove") => return Some(TupleSlot(1)),
-                    _ => {}
-                }
-            } else if m.package_name == "MoveStdlib" && m.name == "vector" {
-                // `std::vector` mutating ops lower to value-form rebinds
-                // returning the new list (Stage 3 augments the `&mut self`
-                // return). Recording the derivative threads
-                // `borrow_mut_derivatives` from the new list back to the
-                // originating `borrow_mut` / `returning_mut_ref` source, so a
-                // writeback whose child is e.g.
-                // `vector::push_back(table::borrow_mut(&mut t, k).val, x)`
-                // recovers the container key and emits `Table.set` instead of
-                // re-wrapping via a fresh `ofLocal` -- whose empty path makes
-                // writeBackMapKeyAuto silently drop the write via `| _ => p`
-                // (securitize `record_investor_issuance`'s
-                // `investor_issuances: Table<String, vector<Issuance>>`).
-                match decl.name.as_str() {
-                    // 1-slot: native returns the new list directly.
-                    "push_back" => return Some(Single0),
-                    "swap" => return Some(Single0),
-                    "reverse" => return Some(Single0),
-                    "append" => return Some(Single0),
-                    "insert" => return Some(Single0),
-                    // 2-slot: native returns `(removed_value, new_list)`.
-                    "pop_back" => return Some(TupleSlot(1)),
-                    "remove" => return Some(TupleSlot(1)),
-                    "swap_remove" => return Some(TupleSlot(1)),
-                    _ => {}
-                }
-            }
-        }
-    }
-    // Translated Sui value-type functions that thread a borrowed-mut
-    // `self` through and return the augmented `Mutation` in a tuple
-    // slot. These are Move-defined (not natives), so they don't appear
-    // in `program.natives.decls`, but a writeback whose child is their
-    // result still needs to recover the container key from the
-    // borrowed-mut source (e.g. cetus-clmm `rewarder::deposit_reward`:
-    // `balance::join(self: &mut Balance, b): u64` lowers to Lean
-    // `(u64, Mutation Balance)`; without threading the derivative back
-    // to the originating `bag::borrow_mut`, the writeback degrades to
-    // the identity `(fun m _ _ => m)` and the joined balance is
-    // silently dropped -> `balance_of` reads 0 -> spurious abort).
-    if let Some(f) = program.functions.get(&fid) {
-        if let Some(m) = program.modules.get(&f.module) {
-            if m.package_name == "Sui" {
-                match (m.name.as_str(), f.name.as_str()) {
-                    // `balance::join(&mut self, b): u64` -> `(u64, Mutation Balance)`.
-                    ("balance", "join") => return Some(TupleSlot(1)),
-                    _ => {}
-                }
-            }
-        }
-    }
-    // General user-defined mutation pass-through. Any function whose
-    // first parameter is a `Mutation X` (MutableRef) and whose return
-    // threads a `Mutation X` of the SAME inner type back is the
-    // standard Move `&mut self`-threading shape: the prover IR lowers
-    // `fun f(self: &mut X, ..) -> &mut X` to `f(Mutation X, ..) ->
-    // Mutation X` (Single0) and tuple-returning threaders to a
-    // `(.., Mutation X, ..)` slot. User wrappers around a borrowed
-    // map/struct mutation -- e.g. x_oracle
-    // `update_price_feed(&mut PriceFeed, ..) -> &mut PriceFeed` invoked
-    // on a `Table<TypeName, PriceFeed>` borrow_mut -- need the same
-    // derivative threading the Sui-native allowlist above provides, or
-    // the writeback whose child is their result can't recover the
-    // originating `borrow_mut` container key and degrades to the
-    // identity `(fun m _ _ => m)` (the mutation is silently dropped).
-    // Compare INNER types only: a MutableRef's `root` differs between
-    // the borrowed parameter and the returned self-reference.
-    if let Some(f) = program.functions.get(&fid) {
-        let first_inner = f.signature.params.first().and_then(|p| match &p.ty {
-            crate::ir::Type::MutableRef { inner, .. } => Some((**inner).clone()),
+/// `(slot, inner type)` of every `&mut` in a return type.
+fn returned_mut_refs(return_type: &Type) -> Vec<(usize, &Type)> {
+    let slots = match return_type {
+        Type::Tuple(slots) => slots.as_slice(),
+        ty => std::slice::from_ref(ty),
+    };
+    let refs = slots.iter().enumerate();
+    refs.filter_map(|(slot, ty)| Some((slot, mut_inner(ty)?)))
+        .collect()
+}
+
+/// Where a call hands back the new state of its `&mut` arguments, as
+/// `(argument, result slot)`. Stage 3 (`augment_return_type`) appends one slot
+/// per `&mut` parameter, in order, to what the callee returns itself:
+/// `remove(v: &mut vector<T>, i): T` becomes `(T, &mut vector<T>)`.
+fn threaded_mut_slots(program: &Program, fid: FunId) -> Vec<(usize, usize)> {
+    let Some(callee) = program.lookup_callee(fid) else {
+        return Vec::new();
+    };
+    let signature = callee.signature();
+    let args = signature.params.iter().enumerate();
+    let args: Vec<_> = args
+        .filter_map(|(arg, p)| Some((arg, mut_inner(&p.ty)?)))
+        .collect();
+    let slots = returned_mut_refs(&signature.return_type);
+    let Some(own_results) = slots.len().checked_sub(args.len()) else {
+        return Vec::new();
+    };
+    args.into_iter()
+        .zip(&slots[own_results..])
+        .filter(|((_, arg_ty), (_, slot_ty))| arg_ty == slot_ty)
+        .map(|((arg, _), (slot, _))| (arg, *slot))
+        .collect()
+}
+
+/// Which result slot of a call is the container passed as which argument.
+///
+/// For a translated function that is the first `&mut` of its first parameter's
+/// type, which also covers a receiver it returns itself: `update_price(self:
+/// &mut Feed, ..): &mut Feed` on a `Table<_, Feed>` entry. Inner types are
+/// compared only: `root` differs between the parameter and the result.
+fn threaded_container_slots(program: &Program, fid: FunId) -> Vec<(usize, usize)> {
+    let Some(f) = program.functions.get(&fid) else {
+        return threaded_mut_slots(program, fid);
+    };
+    let receiver = f.signature.params.first().and_then(|p| mut_inner(&p.ty));
+    returned_mut_refs(&f.signature.return_type)
+        .into_iter()
+        .find(|(_, inner)| receiver == Some(*inner))
+        .map(|(slot, _)| (0, slot))
+        .into_iter()
+        .collect()
+}
+
+/// The variable of a call argument or block-tail slot: `v` or `v.val`.
+pub(in crate::render) fn plain_var(e: &Expr) -> Option<&VarId> {
+    match e {
+        Expr::Var(v) => Some(v),
+        Expr::ReadRef(inner) => match &**inner {
+            Expr::Var(v) => Some(v),
             _ => None,
-        });
-        if let Some(first_inner) = first_inner {
-            match &f.signature.return_type {
-                crate::ir::Type::MutableRef { inner, .. } if **inner == first_inner => {
-                    return Some(Single0);
-                }
-                crate::ir::Type::Tuple(elems) => {
-                    for (n, e) in elems.iter().enumerate() {
-                        if let crate::ir::Type::MutableRef { inner, .. } = e {
-                            if **inner == first_inner {
-                                return Some(TupleSlot(n));
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
+        },
+        _ => None,
     }
-    None
 }
 
 /// Trace `e` back to a source borrowed-mut variable, walking through
@@ -797,20 +709,7 @@ pub(in crate::render) fn trace_to_borrow_mut_source(
     borrow_mut_origins: &BTreeMap<VarId, BorrowMutOrigin>,
     derivatives: &BTreeMap<VarId, VarId>,
 ) -> Option<VarId> {
-    // Strip a `.val` projection if present (`ReadRef(Var(v))`) -- the
-    // typical shape stage 3 produces for accessing a Mutation's
-    // underlying value at a native call site.
-    let v = match e {
-        Expr::ReadRef(inner) => {
-            if let Expr::Var(v) = &**inner {
-                v.clone()
-            } else {
-                return None;
-            }
-        }
-        Expr::Var(v) => v.clone(),
-        _ => return None,
-    };
+    let v = plain_var(e)?.clone();
     // Direct match: `v` is itself a borrowed-mut source.
     if borrow_sources.contains_key(&v) || borrow_mut_origins.contains_key(&v) {
         return Some(v);
@@ -832,7 +731,7 @@ pub(in crate::render) fn trace_to_borrow_mut_source(
 /// `Mutation.ofLocal AnyKey ...` (empty path), the writeback can't
 /// find the key, and the parent struct is silently left unchanged.
 ///
-/// Allowlist-gated -- see `mutating_native_return_shape`.
+/// Which slot is which argument: see `threaded_container_slots`.
 /// Transitive: `let t1 := Bag.add src.val k v; let t2 := Bag.add t1 k2 v2`
 /// records both `t1 -> src` and `t2 -> src`.
 pub(in crate::render) fn collect_borrow_mut_derivatives(
@@ -852,25 +751,17 @@ pub(in crate::render) fn collect_borrow_mut_derivatives(
         fn visit_stmt(&mut self, s: &Stmt) {
             if let Stmt::Let { pattern, value } = s {
                 if let Expr::Call { fun, args, .. } = value {
-                    if let Some(shape) = mutating_native_return_shape(self.program, *fun) {
-                        if let Some(first_arg) = args.first() {
-                            if let Some(src) = trace_to_borrow_mut_source(
-                                first_arg,
+                    for (arg, slot) in threaded_container_slots(self.program, *fun) {
+                        let src = args.get(arg).and_then(|arg| {
+                            trace_to_borrow_mut_source(
+                                arg,
                                 self.borrow_sources,
                                 self.borrow_mut_origins,
                                 self.out,
-                            ) {
-                                // Locate the derived variable in the
-                                // destructuring pattern according to the
-                                // native's return shape.
-                                let derived_slot = match shape {
-                                    MutatingNativeReturnShape::Single0 => 0,
-                                    MutatingNativeReturnShape::TupleSlot(n) => n,
-                                };
-                                if let Some(Some(derived)) = pattern.get(derived_slot) {
-                                    self.out.insert(derived.clone(), src);
-                                }
-                            }
+                            )
+                        });
+                        if let (Some(src), Some(Some(derived))) = (src, pattern.get(slot)) {
+                            self.out.insert(derived.clone(), src);
                         }
                     }
                 }
@@ -895,108 +786,199 @@ pub(in crate::render) fn collect_borrow_mut_derivatives(
     w.visit_block(block);
 }
 
-/// Walk a function body and record, for each `Stmt::Let { pattern,
-/// value: Call(<mutating_native>, [<src>, ...]) }`, the mapping
-/// `derived_slot_var -> src_var` -- where `src` is the (Mutation-
-/// typed) first argument that the native writes back.
+/// The `Mutation` that the value `e` is the new state of, given the variables
+/// already traced: `v.val`, or what a native returned for a `&mut` argument.
 ///
-/// This is a strictly-broader sibling of
-/// `collect_borrow_mut_derivatives`: it does NOT require `src` to be
-/// a recognized container borrow source. The only consumer is the
-/// `Expr::IsParent` child renderer, which uses it to thread the
-/// borrow path of a value-form mutating-native rebind result back
-/// through `Mutation.set src derived` (preserving loc + path) rather
-/// than `Mutation.ofLocal` (which resets both and makes `isParent`
-/// always false, silently dropping a conditional writeback).
+/// `None` when `e` is a value of its own, `Some(None)` when it comes from a
+/// `&mut` that has no name to recover.
+pub(in crate::render) fn mutref_rebind_origin(
+    program: &Program,
+    e: &Expr,
+    sources: &BTreeMap<VarId, Option<VarId>>,
+) -> Option<Option<VarId>> {
+    if let Some(v) = plain_var(e) {
+        return Some(sources.get(v).cloned().unwrap_or_else(|| Some(v.clone())));
+    }
+    match e {
+        Expr::ReadRef(_) => Some(None),
+        Expr::Call { fun, args, .. } if program.natives.decls.contains_key(fun) => {
+            match threaded_mut_slots(program, *fun).as_slice() {
+                [(arg, 0)] => mutref_rebind_origin(program, args.get(*arg)?, sources),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Record, for each variable holding the bare new value of a `&mut`, the
+/// `Mutation` it replaces: `let (x, v1) = remove(v0.val, 0)` records
+/// `v1 -> v0`, transitively (`v2 = push_back(v1, ..)` is `v2 -> v0`).
+/// `render_in_form` puts the value back on that `Mutation`, which keeps the
+/// borrow path a later writeback reads its key or index from.
 ///
-/// Concrete case: `liquidity_miner::support_coin` does
-/// `let $t7 = table::add($t7, ..)` where `$t7` came from
-/// `get_reward_table_mut(self, reward_type) -> &mut Table` (a
-/// CONDITIONAL `&mut self.deposit` / `&mut self.borrow`). The
-/// subsequent `is_parent(ref(self), .deposit, $t7)` must see `$t7`'s
-/// `[.structField .deposit]` path to dispatch the right writeback.
+/// Broader than `collect_borrow_mut_derivatives`: `src` need not be a
+/// recognized container borrow (`get_table_mut(self)` returning `&mut Table`
+/// is enough), and a variable an `If` / `Match` joins is recorded when every
+/// arm leaves the same `&mut` in it:
 ///
-/// Transitive: `let t1 = table::add(src, ..); let t2 = table::add(t1, ..)`
-/// records both `t1 -> src` and `t2 -> src` (chases to the root).
+/// ```move
+/// if (c) { v.remove(0); } else { v[0] = x; v.pop_back(); }
+/// ```
+///
+/// `None` marks a bare value whose `&mut` is not known: every arm leaves one,
+/// of different borrows. Rendering it as a `Mutation` would drop the write, so
+/// `render_in_form` refuses.
 pub(in crate::render) fn collect_mutref_rebind_sources(
     program: &Program,
     block: &Block,
-    out: &mut BTreeMap<VarId, VarId>,
+    out: &mut BTreeMap<VarId, Option<VarId>>,
 ) {
+    /// How a `Mutation` became the next version of another, on the same path.
+    #[derive(Clone, Copy, PartialEq)]
+    enum By {
+        /// A translated function handed its argument back.
+        Call,
+        /// `write_back(ref(p) ..)`, `write_ref(p, ..)`.
+        Write,
+    }
     struct W<'a> {
         program: &'a Program,
-        out: &'a mut BTreeMap<VarId, VarId>,
+        out: &'a mut BTreeMap<VarId, Option<VarId>>,
+        previous: BTreeMap<VarId, (VarId, By)>,
+    }
+    impl W<'_> {
+        fn root(&self, v: &VarId) -> Option<VarId> {
+            self.out.get(v).cloned().unwrap_or_else(|| Some(v.clone()))
+        }
+
+        /// The oldest version of `v`, through calls and, if asked, writes.
+        fn first_version(&self, v: &VarId, through_writes: bool) -> Option<VarId> {
+            let mut v = self.root(v)?;
+            for _ in 0..=self.previous.len() {
+                match self.previous.get(&v) {
+                    Some((previous, by)) if through_writes || *by == By::Call => {
+                        v = self.root(previous)?
+                    }
+                    _ => return Some(v),
+                }
+            }
+            None
+        }
+
+        fn join(&mut self, pattern: &[Option<VarId>], arms: Vec<&Block>) {
+            let arms: Vec<_> = arms
+                .into_iter()
+                .filter(|arm| !matches!(arm.tail, BlockTail::Abort { .. }))
+                .map(|arm| (arm, tail_slot_vars(arm, pattern.len())))
+                .collect();
+            for (slot, joined) in pattern.iter().enumerate() {
+                let Some(joined) = joined else { continue };
+                let Some(vars) = arms
+                    .iter()
+                    .map(|(_, vars)| vars.get(slot).cloned().flatten())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    continue;
+                };
+                let common = |through_writes| {
+                    let mut sources = vars.iter().map(|v| self.first_version(v, through_writes));
+                    let source = sources.next()??;
+                    (sources.all(|other| other.as_ref() == Some(&source))
+                        && !arms.iter().any(|(arm, _)| binds(arm, &source)))
+                    .then_some(source)
+                };
+                if let Some(source) = common(false) {
+                    self.out.insert(joined.clone(), Some(source));
+                } else if let Some(source) = common(true) {
+                    if vars.iter().any(|v| self.out.contains_key(v)) {
+                        self.out.insert(joined.clone(), Some(source));
+                    } else {
+                        self.previous.insert(joined.clone(), (source, By::Write));
+                    }
+                } else if vars.iter().all(|v| self.out.contains_key(v)) {
+                    self.out.insert(joined.clone(), None);
+                }
+            }
+        }
     }
     impl Visitor for W<'_> {
         fn visit_stmt(&mut self, s: &Stmt) {
-            if let Stmt::Let { pattern, value } = s {
-                if let Expr::Call { fun, args, .. } = value {
-                    if let Some(shape) = mutating_native_return_shape(self.program, *fun) {
-                        if let Some(first_arg) = args.first() {
-                            let src = match first_arg {
-                                Expr::ReadRef(inner) => match &**inner {
-                                    Expr::Var(v) => Some(v.clone()),
-                                    _ => None,
-                                },
-                                Expr::Var(v) => Some(v.clone()),
-                                _ => None,
-                            };
-                            if let Some(src) = src {
-                                let root = self.out.get(&src).cloned().unwrap_or(src);
-                                let derived_slot = match shape {
-                                    MutatingNativeReturnShape::Single0 => 0,
-                                    MutatingNativeReturnShape::TupleSlot(n) => n,
-                                };
-                                if let Some(Some(derived)) = pattern.get(derived_slot) {
-                                    self.out.insert(derived.clone(), root);
-                                }
-                            }
-                        }
-                    }
-                }
-                // If-join phi rule: `let (.., v_k, ..) := if c then
-                // (.., a_k, ..) else (.., b_k, ..)` where `a_k` and
-                // `b_k` root-chase (through mappings recorded so far)
-                // to the SAME source var records `v_k -> root`. This
-                // is the conditional-mutation rebind of a borrowed
-                // container element, e.g. Move's
-                //   `if (table::contains(t, k)) { table::remove(t, k); }`
-                // on `t = vector::borrow_mut(&mut v, i)`: the then-arm
-                // rebinds `t` through the value-form `remove` (mapped
-                // to the borrow var by the Call rule above), the else-
-                // arm passes the borrow var through unchanged, and the
-                // join var is the same borrowed cell on both paths. A
-                // later `table::add(<join>, ..)` then chases to the
-                // original `BorrowVecIndex`/`BorrowMapKey` source, so
-                // its writeback recovers the index/key instead of
-                // `ofLocal`-wrapping (empty path) and silently
-                // dropping the write (navi-lending v1
-                // `incentive::base_claim_reward` /
-                // `incentive::update_reward` reward-table advances).
-                // Inner-branch mappings are recorded AFTER this outer
-                // Let is visited, so the caller iterates the walk to a
-                // fixpoint for the rule to see them.
-                if let Expr::If {
-                    then_branch,
-                    else_branch,
-                    ..
-                } = value
-                {
-                    let then_vals = tail_slot_vars(then_branch, pattern.len());
-                    let else_vals = tail_slot_vars(else_branch, pattern.len());
-                    for (k, derived) in pattern.iter().enumerate() {
-                        let (Some(derived), Some(Some(tv)), Some(Some(ev))) =
-                            (derived, then_vals.get(k), else_vals.get(k))
+            // The arms of an `If` / `Match` first: the join reads what they record.
+            walk_stmt_value(self, s);
+            let Stmt::Let { pattern, value } = s else {
+                return;
+            };
+            match value {
+                Expr::Call { fun, args, .. } => {
+                    let native = self.program.natives.decls.contains_key(fun);
+                    for (arg, slot) in threaded_mut_slots(self.program, *fun) {
+                        let (Some(arg), Some(Some(derived))) = (args.get(arg), pattern.get(slot))
                         else {
                             continue;
                         };
-                        let troot = self.out.get(tv).cloned().unwrap_or_else(|| tv.clone());
-                        let eroot = self.out.get(ev).cloned().unwrap_or_else(|| ev.clone());
-                        if troot == eroot && *derived != troot {
-                            self.out.insert(derived.clone(), troot);
+                        if native {
+                            if let Some(source) = mutref_rebind_origin(self.program, arg, self.out)
+                            {
+                                self.out.insert(derived.clone(), source);
+                            }
+                        } else if let Some(v) = plain_var(arg) {
+                            self.previous.insert(derived.clone(), (v.clone(), By::Call));
                         }
                     }
                 }
+                Expr::WriteBack {
+                    node: BorrowNode::Reference(parent),
+                    world: None,
+                    ..
+                } => {
+                    if let [Some(v)] = pattern.as_slice() {
+                        self.previous.insert(v.clone(), (parent.clone(), By::Write));
+                    }
+                }
+                Expr::WriteRef { reference, .. } => {
+                    if let ([Some(v)], Expr::Var(parent)) = (pattern.as_slice(), &**reference) {
+                        self.previous.insert(v.clone(), (parent.clone(), By::Write));
+                    }
+                }
+                Expr::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => self.join(pattern, vec![then_branch, else_branch]),
+                Expr::Match { cases, .. } => {
+                    self.join(pattern, cases.iter().map(|arm| &*arm.body).collect())
+                }
+                _ => {}
+            }
+        }
+
+        fn visit_expr(&mut self, e: &Expr) {
+            walk_nested_blocks(self, e);
+        }
+
+        fn visit_tail(&mut self, t: &BlockTail) {
+            walk_tail_value(self, t);
+        }
+    }
+    let mut w = W {
+        program,
+        out,
+        previous: BTreeMap::new(),
+    };
+    w.visit_block(block);
+}
+
+/// Does a `let` anywhere in `block` bind `var`?
+fn binds(block: &Block, var: &VarId) -> bool {
+    struct W<'a> {
+        var: &'a VarId,
+        found: bool,
+    }
+    impl Visitor for W<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            if let Stmt::Let { pattern, .. } = s {
+                self.found |= pattern.iter().flatten().any(|v| v == self.var);
             }
             walk_stmt_value(self, s);
         }
@@ -1009,21 +991,9 @@ pub(in crate::render) fn collect_mutref_rebind_sources(
             walk_tail_value(self, t);
         }
     }
-    // Iterate to a fixpoint: the If-join phi rule consults mappings
-    // recorded for the arms' inner statements, which a single pass
-    // only records after the enclosing `Let` was already visited.
-    // The map is monotone (insert-only), so the loop terminates.
-    loop {
-        let before = out.len();
-        let mut w = W {
-            program,
-            out: &mut *out,
-        };
-        w.visit_block(block);
-        if out.len() == before {
-            break;
-        }
-    }
+    let mut w = W { var, found: false };
+    w.visit_block(block);
+    w.found
 }
 
 /// Per-slot variable of a block's tail value, aligned with a
@@ -1031,16 +1001,7 @@ pub(in crate::render) fn collect_mutref_rebind_sources(
 /// slot's `Var` (peeling one `ReadRef`), a single non-tuple tail
 /// yields slot 0 for `arity == 1`. Non-var slots are `None`.
 fn tail_slot_vars(block: &Block, arity: usize) -> Vec<Option<VarId>> {
-    let as_var = |e: &Expr| -> Option<VarId> {
-        match e {
-            Expr::Var(v) => Some(v.clone()),
-            Expr::ReadRef(inner) => match &**inner {
-                Expr::Var(v) => Some(v.clone()),
-                _ => None,
-            },
-            _ => None,
-        }
-    };
+    let as_var = |e: &Expr| plain_var(e).cloned();
     match &block.tail {
         BlockTail::Value(Expr::Tuple(es)) => es.iter().map(as_var).collect(),
         BlockTail::Value(e) if arity == 1 => vec![as_var(e)],
