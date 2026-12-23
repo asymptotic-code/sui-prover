@@ -1,14 +1,14 @@
 use std::fmt::Write;
 
 use crate::ir::analysis::type_of::strip_singleton_tuple;
-use crate::ir::{Expr, Type};
+use crate::ir::{Expr, Type, VarId};
 
 use super::{
-    key_slot, render_expr, render_expr_with_target_ty, render_with_parens_if_needed,
-    rendered_type_of, slot_from_var, ExprCtx,
+    effective_types_equal, key_slot, mutref_rebind_origin, render_expr, render_expr_with_target_ty,
+    render_with_parens_if_needed, rendered_type_of, slot_from_var, ExprCtx,
 };
 use crate::render::writer::LeanWriter;
-use crate::render::RenderResult;
+use crate::render::{RenderError, RenderResult};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::render) enum RenderedForm {
@@ -64,6 +64,30 @@ pub(in crate::render) fn rendered_form(e: &Expr, ctx: &ExprCtx<'_>) -> RenderedF
     }
 }
 
+/// The `Mutation` in scope that the bare value `e` is the new state of.
+fn rebound_mutation(e: &Expr, ctx: &ExprCtx<'_>) -> RenderResult<Option<VarId>> {
+    let source = match mutref_rebind_origin(ctx.program, e, &ctx.mutref_rebind_source) {
+        None => return Ok(None),
+        Some(Some(source)) => source,
+        Some(None) => {
+            return Err(RenderError::UnsupportedConstruct {
+                what: "a `&mut` whose borrow path is not known after it was rebound \
+                       -- would silently drop the write",
+            });
+        }
+    };
+    let var_types = ctx.var_types.borrow();
+    let value = rendered_type_of(e, ctx.program, &var_types);
+    Ok(match (var_types.get(&source), value) {
+        (Some(Type::MutableRef { inner, .. }), Some(value))
+            if effective_types_equal(inner, &value) =>
+        {
+            Some(source)
+        }
+        _ => None,
+    })
+}
+
 fn render_with_syntax<W: Write>(
     e: &Expr,
     syntax: ExprSyntax,
@@ -113,6 +137,21 @@ pub(in crate::render) fn render_in_form<W: Write>(
             let ExpectedForm::Mutation { value_target, slot } = expected else {
                 unreachable!()
             };
+            // The bare new value a native returned for a `&mut` argument
+            // (`v.remove(0)`) stands in for that argument: keep its borrow
+            // path. `ofLocal` would reset it, and the writeback into the
+            // container the argument was borrowed from finds no key there.
+            if let Some(source) = rebound_mutation(e, ctx)? {
+                w.write(&format!(
+                    "(@Prover.Mutation.Mutation.set {} _ ",
+                    key_slot(ctx)
+                ));
+                render_expr(&Expr::Var(source), ctx, w)?;
+                w.write(" ");
+                render_with_syntax(e, coerced_syntax, ctx, w)?;
+                w.write(")");
+                return Ok(());
+            }
             let slot = match slot {
                 MutationSlot::DerivedFromExpr => match e {
                     Expr::Var(v) => slot_from_var(v),
