@@ -52,9 +52,12 @@ use crate::ir::function::{Function, FunctionKind, Param, Signature, SpecKind};
 use crate::ir::ty::Type;
 use crate::ir::{Effects, FunId, Program, StructId, VarId};
 
+use super::aborts_live_loop::AbortVerdictLeaves;
+use super::aborts_variant::count_calls_to;
 use super::option_aborts::{
-    ensure_return_flow_struct, is_abort_result_type, ABORT_CODE_QUALIFIED_NAME, OPTION_NONE_TAG,
-    OPTION_QUALIFIED_NAME, OPTION_SOME_TAG, RETURN_FLOW_CONTINUE_TAG, RETURN_FLOW_RETURNED_TAG,
+    ensure_aborts_types, ensure_return_flow_struct, is_abort_result_type,
+    ABORT_CODE_QUALIFIED_NAME, OPTION_NONE_TAG, OPTION_QUALIFIED_NAME, OPTION_SOME_TAG,
+    RETURN_FLOW_CONTINUE_TAG, RETURN_FLOW_RETURNED_TAG,
 };
 use super::{find_world_struct_id, Stage7Error};
 
@@ -68,6 +71,8 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
         None => return Ok(()),
     };
     let return_flow_id = ensure_return_flow_struct(program);
+    let abort_result_ty = ensure_aborts_types(program).option_abort_code_type();
+    let returning_loops = returning_value_loops(program, &abort_result_ty);
 
     let mut processed: BTreeSet<FunId> = BTreeSet::new();
     const OUTER_MAX_ITER: usize = 64;
@@ -149,6 +154,16 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
                     // sits inside one of these helpers and needs the
                     // same continuation lift the .aborts companion
                     // gets.
+                    //
+                    // A body that leaves with a verdict but still delivers a
+                    // value waits for `aborts_live_loop` to retype it: lifted
+                    // now, its rest would sit in a helper the later
+                    // callee-aborts splice does not reach.
+                    FunctionKind::LoopBody { .. } | FunctionKind::LoopAfter { .. }
+                        if returning_loops.contains(id) =>
+                    {
+                        None
+                    }
                     FunctionKind::LoopBody { .. } | FunctionKind::LoopAfter { .. }
                         if is_abort_result_type(
                             &f.signature.return_type,
@@ -175,7 +190,14 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
             break;
         }
         for fid in pending {
-            lift_function(program, fid, option_id, abort_code_id, return_flow_id)?;
+            lift_function(
+                program,
+                fid,
+                option_id,
+                abort_code_id,
+                return_flow_id,
+                &returning_loops,
+            )?;
             processed.insert(fid);
         }
     }
@@ -188,6 +210,7 @@ fn lift_function(
     option_id: StructId,
     abort_code_id: StructId,
     return_flow_id: StructId,
+    returning_loops: &BTreeSet<FunId>,
 ) -> Result<(), Stage7Error> {
     let world_id = find_world_struct_id(program);
     // Iterate: keep lifting one inner Return at a time until stable.
@@ -257,6 +280,7 @@ fn lift_function(
             next_cont_slot,
             target_types,
             deref_vars: deref_vars.clone(),
+            returning_loops,
         };
         // A loop-abort propagation pass can retype a value-producing helper
         // after the first return-lift run.  Its call then appears as one arm
@@ -390,6 +414,8 @@ struct LiftCtx<'p> {
     /// [`stable_ssa_pattern_type`]: a slot the program has already been
     /// normalized against as a reference may not be retyped to the value.
     deref_vars: BTreeSet<VarId>,
+    /// See [`returning_value_loops`].
+    returning_loops: &'p BTreeSet<FunId>,
 }
 
 impl<'p> LiftCtx<'p> {
@@ -434,7 +460,10 @@ fn walk_block(b: &mut Block, scope: &BTreeMap<VarId, Type>, ctx: &mut LiftCtx) -
     let mut lift_site: Option<(usize, LiftStrategy)> = None;
     let mut blocked = BTreeSet::new();
     for (i, stmt) in b.stmts.iter().enumerate() {
-        if stmt_contains_inner_return_match(stmt) {
+        let enters_loop = enters_returning_loop(stmt, ctx);
+        if stmt_contains_inner_return_match(stmt)
+            || (enters_loop && !stmt_routes_to_eval_lift(stmt))
+        {
             match lift_strategy(b, i, stmt, &lift_scope, ctx) {
                 LiftDecision::Use(strategy) => {
                     lift_site = Some((i, strategy));
@@ -444,6 +473,10 @@ fn walk_block(b: &mut Block, scope: &BTreeMap<VarId, Type>, ctx: &mut LiftCtx) -
                     blocked.insert(i);
                 }
             }
+        } else if enters_loop {
+            // Nothing takes the loop's verdict here. Lifting inside the arm
+            // would discard it; left as it is, the loop is rejected by type.
+            blocked.insert(i);
         }
         extend_scope_with_stmt(
             stmt,
@@ -1184,6 +1217,92 @@ fn stmt_contains_inner_return_match(s: &Stmt) -> bool {
         Stmt::Eval(e) => expr_contains_match_with_return_arm(e),
         Stmt::Let { value, .. } => expr_contains_match_with_return_arm(value),
     }
+}
+
+/// The loops an `.aborts` companion owns that still deliver a value although
+/// something in them, or after them, aborts.
+///
+/// `loop_extract` hands the code after a loop to `while_N.after`, and with it
+/// every abort that code holds, so the branch the loop stood in shows none:
+///
+/// ```text
+/// let p1 = if c { while_0(..) } else { p };    while_0.after: p' | Aborted(code)
+/// rest(p1)
+/// ```
+///
+/// A companion with a source `return` in such a loop has none: its value
+/// function goes on after the branch instead of returning, so the companion
+/// must stay rejected.
+pub(super) fn returning_value_loops(program: &Program, abort_result_ty: &Type) -> BTreeSet<FunId> {
+    let mut members: BTreeMap<FunId, FunId> = program
+        .functions
+        .iter()
+        .filter_map(|(fid, f)| {
+            let (FunctionKind::LoopBody { parent, .. } | FunctionKind::LoopAfter { parent, .. }) =
+                f.kind
+            else {
+                return None;
+            };
+            let aborts = matches!(
+                program.functions[&parent].kind,
+                FunctionKind::Spec {
+                    kind: SpecKind::Aborts,
+                    ..
+                }
+            );
+            (aborts && f.signature.return_type != *abort_result_ty).then_some((*fid, parent))
+        })
+        .collect();
+    let verdicts = AbortVerdictLeaves::new(program, abort_result_ty);
+    let mut returning = BTreeSet::new();
+    let mut returned = BTreeSet::new();
+    for (fid, parent) in &members {
+        for exit in verdicts.exits_of(&program.functions[fid].body) {
+            returning.insert(*fid);
+            if matches!(
+                exit,
+                Expr::Pack {
+                    variant: Some(OPTION_NONE_TAG),
+                    ..
+                }
+            ) {
+                returned.insert(*parent);
+            }
+        }
+    }
+    members.retain(|_, parent| !returned.contains(parent));
+    returning.retain(|fid| members.contains_key(fid));
+    loop {
+        let reached: Vec<FunId> = members
+            .keys()
+            .filter(|fid| !returning.contains(fid))
+            .filter(|fid| !count_calls_to(&program.functions[fid].body, &returning).is_empty())
+            .copied()
+            .collect();
+        if reached.is_empty() {
+            return returning;
+        }
+        returning.extend(reached);
+    }
+}
+
+/// Whether an arm of the branch `s` holds goes on in one of the
+/// [`returning_value_loops`], whose verdict must skip the code after `s`.
+fn enters_returning_loop(s: &Stmt, ctx: &LiftCtx) -> bool {
+    let (Stmt::Let { value, .. } | Stmt::Eval(value)) = s;
+    let arms: Vec<&Block> = match value {
+        Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => vec![then_branch, else_branch],
+        Expr::Match { cases, .. } => cases.iter().map(|arm| &*arm.body).collect(),
+        _ => return false,
+    };
+    is_abort_result_type(&ctx.ret_type, ctx.option_id, ctx.abort_code_id)
+        && arms
+            .iter()
+            .any(|arm| !count_calls_to(arm, ctx.returning_loops).is_empty())
 }
 
 /// Does `e` contain (at any depth, through nested If/Match wrapping)

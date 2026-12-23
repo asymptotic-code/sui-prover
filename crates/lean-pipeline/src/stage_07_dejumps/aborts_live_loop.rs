@@ -44,6 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::function::{Effects, Function, FunctionKind, Param, Signature, SpecKind};
 use crate::ir::ty::Type;
+use crate::ir::visit::{walk_tail_default, Visitor};
 use crate::ir::{Block, BlockTail, Expr, FunId, Program, Stmt, VarId};
 
 use super::aborts_variant::AbortsMap;
@@ -677,8 +678,11 @@ fn fold_live_threading(
     let wp = extra_param_vars(n, lifecycle_extra, "w");
     let ap = extra_param_vars(n, lifecycle_extra, "a");
 
-    {
-        let f = program.functions.get_mut(&while_fid).unwrap();
+    let mut round = inner_loops(program, while_fid, after_fid);
+    round.push(while_fid);
+    let targets: Vec<FunId> = round.iter().copied().chain([after_fid]).collect();
+    for fid in round {
+        let f = program.functions.get_mut(&fid).unwrap();
         for (v, ty) in wp.iter().zip(extra_types.iter()) {
             f.signature.params.push(Param {
                 name: v.to_string(),
@@ -686,7 +690,7 @@ fn fold_live_threading(
                 ty: ty.clone(),
             });
         }
-        append_trailing_args(&mut f.body, &[while_fid, after_fid], &wp);
+        append_trailing_args(&mut f.body, &targets, &wp);
         f.signature.return_type = abort_result_ty.clone();
     }
 
@@ -716,6 +720,29 @@ fn fold_live_threading(
         f.signature.return_type = abort_result_ty.clone();
     }
     (wp, ap)
+}
+
+/// The helpers of the loops inside the body of `while_fid`. They go round by
+/// calling it, so they carry and deliver what it does.
+fn inner_loops(program: &Program, while_fid: FunId, after_fid: FunId) -> Vec<FunId> {
+    let FunctionKind::LoopBody { parent, .. } = program.functions[&while_fid].kind else {
+        return Vec::new();
+    };
+    let mut others: BTreeSet<FunId> = super::aborts_labeled_verdict::loops_of(program, parent)
+        .into_iter()
+        .filter(|fid| *fid != while_fid && *fid != after_fid)
+        .collect();
+    let mut inner = Vec::new();
+    let mut todo = vec![while_fid];
+    while let Some(fid) = todo.pop() {
+        let called = super::aborts_variant::count_calls_to(&program.functions[&fid].body, &others);
+        for callee in called.into_keys() {
+            others.remove(&callee);
+            inner.push(callee);
+            todo.push(callee);
+        }
+    }
+    inner
 }
 
 fn extra_param_vars(n: usize, lifecycle_extra: Option<usize>, tag: &str) -> Vec<VarId> {
@@ -791,12 +818,7 @@ fn try_fold_live(
 
     // Taken before the retype below, so the chain's own (still
     // accumulator-typed) helpers are not mistaken for abort verdicts.
-    let abort_result_fns: BTreeSet<FunId> = program
-        .functions
-        .iter()
-        .filter(|(_, f)| f.signature.return_type == *abort_result_ty)
-        .map(|(fid, _)| *fid)
-        .collect();
+    let verdicts = AbortVerdictLeaves::new(program, abort_result_ty);
 
     let (_wp, ap) = fold_live_threading(
         program,
@@ -812,11 +834,7 @@ fn try_fold_live(
     {
         let f = program.functions.get_mut(&after_fid).unwrap();
         let prefix: Vec<Expr> = ap.iter().map(|v| Expr::Var(v.clone())).collect();
-        let leaves = AbortVerdictLeaves {
-            abort_result_ty,
-            abort_result_fns: &abort_result_fns,
-        };
-        wrap_value_leaves_in_cont(&mut f.body, cont_fid, &cont_type_args, &prefix, &leaves);
+        wrap_value_leaves_in_cont(&mut f.body, cont_fid, &cont_type_args, &prefix, &verdicts);
     }
 
     // site holder: `Call(cont, [extra.., Call(while_N, loop_args)])`
@@ -1368,12 +1386,64 @@ fn append_trailing_args_expr(e: &mut Expr, targets: &[FunId], extra: &[VarId]) {
 /// a post-loop callee-abort check leaves `Aborted(c) => Aborted c` next to the
 /// accumulator arm (blast `allocation::add_protocol`, whose second `fold!`
 /// ends in `vector::destroy_empty`).
-struct AbortVerdictLeaves<'a> {
-    abort_result_ty: &'a Type,
-    abort_result_fns: &'a BTreeSet<FunId>,
+pub(super) struct AbortVerdictLeaves {
+    abort_result_ty: Type,
+    abort_result_fns: BTreeSet<FunId>,
 }
 
-impl AbortVerdictLeaves<'_> {
+impl AbortVerdictLeaves {
+    pub(super) fn new(program: &Program, abort_result_ty: &Type) -> Self {
+        AbortVerdictLeaves {
+            abort_result_ty: abort_result_ty.clone(),
+            abort_result_fns: program
+                .functions
+                .iter()
+                .filter(|(_, f)| f.signature.return_type == *abort_result_ty)
+                .map(|(fid, _)| *fid)
+                .collect(),
+        }
+    }
+
+    /// The verdicts `b` leaves with: its value leaves and every `Return`.
+    pub(super) fn exits_of(&self, b: &Block) -> Vec<Expr> {
+        struct Returns(Vec<Expr>);
+        impl Visitor for Returns {
+            fn visit_tail(&mut self, tail: &BlockTail) {
+                if let BlockTail::Return(e) = tail {
+                    push_leaves(e, &mut self.0);
+                }
+                walk_tail_default(self, tail);
+            }
+        }
+        fn push_leaves(e: &Expr, out: &mut Vec<Expr>) {
+            let mut push_block = |b: &Block| {
+                if let BlockTail::Value(e) = &b.tail {
+                    push_leaves(e, out);
+                }
+            };
+            match e {
+                Expr::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    push_block(then_branch);
+                    push_block(else_branch);
+                }
+                Expr::Match { cases, .. } => cases.iter().for_each(|arm| push_block(&arm.body)),
+                Expr::Tuple(one) if one.len() == 1 => push_leaves(&one[0], out),
+                leaf => out.push(leaf.clone()),
+            }
+        }
+        let mut exits = Returns(Vec::new());
+        exits.visit_block(b);
+        if let BlockTail::Value(e) = &b.tail {
+            push_leaves(e, &mut exits.0);
+        }
+        exits.0.retain(|leaf| self.contains(leaf));
+        exits.0
+    }
+
     fn contains(&self, leaf: &Expr) -> bool {
         match leaf {
             Expr::Pack {
@@ -1385,7 +1455,7 @@ impl AbortVerdictLeaves<'_> {
                     struct_id: *struct_id,
                     type_args: type_args.clone(),
                 };
-                packed == *self.abort_result_ty
+                packed == self.abort_result_ty
             }
             Expr::Call { fun, .. } => self.abort_result_fns.contains(fun),
             _ => false,

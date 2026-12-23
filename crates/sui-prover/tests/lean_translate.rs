@@ -6867,6 +6867,331 @@ fn loops_in_branches_keep_their_aborts() {
     );
 }
 
+const ABORTS_AFTER_BRANCH_LOOPS_SOURCE: &str = r##"module loopexit::m;
+
+public struct Shelf has copy, drop, store { items: vector<u64>, cap: u64 }
+public struct Shop has copy, drop, store { open: bool, shelf: Shelf, till: u64 }
+
+public fun put(s: &mut Shelf, xs: vector<u64>) {
+    assert!(s.items.length() + xs.length() <= s.cap, 7);
+    s.items.append(xs);
+}
+
+public fun put_in_shop(p: &mut Shop, xs: vector<u64>) { put(&mut p.shelf, xs) }
+
+public fun put_counted(s: &mut Shelf, xs: vector<u64>): u64 { put(s, xs); s.items.length() }
+
+public fun check(x: u64) { assert!(x != 0, 9); }
+
+fun pay(p: &mut Shop, paid: u64) { assert!(paid <= p.till, 3); p.till = p.till - paid; }
+
+public fun then_arm(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut back = vector[];
+        xs.do_ref!(|x| back.push_back(*x));
+        put(&mut p.shelf, back);
+    };
+    pay(p, paid);
+}
+
+public fun else_arm(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (!p.open) {
+        p.till = p.till + 1;
+    } else {
+        let mut back = vector[];
+        xs.do_ref!(|x| back.push_back(*x));
+        put(&mut p.shelf, back);
+    };
+    pay(p, paid);
+}
+
+public fun both_arms(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut back = vector[];
+        xs.do_ref!(|x| back.push_back(*x));
+        put(&mut p.shelf, back);
+    } else {
+        let mut twice = vector[];
+        xs.do_ref!(|x| { twice.push_back(*x); twice.push_back(*x); });
+        put(&mut p.shelf, twice);
+    };
+    pay(p, paid);
+}
+
+public fun nested_if(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        if (paid > 1) {
+            let mut back = vector[];
+            xs.do_ref!(|x| back.push_back(*x));
+            put(&mut p.shelf, back);
+        };
+    };
+    pay(p, paid);
+}
+
+public fun two_calls(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut back = vector[];
+        xs.do_ref!(|x| back.push_back(*x));
+        put(&mut p.shelf, back);
+        put(&mut p.shelf, vector[1]);
+    };
+    pay(p, paid);
+}
+
+public fun loop_aborts_too(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut back = vector[];
+        xs.do_ref!(|x| { check(*x); back.push_back(*x); });
+        put(&mut p.shelf, back);
+    };
+    pay(p, paid);
+}
+
+public fun while_loop(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut back = vector[];
+        let mut i = 0;
+        while (i < xs.length()) { back.push_back(xs[i]); i = i + 1; };
+        put(&mut p.shelf, back);
+    };
+    pay(p, paid);
+}
+
+public fun whole_param(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut back = vector[];
+        xs.do_ref!(|x| back.push_back(*x));
+        put_in_shop(p, back);
+    };
+    pay(p, paid);
+}
+
+public fun callee_returns(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    let mut n = 0;
+    if (p.open) {
+        let mut back = vector[];
+        xs.do_ref!(|x| back.push_back(*x));
+        n = put_counted(&mut p.shelf, back);
+    };
+    pay(p, paid);
+    p.till = p.till + n;
+}
+
+public fun assert_in_loop(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    let n = if (p.open) {
+        let mut sum = 0;
+        xs.do_ref!(|x| { assert!(*x != 0, 5); sum = sum + *x; });
+        sum
+    } else { 0 };
+    p.till = p.till + n;
+    pay(p, paid);
+}
+
+public fun asserts_after_loop(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    let n = if (p.open) {
+        let mut sum = 0;
+        xs.do_ref!(|x| sum = sum + *x);
+        assert!(sum < 10, 5);
+        assert!(sum > 2, 6);
+        sum
+    } else { 0 };
+    p.till = p.till + n;
+    pay(p, paid);
+}
+
+public fun nested_loops(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut back = vector[];
+        xs.do_ref!(|x| {
+            xs.do_ref!(|y| { check(*y); back.push_back(*y); });
+            back.push_back(*x);
+        });
+        put(&mut p.shelf, back);
+    };
+    pay(p, paid);
+}
+
+public fun loop_after_loop(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut n = 0;
+        xs.do_ref!(|x| n = n + *x);
+        if (n > 3) {
+            let mut back = vector[];
+            xs.do_ref!(|x| back.push_back(*x));
+            put(&mut p.shelf, back);
+        };
+        assert!(n != 20, 4);
+    };
+    pay(p, paid);
+}
+
+/// Each branch stands in what follows the loop of the one around it.
+public fun three_deep(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut n = 0;
+        xs.do_ref!(|x| n = n + *x);
+        if (n > 2) {
+            let mut most = 0;
+            xs.do_ref!(|x| most = if (*x > most) *x else most);
+            if (most < 8) {
+                let mut back = vector[];
+                xs.do_ref!(|x| back.push_back(*x));
+                put(&mut p.shelf, back);
+            };
+            p.till = p.till + most;
+        };
+        assert!(n != 20, 4);
+    };
+    pay(p, paid);
+}
+
+/// Nothing leaves the arm after its loop: the loop keeps its value.
+public fun loop_only(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        let mut back = vector[];
+        xs.do_ref!(|x| back.push_back(*x));
+        p.shelf.items = back;
+    };
+    pay(p, paid);
+}
+
+#[spec(prove, target = loopexit::m::then_arm)]
+fun then_arm_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { then_arm(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::else_arm)]
+fun else_arm_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { else_arm(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::both_arms)]
+fun both_arms_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { both_arms(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::nested_if)]
+fun nested_if_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { nested_if(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::two_calls)]
+fun two_calls_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { two_calls(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::loop_aborts_too)]
+fun loop_aborts_too_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { loop_aborts_too(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::while_loop)]
+fun while_loop_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { while_loop(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::whole_param)]
+fun whole_param_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { whole_param(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::callee_returns)]
+fun callee_returns_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { callee_returns(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::assert_in_loop)]
+fun assert_in_loop_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { assert_in_loop(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::asserts_after_loop)]
+fun asserts_after_loop_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { asserts_after_loop(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::nested_loops)]
+fun nested_loops_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { nested_loops(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::loop_after_loop)]
+fun loop_after_loop_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { loop_after_loop(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::three_deep)]
+fun three_deep_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { three_deep(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::loop_only)]
+fun loop_only_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { loop_only(p, xs, paid) }
+"##;
+
+const ABORTS_AFTER_BRANCH_LOOPS_EVAL: &str = r##"import loopexit.M
+
+open loopexit.M
+
+abbrev U := BoundedNat (2^64)
+abbrev Shop' := Prover.Mutation.Mutation AnyKey Shop
+
+def shop (isOpen : Bool) : Shop' :=
+  Prover.Mutation.Mutation.ofLocal 0
+    { open_ := isOpen, shelf := { items := [6], cap := 4 }, till := 50 }
+
+/-- What the call does for an open and a shut shop, each list and each payment:
+`!code` when it aborts, else `till/number of items`. -/
+def outcomes (f : Shop' → List U → U → Shop')
+    (aborts : Shop' → List U → U → Abort.AbortResult Abort.AbortCode) : List String :=
+  [true, false].flatMap fun isOpen =>
+    ([[], [1, 2], [4, 0], [20], [1, 1, 1, 1]] : List (List U)).flatMap fun xs =>
+      ([2, 60] : List U).map fun paid =>
+        match aborts (shop isOpen) xs paid with
+        | .Aborted c => s!"!{c.code.val}"
+        | .NoAbort =>
+          let p := (f (shop isOpen) xs paid).val
+          s!"{p.till.val}/{p.shelf.items.length}"
+
+-- The expected outcomes are the Move VM's for the same calls. In the first row
+-- of each the shop is open, in the second it is shut.
+#guard outcomes then_arm then_arm.aborts =
+  ["48/1", "!3", "48/3", "!3", "48/3", "!3", "48/2", "!3", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes else_arm else_arm.aborts =
+  ["48/1", "!3", "48/3", "!3", "48/3", "!3", "48/2", "!3", "!7", "!7",
+   "49/1", "!3", "49/1", "!3", "49/1", "!3", "49/1", "!3", "49/1", "!3"]
+#guard outcomes both_arms both_arms.aborts =
+  ["48/1", "!3", "48/3", "!3", "48/3", "!3", "48/2", "!3", "!7", "!7",
+   "48/1", "!3", "!7", "!7", "!7", "!7", "48/3", "!3", "!7", "!7"]
+#guard outcomes nested_if nested_if.aborts =
+  ["48/1", "!3", "48/3", "!3", "48/3", "!3", "48/2", "!3", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes two_calls two_calls.aborts =
+  ["48/2", "!3", "48/4", "!3", "48/4", "!3", "48/3", "!3", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes loop_aborts_too loop_aborts_too.aborts =
+  ["48/1", "!3", "48/3", "!3", "!9", "!9", "48/2", "!3", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes while_loop while_loop.aborts =
+  ["48/1", "!3", "48/3", "!3", "48/3", "!3", "48/2", "!3", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes whole_param whole_param.aborts =
+  ["48/1", "!3", "48/3", "!3", "48/3", "!3", "48/2", "!3", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes callee_returns callee_returns.aborts =
+  ["49/1", "!3", "51/3", "!3", "51/3", "!3", "50/2", "!3", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes assert_in_loop assert_in_loop.aborts =
+  ["48/1", "!3", "51/1", "!3", "!5", "!5", "68/1", "10/1", "52/1", "!3",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes asserts_after_loop asserts_after_loop.aborts =
+  ["!6", "!6", "51/1", "!3", "52/1", "!3", "!5", "!5", "52/1", "!3",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes nested_loops nested_loops.aborts =
+  ["48/1", "!3", "!7", "!7", "!9", "!9", "48/3", "!3", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes loop_after_loop loop_after_loop.aborts =
+  ["48/1", "!3", "48/1", "!3", "48/3", "!3", "!4", "!4", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes three_deep three_deep.aborts =
+  ["48/1", "!3", "50/3", "!3", "52/3", "!3", "!4", "!4", "!7", "!7",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard outcomes loop_only loop_only.aborts =
+  ["48/0", "!3", "48/2", "!3", "48/2", "!3", "48/1", "!3", "48/4", "!3",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+"##;
+
+/// Regression: a branch that aborts only in or after a loop it holds. The code
+/// after the loop moves into the loop's own helper, so the branch showed no
+/// abort, the code after it was not lifted out, and the abort sat in a helper
+/// typed for the loop's value: the package did not generate. The expected
+/// outcomes pin which branch aborts, with which code, and that the code after
+/// the branch runs exactly when nothing did.
+#[test]
+fn aborts_after_a_loop_in_a_branch() {
+    generate_and_evaluate(
+        "loopexit",
+        "m",
+        ABORTS_AFTER_BRANCH_LOOPS_SOURCE,
+        "loopexit.M",
+        ABORTS_AFTER_BRANCH_LOOPS_EVAL,
+    );
+}
+
 const ADDRESS_LENGTH_SOURCE: &str = r#"module addrlen::m;
 
 public fun peel(b: &vector<u8>): address {

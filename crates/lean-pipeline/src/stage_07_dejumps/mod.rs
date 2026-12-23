@@ -318,6 +318,21 @@ pub fn run_with_payload_mode(
     // continuation into a function, so the fold is expressible. Runs AFTER
     // return_lift. See aborts_live_loop.rs.
     aborts_live_loop::run(program)?;
+    // What followed a folded loop delivers a verdict now, so a branch in there
+    // can be lifted and its own loop folded in turn.
+    let abort_result = option_aborts::ensure_aborts_types(program).option_abort_code_type();
+    let open_loops =
+        |program: &Program| return_lift::returning_value_loops(program, &abort_result).len();
+    let mut open = open_loops(program);
+    while open > 0 {
+        return_lift::run(program)?;
+        aborts_live_loop::run(program)?;
+        let left = open_loops(program);
+        if left >= open {
+            break;
+        }
+        open = left;
+    }
 
     // Phase 3b.5b: the same fold for a loop nested in an EXTRACTED LABELED
     // BLOCK whose accumulator is consumed LIVE. Phase 3a.5b converts such a

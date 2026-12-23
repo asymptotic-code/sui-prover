@@ -228,8 +228,8 @@ jobs:
       - name: Exercise the generation cache
         run: cargo test --locked -p sui-prover --test lean_translate generation_cache -- --nocapture
 
-      - name: Evaluate loop header writes against Move
-        run: cargo test --locked -p sui-prover --test lean_translate loop_header_writes -- --nocapture
+      - name: Evaluate loop header writes and aborts after loops against Move
+        run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture loop_header_writes aborts_after_a_loop_in_a_branch
 
   internal-tests-stackless-bytecode:
     needs: build-prover
