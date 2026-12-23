@@ -7152,18 +7152,19 @@ public fun no_mut(p: &mut Shop, xs: &vector<u64>, paid: u64) {
 }
 
 /// The code after the inner loop is split at its `assert!` and still goes round
-/// the outer one.
+/// the outer one. The branch hands on two values.
 public fun nested_then_loop(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    let mut n = 0;
     if (p.open) {
-        let mut n = 0;
         let mut m = 0;
         xs.do_ref!(|x| {
             xs.do_ref!(|y| { n = n + *y; m = m + 1; });
             if (n > 3) { assert!(*x != 3, 5); };
         });
         xs.do_ref!(|x| check(*x));
-        p.till = p.till + n + m;
+        p.till = p.till + m;
     };
+    p.till = p.till + n;
     pay(p, paid);
 }
 
