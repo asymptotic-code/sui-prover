@@ -379,11 +379,29 @@ impl MutVisitor for TailBindings {
 /// deadened to an unconditional `NoAbort`, and the abort condition
 /// `unable_to_borrow_other_coin_with_isolated_asset` left the `.aborts`
 /// face entirely.
+///
+/// Nor need the reader call `while_fid`. A loop that ends the code after
+/// another loop delivers its result through that loop's `.after`, and through
+/// as many more as stand in a row: what reads the first loop reads the last.
 fn loop_result_read_anywhere(program: &Program, while_fid: FunId) -> bool {
-    program
-        .functions
-        .values()
-        .any(|f| block_reads_loop_result(&f.body, while_fid))
+    let mut delivering = vec![while_fid];
+    let mut seen = BTreeSet::from([while_fid]);
+    while let Some(delivered) = delivering.pop() {
+        for (fid, f) in &program.functions {
+            if block_reads_loop_result(&f.body, delivered) {
+                return true;
+            }
+            if matches!(
+                f.kind,
+                FunctionKind::LoopBody { .. } | FunctionKind::LoopAfter { .. }
+            ) && block_tailcalls_while(&f.body, delivered)
+                && seen.insert(*fid)
+            {
+                delivering.push(*fid);
+            }
+        }
+    }
+    false
 }
 
 fn block_reads_loop_result(body: &Block, while_fid: FunId) -> bool {
