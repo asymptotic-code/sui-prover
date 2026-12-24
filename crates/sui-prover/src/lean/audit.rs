@@ -1010,7 +1010,10 @@ fn forbidden_lean_namespace_use(input: &str) -> Option<usize> {
 /// Lean options an overlay may set. A closed list because an option can reach
 /// past the elaborator: `debug.*` relaxes checks and the profiler's output
 /// option writes a file. Measured against the committed proofs of every client.
-const OVERLAY_OPTIONS: [&str; 7] = [
+/// `autoImplicit` is on by default, so setting it can only repeat what a file
+/// already gets or make Lean stricter.
+const OVERLAY_OPTIONS: [&str; 8] = [
+    "autoImplicit",
     "maxHeartbeats",
     "maxRecDepth",
     "maxErrors",
@@ -4790,6 +4793,39 @@ source = "Pkg::math::bar_spec"
     }
 
     #[test]
+    fn overlay_scan_allows_auto_implicit_in_every_form_and_still_reads_past_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let overlay = temp.path().join("lean");
+        std::fs::create_dir_all(overlay.join("Pkg")).unwrap();
+        let proof = overlay.join("Pkg").join("P_Proofs.lean");
+        for setting in [
+            "set_option autoImplicit true",
+            "set_option autoImplicit false",
+            "set_option autoImplicit true in",
+            "set_option autoImplicit false in",
+        ] {
+            std::fs::write(&proof, format!("{setting}\ndef x := 0\n")).unwrap();
+            scan_overlay_for_import_time_execution(&overlay)
+                .unwrap_or_else(|error| panic!("{setting}: {error}"));
+
+            for other in ["debug.any", "autoImplicit.any"] {
+                std::fs::write(
+                    &proof,
+                    format!("{setting}\ndef x := 0\nset_option {other} true\n"),
+                )
+                .unwrap();
+                let error = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("sets Lean option `{other}`")),
+                    "{setting} then {other}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_rejected_module_reaches_only_rows_that_import_it() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -5597,6 +5633,62 @@ obligations = ["bar_correct"]
         assert_eq!(summary.suspicious, 0);
         let status = std::fs::read_to_string(fixture.output.join("proof_status.toml")).unwrap();
         assert!(status.contains("status = \"proven\""));
+    }
+
+    /// `autoImplicit` turns an unbound name into a binder of the theorem's type,
+    /// and the statement check reads that type from the built module, not from
+    /// the source. Two of the generated propositions here are false.
+    #[tokio::test]
+    async fn audit_reads_the_binders_auto_implicit_adds_to_a_statement() {
+        if !lake_available() {
+            return;
+        }
+        let audit = |prop: &'static str, proof: &'static str| async move {
+            let fixture = RealAuditFixture::new(proof);
+            std::fs::write(
+                fixture.output.join("Pkg/Math.lean"),
+                format!("namespace Pkg.Math\n\n{prop}\n\nend Pkg.Math\n"),
+            )
+            .unwrap();
+            let summary = run_proof_audit(&fixture.output, &fixture.package, AuditMode::CleanRoom)
+                .await
+                .unwrap();
+            let status = std::fs::read_to_string(fixture.output.join("proof_status.toml")).unwrap();
+            (summary, status)
+        };
+        let false_prop = "def foo_correct (x : Nat) : Prop := x = 0";
+
+        let (same_statement, status) = audit(
+            "def foo_correct (x : Nat) : Prop := x = x",
+            "import Pkg.Math\n\nset_option autoImplicit true\n\n\
+             theorem foo_correct : Pkg.Math.foo_correct x := rfl\n",
+        )
+        .await;
+        assert_eq!(same_statement.proven, 1, "{status}");
+        assert!(same_statement.is_clean());
+
+        let (altered, status) = audit(
+            false_prop,
+            "import Pkg.Math\n\nset_option autoImplicit true\n\n\
+             theorem foo_correct (h : claim) : claim ∧ True := ⟨h, trivial⟩\n",
+        )
+        .await;
+        assert_eq!(
+            (altered.proven, altered.statement_mismatch),
+            (0, 1),
+            "{status}"
+        );
+        assert!(!altered.is_clean());
+
+        let (assumed, status) = audit(
+            false_prop,
+            "import Pkg.Math\n\nset_option autoImplicit true in\n\
+             theorem foo_correct (h : claim) (use : claim → Pkg.Math.foo_correct x) :\n\
+             \x20   Pkg.Math.foo_correct x := use h\n",
+        )
+        .await;
+        assert_eq!((assumed.proven, assumed.conditional), (0, 1), "{status}");
+        assert!(status.contains("\"claim : "), "{status}");
     }
 
     #[tokio::test]
