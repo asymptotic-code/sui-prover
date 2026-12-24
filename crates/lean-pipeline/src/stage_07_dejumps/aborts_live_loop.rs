@@ -541,21 +541,24 @@ fn fold_live_labeled_chain(
         abort_result_ty,
     );
 
-    // Route every accumulator leaf into the continuation. `while_N` is
-    // spliced immediately after, so its leaves MAY ANF-lift an abortable
-    // call into the statement position the splice detects; `.after` is not
-    // spliced -- its natural-exit callees were already guarded by
-    // `materialise`, before `labeled_block_extract` split the block -- so a
-    // lift there would strand an unguarded `let`.
-    for (fid, prefix_vars, anf_lift_abortable_call) in
-        [(chain.loop_fid, &wp, true), (chain.after_fid, &ap, false)]
-    {
+    // Route every accumulator leaf into the continuation. What is spliced
+    // right after MAY ANF-lift an abortable call out of a leaf into the
+    // statement position the splice detects; elsewhere the lift would strand
+    // an unguarded `let`.
+    let unguarded = super::aborts_variant::unguarded_in_labeled_chain(
+        program,
+        aborts_map,
+        types,
+        chain.loop_fid,
+        chain.after_fid,
+    );
+    for (fid, prefix_vars) in [(chain.loop_fid, &wp), (chain.after_fid, &ap)] {
         let prefix: Vec<Expr> = prefix_vars.iter().map(|v| Expr::Var(v.clone())).collect();
         let leaf = super::aborts_variant::AccumulatorLeaf::Continue {
             cont: cont_fid,
             type_args: &cont_type_args,
             prefix: &prefix,
-            anf_lift_abortable_call,
+            anf_lift_abortable_call: unguarded.contains(&fid),
         };
         let mut body = std::mem::replace(
             &mut program.functions.get_mut(&fid).unwrap().body,
@@ -575,9 +578,11 @@ fn fold_live_labeled_chain(
         program.functions.get_mut(&fid).unwrap().body = body;
     }
 
-    // The loop is `AbortResult`-typed now, so the generic splice can finally
-    // thread the callee-aborts `materialise` skipped inside the live `While`.
-    super::aborts_variant::splice_one_extracted_loop(program, chain.loop_fid, aborts_map);
+    // The chain is `AbortResult`-typed now, so the generic splice can finally
+    // thread the callee-aborts `materialise` skipped.
+    for fid in unguarded {
+        super::aborts_variant::splice_one_extracted_loop(program, fid, aborts_map);
+    }
     cont_fid
 }
 

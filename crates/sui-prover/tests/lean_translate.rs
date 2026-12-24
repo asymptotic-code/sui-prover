@@ -7636,6 +7636,56 @@ public fun find_in_nested_loops(p: &mut Shop, xs: &vector<u64>, paid: u64) {
     pay(p, paid);
 }
 
+/// The labeled block stands in a loop, so the code after its own loop is still
+/// unguarded when the block gets its verdict.
+public fun labeled_in_loop(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        check(p.till);
+        xs.do_ref!(|x| {
+            xs.do_ref!(|y| p.till = p.till + *y);
+            let extra = 'found: {
+                let mut i = 0;
+                while (i < xs.length()) { i = i + 1; if (i == paid) return 'found 1; };
+                check(*x);
+                2
+            };
+            p.till = p.till + extra;
+        });
+    };
+    pay(p, paid);
+}
+
+public fun labeled_without_exit(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    if (p.open) {
+        check(p.till);
+        xs.do_ref!(|x| {
+            xs.do_ref!(|y| p.till = p.till + *y);
+            let extra = 'block: {
+                let mut i = 0;
+                while (i < xs.length()) i = i + 1;
+                check(*x);
+                i
+            };
+            p.till = p.till + extra;
+        });
+    };
+    pay(p, paid);
+}
+
+public fun labeled_outside_a_branch(p: &mut Shop, xs: &vector<u64>, paid: u64) {
+    xs.do_ref!(|x| {
+        xs.do_ref!(|y| p.till = p.till + *y);
+        let extra = 'found: {
+            let mut i = 0;
+            while (i < xs.length()) { i = i + 1; if (i == paid) return 'found 1; };
+            check(*x);
+            2
+        };
+        assert!(extra != 1, 5);
+    });
+    pay(p, paid);
+}
+
 /// Nothing leaves the arm after its loop: the loop keeps its value.
 public fun loop_only(p: &mut Shop, xs: &vector<u64>, paid: u64) {
     if (p.open) {
@@ -7739,6 +7789,15 @@ fun two_loops_then_loop_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { two_lo
 
 #[spec(prove, target = loopexit::m::find_in_nested_loops)]
 fun find_in_nested_loops_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { find_in_nested_loops(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::labeled_in_loop)]
+fun labeled_in_loop_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { labeled_in_loop(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::labeled_without_exit)]
+fun labeled_without_exit_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { labeled_without_exit(p, xs, paid) }
+
+#[spec(prove, target = loopexit::m::labeled_outside_a_branch)]
+fun labeled_outside_a_branch_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { labeled_outside_a_branch(p, xs, paid) }
 
 #[spec(prove, target = loopexit::m::loop_only)]
 fun loop_only_spec(p: &mut Shop, xs: &vector<u64>, paid: u64) { loop_only(p, xs, paid) }
@@ -7861,6 +7920,15 @@ abbrev shops := outcomes shop (fun p => s!"{p.till.val}/{p.shelf.items.length}")
 #guard shops find_in_nested_loops find_in_nested_loops.aborts =
   ["48/1", "!3", "0/1", "!3", "52/1", "!3", "48/1", "!3", "60/1", "2/1", "52/1", "!3", "!0", "!0",
    "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard shops labeled_in_loop labeled_in_loop.aborts =
+  ["48/1", "!3", "56/1", "0/1", "58/1", "!9", "70/1", "12/1", "68/1", "14/1", "58/1", "2/1", "!0", "!0",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard shops labeled_without_exit labeled_without_exit.aborts =
+  ["48/1", "!3", "58/1", "0/1", "!9", "!9", "69/1", "11/1", "80/1", "22/1", "60/1", "2/1", "!0", "!0",
+   "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]
+#guard shops labeled_outside_a_branch labeled_outside_a_branch.aborts =
+  ["48/1", "!3", "!5", "!3", "!5", "!9", "68/1", "10/1", "!5", "6/1", "!5", "!3", "!0", "!0",
+   "48/1", "!3", "!5", "!3", "!5", "!9", "68/1", "10/1", "!5", "6/1", "!5", "!3", "!0", "!0"]
 #guard shops loop_only loop_only.aborts =
   ["48/0", "!3", "48/2", "!3", "48/2", "!3", "48/1", "!3", "48/4", "!3", "48/2", "!3", "48/2", "!3",
    "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3", "48/1", "!3"]

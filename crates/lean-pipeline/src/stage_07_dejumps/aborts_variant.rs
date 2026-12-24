@@ -62,6 +62,7 @@ use crate::ir::{
     UNKNOWN_ABORT_ORIGIN_TAG,
 };
 
+use super::aborts_labeled_verdict::reads_unguarded;
 use super::option_aborts::{ensure_aborts_types, AbortsTypeIds, OPTION_NONE_TAG, OPTION_SOME_TAG};
 use super::{make_spec_companion, Stage7Error};
 
@@ -446,7 +447,8 @@ pub(super) fn abort_result_loop_bodies(
 }
 
 pub(super) fn splice_one_extracted_loop(program: &mut Program, fid: FunId, aborts_map: &AbortsMap) {
-    splice_function(program, fid, aborts_map, None, 0)
+    let fresh = next_abort_var_suffix(&program.functions[&fid].body);
+    splice_function(program, fid, aborts_map, None, fresh)
 }
 
 /// The generic callee-aborts splice over one function body, restricted to one
@@ -549,6 +551,13 @@ pub(super) fn retype_and_splice_labeled_block_loops(program: &mut Program, abort
     let abort_result_ty = types.option_abort_code_type();
     let chains = find_labeled_block_loop_chains(program, aborts_map, &abort_result_ty);
     for chain in chains {
+        let unguarded = unguarded_in_labeled_chain(
+            program,
+            aborts_map,
+            &types,
+            chain.loop_fid,
+            chain.after_fid,
+        );
         // 1. Retype the loop chain to AbortResult.
         for fid in [chain.loop_fid, chain.after_fid, chain.wrapper_fid] {
             program
@@ -574,8 +583,11 @@ pub(super) fn retype_and_splice_labeled_block_loops(program: &mut Program, abort
             );
             program.functions.get_mut(&fid).unwrap().body = body;
         }
-        // 3. Splice the loop's callee-aborts into L (now AbortResult-typed).
-        splice_one_extracted_loop(program, chain.loop_fid, aborts_map);
+        // 3. Splice the callee-aborts `materialise` skipped (the chain is
+        //    AbortResult-typed now).
+        for fid in unguarded {
+            splice_one_extracted_loop(program, fid, aborts_map);
+        }
         // 4. Propagate P's abort verdict through every host's dead
         //    consumption, via the GENERIC splice: `P` is now an
         //    `AbortResult`-returning callee, so a one-entry map `{P -> P}`
@@ -1022,6 +1034,24 @@ pub(super) fn count_calls_to(b: &Block, targets: &BTreeSet<FunId>) -> BTreeMap<F
     };
     c.visit_block(b);
     c.out
+}
+
+/// The helpers of a labeled block's loop chain that still wait for their
+/// callee-aborts: the loop, and the code after it when `materialise` left the
+/// block alone because it stands in another loop.
+pub(super) fn unguarded_in_labeled_chain(
+    program: &Program,
+    aborts_map: &AbortsMap,
+    types: &AbortsTypeIds,
+    loop_fid: FunId,
+    after_fid: FunId,
+) -> Vec<FunId> {
+    let after = &program.functions[&after_fid].body;
+    let mut unguarded = vec![loop_fid];
+    if reads_unguarded(program, types.option, aborts_map, true, after) {
+        unguarded.push(after_fid);
+    }
+    unguarded
 }
 
 /// True iff `L` or `A` calls any function with an `.aborts` companion
