@@ -7991,6 +7991,14 @@ fn a_return_in_or_after_a_loop_in_a_branch_has_no_verdict() {
              if (y == 5) return; };"
                 .to_string(),
         ),
+        (
+            "behind_nested",
+            "assert!(xs.length() > 0, 2); let mut j = 0; \
+             while (j < xs.length()) { let y = xs[j]; j = j + 1; let mut i = 0; \
+             while (i < xs.length()) { n = n + xs[i]; i = i + 1; }; check(y); }; \
+             if (n > 5) return;"
+                .to_string(),
+        ),
     ] {
         let source = format!(
             r#"module xslots::m;

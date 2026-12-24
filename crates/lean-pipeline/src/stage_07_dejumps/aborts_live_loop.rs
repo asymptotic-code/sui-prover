@@ -757,9 +757,10 @@ fn fold_live_threading(
 /// it and the code after them. They go round by calling it, so they carry and
 /// deliver what it does.
 ///
-/// None when the loop holds a source `return`: its value function goes on after
-/// the loop instead of returning, so its companion must stay rejected. Nor when
-/// a continuation leads back, which the callee-aborts splice does not reach.
+/// None when the loop, or the code after it, holds a source `return`: its value
+/// function goes on after the loop instead of returning, so its companion must
+/// stay rejected. Nor when a continuation leads back, which the callee-aborts
+/// splice does not reach.
 fn inner_loops(
     program: &Program,
     while_fid: FunId,
@@ -798,7 +799,15 @@ fn inner_loops(
         inner.push(fid);
     }
     let verdicts = AbortVerdictLeaves::new(program, abort_result_ty);
-    let returns = calls.keys().any(|fid| {
+    let mut after = BTreeSet::new();
+    let mut todo = vec![after_fid];
+    while let Some(fid) = todo.pop() {
+        if !verdicts.abort_result_fns.contains(&fid) && after.insert(fid) {
+            let body = &program.functions[&fid].body;
+            todo.extend(super::aborts_variant::count_calls_to(body, &helpers).into_keys());
+        }
+    }
+    let returns = calls.keys().chain(&after).any(|fid| {
         !verdicts.abort_result_fns.contains(fid)
             && verdicts.leaves_without_abort(&program.functions[fid].body)
     });
