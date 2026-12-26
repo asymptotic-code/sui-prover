@@ -155,13 +155,7 @@ impl FunctionTargetProcessor for VerificationAnalysisProcessor {
         // }
 
         // Rule 2: verify the function if it is within the target modules
-        let env = fun_env.module_env.env;
-        let target_modules = env.get_target_modules();
-
-        let is_in_target_module = target_modules
-            .iter()
-            .any(|menv| menv.get_id() == fun_env.module_env.get_id());
-        if is_in_target_module {
+        if fun_env.module_env.is_target() {
             let should_verify = if targets.spec_no_abort_check_mode() {
                 targets.is_function_spec(&fun_env.get_qualified_id())
                     && targets
