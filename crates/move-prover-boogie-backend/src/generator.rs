@@ -25,14 +25,16 @@ use move_model::{
 use move_stackless_bytecode::package_targets::{PackageTargets, SpecBackend};
 use move_stackless_bytecode::{
     escape_analysis::EscapeAnalysisProcessor,
+    function_target::FunctionData,
     function_target_pipeline::{
         FunctionHolderTarget, FunctionTargetPipeline, FunctionTargetsHolder,
     },
     number_operation::GlobalNumberOperationState,
     options::ProverOptions,
     pipeline_factory, spec_hierarchy,
+    stackless_bytecode_generator::StacklessBytecodeGenerator,
 };
-use std::{fs, path::Path, time::Instant};
+use std::{collections::BTreeMap, fs, path::Path, rc::Rc, time::Instant};
 
 /// Constant for the "local" run location value
 pub const RUN_ON_LOCAL: &str = "local";
@@ -46,7 +48,7 @@ pub struct FileOptions {
     pub boogie_options: Option<String>,
     pub timeout: Option<u64>,
     pub run_on: Option<String>,
-    pub targets: FunctionTargetsHolder,
+    pub targets: Rc<FunctionTargetsHolder>,
     pub qid: Option<QualifiedId<FunId>>,
     pub loc: Loc,
 }
@@ -206,6 +208,7 @@ fn run_check_only<W: WriteColor>(
         &options,
         env,
         targets,
+        &baseline_bytecode(env),
         FunctionHolderTarget::FunctionsAbortCheck,
     );
     check_errors(
@@ -222,6 +225,7 @@ async fn run_prover_spec_no_abort_check<W: WriteColor>(
     error_writer: &mut W,
     opt: &Options,
     targets: &PackageTargets,
+    baseline: &BaselineBytecode,
 ) -> anyhow::Result<bool> {
     let file_name = "spec_no_abort_check";
 
@@ -242,6 +246,7 @@ async fn run_prover_spec_no_abort_check<W: WriteColor>(
                 &options,
                 error_writer,
                 targets,
+                baseline,
                 mid,
                 AssertsMode::SpecNoAbortCheck,
             )
@@ -264,6 +269,7 @@ async fn run_prover_abort_check<W: WriteColor>(
     error_writer: &mut W,
     opt: &Options,
     package_targets: &PackageTargets,
+    baseline: &BaselineBytecode,
 ) -> anyhow::Result<bool> {
     if opt.prover.skip_fun_no_abort {
         return Ok(false);
@@ -276,6 +282,7 @@ async fn run_prover_abort_check<W: WriteColor>(
         &options,
         env,
         package_targets,
+        baseline,
         FunctionHolderTarget::FunctionsAbortCheck,
     );
 
@@ -360,25 +367,25 @@ async fn run_prover_abort_check<W: WriteColor>(
     return Ok(false);
 }
 
-fn generate_function_bpl<W: WriteColor>(
+/// The units of one spec, one per mode in `modes`. The bytecode does not depend on the mode,
+/// so it is transformed once and every unit is written from it.
+pub fn generate_function_bpls<W: WriteColor>(
     env: &GlobalEnv,
     options: &Options,
     error_writer: &mut W,
     package_targets: &PackageTargets,
+    baseline: &BaselineBytecode,
     qid: &QualifiedId<FunId>,
-    asserts_mode: AssertsMode,
-) -> anyhow::Result<FileOptions> {
+    modes: &[AssertsMode],
+) -> anyhow::Result<Vec<FileOptions>> {
     env.cleanup();
 
-    let file_name = format!(
-        "{}_{:?}",
-        env.get_function(*qid).get_full_name_str(),
-        asserts_mode
-    );
     let target_type = FunctionHolderTarget::Function(*qid);
-    let (mut targets, _) = create_and_process_bytecode(options, env, package_targets, target_type);
+    let (targets, _) =
+        create_and_process_bytecode(options, env, package_targets, baseline, target_type);
+    let targets = Rc::new(targets);
 
-    write_spec_hierarchy_logs(env, &targets, &options, asserts_mode);
+    spec_hierarchy::display_spec_hierarchy(env, &targets, Path::new(&options.output_path));
 
     check_errors(
         env,
@@ -421,21 +428,6 @@ fn generate_function_bpl<W: WriteColor>(
         }
     }
 
-    let (code_writer, types) = generate_boogie(
-        env,
-        &options,
-        &mut targets,
-        asserts_mode,
-        &extra_bpl_contents,
-        isolate_paths,
-    )?;
-
-    check_errors(
-        env,
-        &options,
-        error_writer,
-        "exiting with condition generation errors",
-    )?;
     // When --trace is active, ensure vcsSplitOnEveryAssert and vcsCores:1
     // are present so the trace display can show per-assertion progress.
     if options.backend.trace {
@@ -454,17 +446,40 @@ fn generate_function_bpl<W: WriteColor>(
         });
     }
 
-    Ok(FileOptions {
-        file_name,
-        code_writer,
-        types,
-        boogie_options,
-        timeout: targets.get_spec_timeout(qid).cloned(),
-        run_on: targets.get_spec_run_on(qid).cloned(),
-        loc: env.get_function(*qid).get_loc(),
-        targets,
-        qid: Some(*qid),
-    })
+    modes
+        .iter()
+        .map(|asserts_mode| {
+            let (code_writer, types) = generate_boogie(
+                env,
+                options,
+                &targets,
+                *asserts_mode,
+                &extra_bpl_contents,
+                isolate_paths,
+            )?;
+            check_errors(
+                env,
+                options,
+                error_writer,
+                "exiting with condition generation errors",
+            )?;
+            Ok(FileOptions {
+                file_name: format!(
+                    "{}_{:?}",
+                    env.get_function(*qid).get_full_name_str(),
+                    asserts_mode
+                ),
+                code_writer,
+                types,
+                boogie_options: boogie_options.clone(),
+                timeout: targets.get_spec_timeout(qid).cloned(),
+                run_on: targets.get_spec_run_on(qid).cloned(),
+                loc: env.get_function(*qid).get_loc(),
+                targets: targets.clone(),
+                qid: Some(*qid),
+            })
+        })
+        .collect()
 }
 
 fn generate_module_bpl<W: WriteColor>(
@@ -472,6 +487,7 @@ fn generate_module_bpl<W: WriteColor>(
     options: &Options,
     error_writer: &mut W,
     package_targets: &PackageTargets,
+    baseline: &BaselineBytecode,
     mid: &ModuleId,
     asserts_mode: AssertsMode,
 ) -> anyhow::Result<FileOptions> {
@@ -488,7 +504,8 @@ fn generate_module_bpl<W: WriteColor>(
         FunctionHolderTarget::Module(*mid)
     };
 
-    let (mut targets, _) = create_and_process_bytecode(options, env, package_targets, target_type);
+    let (targets, _) =
+        create_and_process_bytecode(options, env, package_targets, baseline, target_type);
 
     write_spec_hierarchy_logs(env, &targets, &options, asserts_mode);
 
@@ -508,7 +525,7 @@ fn generate_module_bpl<W: WriteColor>(
     let (code_writer, types) = generate_boogie(
         env,
         &options,
-        &mut targets,
+        &targets,
         asserts_mode,
         &extra_bpl_contents,
         false,
@@ -529,7 +546,7 @@ fn generate_module_bpl<W: WriteColor>(
         timeout: None,
         run_on: None,
         loc: env.get_module(*mid).get_loc(),
-        targets,
+        targets: Rc::new(targets),
         qid: None,
     })
 }
@@ -591,12 +608,15 @@ pub async fn run_prover<W: WriteColor>(
     targets: &PackageTargets,
     error_writer: &mut W,
 ) -> anyhow::Result<bool> {
-    let error = run_prover_spec_no_abort_check(env, error_writer, options, targets).await?;
+    let baseline = baseline_bytecode(env);
+
+    let error =
+        run_prover_spec_no_abort_check(env, error_writer, options, targets, &baseline).await?;
     if error {
         return Ok(true);
     }
 
-    let error = run_prover_abort_check(env, error_writer, options, targets).await?;
+    let error = run_prover_abort_check(env, error_writer, options, targets, &baseline).await?;
     if error {
         return Ok(true);
     }
@@ -613,57 +633,28 @@ pub async fn run_prover<W: WriteColor>(
 
     let files = match options.backend.boogie_file_mode {
         BoogieFileMode::Function => {
-            let mut result = Vec::new();
-            result.extend(
-                targets
-                    .target_specs()
-                    .iter()
-                    .map(|qid| {
-                        generate_function_bpl(
-                            env,
-                            options,
-                            error_writer,
-                            targets,
-                            qid,
-                            AssertsMode::Check,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-            result.extend(
-                targets
-                    .target_specs()
-                    .iter()
-                    .map(|qid| {
-                        generate_function_bpl(
-                            env,
-                            options,
-                            error_writer,
-                            targets,
-                            qid,
-                            AssertsMode::Assume,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-            result.extend(
-                targets
-                    .target_specs()
-                    .iter()
-                    .map(|qid| {
-                        generate_function_bpl(
-                            env,
-                            options,
-                            error_writer,
-                            targets,
-                            qid,
-                            AssertsMode::SpecNoAbortCheck,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-
-            result
+            let modes = [
+                AssertsMode::Check,
+                AssertsMode::Assume,
+                AssertsMode::SpecNoAbortCheck,
+            ];
+            let mut result: Vec<Vec<FileOptions>> = modes.iter().map(|_| Vec::new()).collect();
+            for qid in targets.target_specs() {
+                let units = generate_function_bpls(
+                    env,
+                    options,
+                    error_writer,
+                    targets,
+                    &baseline,
+                    qid,
+                    &modes,
+                )?;
+                for (files, unit) in result.iter_mut().zip(units) {
+                    files.push(unit);
+                }
+            }
+            // Every spec's Check runs before any spec's Assume.
+            result.into_iter().flatten().collect()
         }
         BoogieFileMode::Module => {
             let mut result = Vec::new();
@@ -677,6 +668,7 @@ pub async fn run_prover<W: WriteColor>(
                             options,
                             error_writer,
                             targets,
+                            &baseline,
                             mid,
                             AssertsMode::Check,
                         )
@@ -693,6 +685,7 @@ pub async fn run_prover<W: WriteColor>(
                             options,
                             error_writer,
                             targets,
+                            &baseline,
                             mid,
                             AssertsMode::Assume,
                         )
@@ -709,6 +702,7 @@ pub async fn run_prover<W: WriteColor>(
                             options,
                             error_writer,
                             targets,
+                            &baseline,
                             mid,
                             AssertsMode::SpecNoAbortCheck,
                         )
@@ -942,11 +936,30 @@ fn write_spec_hierarchy_logs(
     }
 }
 
+/// Every function's stackless bytecode before any pass. Generated once per run: each unit
+/// starts from all of it, so generating it per unit costs specs times package size.
+pub type BaselineBytecode = BTreeMap<QualifiedId<FunId>, FunctionData>;
+
+pub fn baseline_bytecode(env: &GlobalEnv) -> BaselineBytecode {
+    env.get_modules()
+        .flat_map(|module_env| {
+            module_env
+                .get_functions()
+                .map(|func_env| {
+                    let data = StacklessBytecodeGenerator::new(&func_env).generate_function();
+                    (func_env.get_qualified_id(), data)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 /// Create bytecode and process it.
 pub fn create_and_process_bytecode(
     options: &Options,
     env: &GlobalEnv,
     package_targets: &PackageTargets,
+    baseline: &BaselineBytecode,
     target_type: FunctionHolderTarget,
 ) -> (FunctionTargetsHolder, Option<String>) {
     let mut targets =
@@ -969,7 +982,8 @@ pub fn create_and_process_bytecode(
             fs::write(&dump_file, module_env.disassemble()).expect("dumping disassembled module");
         }
         for func_env in module_env.get_functions() {
-            targets.add_target(&func_env);
+            let data = baseline[&func_env.get_qualified_id()].clone();
+            targets.add_target_data(&func_env, data);
         }
     }
     targets.resolve_loop_invariants(env);
