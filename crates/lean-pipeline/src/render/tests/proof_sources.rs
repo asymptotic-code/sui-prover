@@ -1457,6 +1457,51 @@ fn a_source_proofs_library_without_a_helpers_directory_still_builds() {
     );
 }
 
+/// Without the raised recursion depth, Lake stops loading the lakefile past
+/// about 1,500 roots, and then no check of the package can run.
+#[test]
+fn a_source_proofs_library_with_thousands_of_roots_loads() {
+    let temp = tempfile::tempdir().unwrap();
+    let overlay = temp.path().join("lean");
+    let output = temp.path().join("output");
+    std::fs::create_dir_all(&output).unwrap();
+    std::fs::create_dir_all(overlay.join("Proofs")).unwrap();
+    let roots = (0..3000)
+        .map(|index| format!("Playground.Math_Proofs.f{index}_correct"))
+        .collect::<Vec<_>>();
+    let library = crate::render::source_proofs_library(&output, &overlay, &roots).unwrap();
+    assert!(
+        library.starts_with(
+            "set_option maxRecDepth 100000 in\n@[default_target]\nlean_lib SourceProofs where\n"
+        ),
+        "{}",
+        &library[..200]
+    );
+    std::fs::write(
+        output.join("lakefile.lean"),
+        format!("import Lake\nopen Lake DSL\npackage large where\n\n{library}"),
+    )
+    .unwrap();
+    std::fs::write(
+        output.join("lean-toolchain"),
+        crate::render::GENERATED_LEAN_TOOLCHAIN,
+    )
+    .unwrap();
+
+    // `lake env` loads the lakefile and builds nothing.
+    let output = std::process::Command::new("lake")
+        .arg("env")
+        .current_dir(&output)
+        .output()
+        .expect("run lake env");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 /// Foxy leaves an untouched stub out of its proof inputs by matching this text
 /// (`foxy/skills/lean_backend/proof_stubs.py`); the fixture is the contract.
 #[test]

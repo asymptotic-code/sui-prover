@@ -3183,7 +3183,12 @@ fn source_proofs_library(
             });
         }
     };
-    let mut library = String::from("@[default_target]\nlean_lib SourceProofs where\n");
+    // Lake compiles `roots` and `globs` as array literals. Past about 1,500
+    // entries that needs a recursion depth of about five per entry, far over
+    // the default of 512, and the lakefile stops loading.
+    let mut library = String::from(
+        "set_option maxRecDepth 100000 in\n@[default_target]\nlean_lib SourceProofs where\n",
+    );
     library.push_str(&format!(
         "  srcDir := \"{}\"\n",
         lake_path_literal(&path_relative_to(output_dir, source_dir))
