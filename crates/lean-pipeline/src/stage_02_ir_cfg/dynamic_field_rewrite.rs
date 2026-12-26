@@ -206,23 +206,34 @@ fn prefix_is_world_reconstructable(
 /// a SECOND df anchor (a genuine `df<DFKey, Struct>`-into-another-df): the
 /// `df_anchors.len() == 1` check below keeps those on the non-world path,
 /// where the inner df can't be reconstructed inline.
-fn hyper_has_df_mapkey(edge: &crate::ir::borrow::BorrowEdge, program: &Program) -> bool {
+///
+/// `node_is_uid`: the writeback's parent is itself a UID, which a helper
+/// taking `&mut UID` was handed (`fun slot_mut(id: &mut UID, k): &mut Slot`).
+/// The path then starts at the df key, with no `.structField` in front of it.
+fn hyper_has_df_mapkey(
+    edge: &crate::ir::borrow::BorrowEdge,
+    node_is_uid: bool,
+    program: &Program,
+) -> bool {
     use crate::ir::borrow::BorrowEdge;
     if hyper_has_df_bag_mapkey(edge, program) {
         return true;
     }
     let edges = match edge {
-        BorrowEdge::Hyper(es) => es,
+        BorrowEdge::Hyper(es) => es.as_slice(),
+        BorrowEdge::MapKey { .. } => std::slice::from_ref(edge),
         _ => return false,
     };
-    // The df anchor is a `.mapKey` preceded by a `.structField` into an
-    // `object::UID` field. There must be EXACTLY ONE -- a second df
-    // anchor (emode's `df<DFKey, Struct>` descending into an inner df)
-    // genuinely can't be reconstructed inline and stays on the
-    // non-world-threaded path.
+    // The df anchor is a `.mapKey` on a UID: the parent itself, or a
+    // `.structField` into an `object::UID` field. There must be EXACTLY
+    // ONE -- a second df anchor (emode's `df<DFKey, Struct>` descending
+    // into an inner df) genuinely can't be reconstructed inline and stays
+    // on the non-world-threaded path.
     let edge_into_uid = |i: usize| -> bool {
-        i >= 1
-            && match &edges[i - 1] {
+        if i == 0 {
+            node_is_uid
+        } else {
+            match &edges[i - 1] {
                 BorrowEdge::StructField {
                     struct_id,
                     field_index,
@@ -233,6 +244,7 @@ fn hyper_has_df_mapkey(edge: &crate::ir::borrow::BorrowEdge, program: &Program) 
                     .map_or(false, |f| is_uid_type(&f.field_type, program)),
                 _ => false,
             }
+        }
     };
     let df_anchors: Vec<usize> = (0..edges.len())
         .filter(|&i| matches!(edges[i], BorrowEdge::MapKey { .. }) && edge_into_uid(i))
@@ -288,9 +300,11 @@ fn hyper_has_df_mapkey(edge: &crate::ir::borrow::BorrowEdge, program: &Program) 
             // hides in the trailing (a real nested df<DFKey, Struct>-into-df
             // is still excluded), so every trailing mapKey here is an
             // in-value List-backed map, which `render_nested_df_field_update`
-            // reconstructs (falling back to identity for anything it can't,
-            // matching the prior drop -- never a new render error).
-            BorrowEdge::StructField { .. } | BorrowEdge::VecIndex | BorrowEdge::MapKey { .. } => {}
+            // reconstructs (a container it can't is a render error).
+            BorrowEdge::StructField { .. }
+            | BorrowEdge::EnumField { .. }
+            | BorrowEdge::VecIndex
+            | BorrowEdge::MapKey { .. } => {}
             _ => return false,
         }
     }
@@ -418,7 +432,7 @@ struct RouteCtx<'a> {
     df_mod: crate::ir::ModId,
     fids: StoreFids,
     uid_vars: std::collections::HashSet<crate::ir::VarId>,
-    key_for_var: std::collections::HashMap<crate::ir::VarId, (Expr, Type, Type)>,
+    keys: BorrowKeys,
     /// Structs that (transitively) contain a `Bag` / `ObjectBag`, hence
     /// are excluded from the closed `TyCode` universe. A df whose VALUE
     /// type references one of these is NOT routed to the World store_*
@@ -496,15 +510,37 @@ fn call_result_is_uid(program: &Program, fun: crate::ir::FunId) -> bool {
     }
 }
 
+type BorrowKey = (Expr, Type, Type);
+
+/// The keys of a body's map-key borrows. `by_ref` is keyed by the reference a
+/// borrow makes; `None` marks one a call returned, whose key is in its path
+/// and at no borrow site here. `by_base` is keyed by the borrowed-from var and
+/// keeps the last borrow, for a reference that reaches its writeback under
+/// another name.
+#[derive(Default)]
+struct BorrowKeys {
+    by_ref: std::collections::HashMap<VarId, Option<BorrowKey>>,
+    by_base: std::collections::HashMap<VarId, BorrowKey>,
+}
+
+impl BorrowKeys {
+    fn written_back(&self, child: &VarId, base: &VarId) -> Option<&BorrowKey> {
+        match self.by_ref.get(child) {
+            Some(key) => key.as_ref(),
+            None => self.by_base.get(base),
+        }
+    }
+}
+
 /// Walk a function body recording (a) vars bound to a `BorrowField` of an
 /// `object::UID` field -- the df "anchor" UIDs -- and (b) the key for each
-/// `BorrowMapKey` keyed by its base var (the WriteBack edge doesn't carry
-/// the key value, only its type, so we recover it from the borrow site).
+/// `BorrowMapKey` (the WriteBack edge doesn't carry the key value, only its
+/// type, so we recover it from the borrow site).
 fn collect_uid_info(
     program: &Program,
     b: &Block,
     uid_vars: &mut std::collections::HashSet<crate::ir::VarId>,
-    key_for_var: &mut std::collections::HashMap<crate::ir::VarId, (Expr, Type, Type)>,
+    keys: &mut BorrowKeys,
 ) {
     for st in &b.stmts {
         if let Stmt::Let { pattern, value } = st {
@@ -534,6 +570,11 @@ fn collect_uid_info(
                     }
                 }
             }
+            if let Expr::Call { .. } = value {
+                for v in pattern.iter().flatten() {
+                    keys.by_ref.insert(v.clone(), None);
+                }
+            }
             if let Expr::Borrow {
                 step:
                     PathStep::MapKey {
@@ -545,11 +586,12 @@ fn collect_uid_info(
                 base,
             } = value
             {
+                let borrow_key = ((**key).clone(), key_type.clone(), value_type.clone());
+                if let [Some(v)] = pattern.as_slice() {
+                    keys.by_ref.insert(v.clone(), Some(borrow_key.clone()));
+                }
                 if let Expr::Var(bv) = base.as_ref() {
-                    key_for_var.insert(
-                        bv.clone(),
-                        ((**key).clone(), key_type.clone(), value_type.clone()),
-                    );
+                    keys.by_base.insert(bv.clone(), borrow_key);
                 }
             }
         }
@@ -557,7 +599,7 @@ fn collect_uid_info(
             Stmt::Let { value, .. } => value,
             Stmt::Eval(e) => e,
         };
-        collect_uid_info_nested(program, val, uid_vars, key_for_var);
+        collect_uid_info_nested(program, val, uid_vars, keys);
     }
 }
 
@@ -565,7 +607,7 @@ fn collect_uid_info_nested(
     program: &Program,
     e: &Expr,
     uid_vars: &mut std::collections::HashSet<crate::ir::VarId>,
-    key_for_var: &mut std::collections::HashMap<crate::ir::VarId, (Expr, Type, Type)>,
+    keys: &mut BorrowKeys,
 ) {
     match e {
         Expr::If {
@@ -573,20 +615,20 @@ fn collect_uid_info_nested(
             else_branch,
             ..
         } => {
-            collect_uid_info(program, then_branch, uid_vars, key_for_var);
-            collect_uid_info(program, else_branch, uid_vars, key_for_var);
+            collect_uid_info(program, then_branch, uid_vars, keys);
+            collect_uid_info(program, else_branch, uid_vars, keys);
         }
         Expr::While { header, body, .. } => {
-            collect_uid_info(program, header, uid_vars, key_for_var);
-            collect_uid_info(program, body, uid_vars, key_for_var);
+            collect_uid_info(program, header, uid_vars, keys);
+            collect_uid_info(program, body, uid_vars, keys);
         }
         Expr::Match { cases, .. } => {
             for a in cases {
-                collect_uid_info(program, &a.body, uid_vars, key_for_var);
+                collect_uid_info(program, &a.body, uid_vars, keys);
             }
         }
         Expr::Quantifier { body, .. } | Expr::LabeledBlock { body, .. } => {
-            collect_uid_info(program, body, uid_vars, key_for_var)
+            collect_uid_info(program, body, uid_vars, keys)
         }
         _ => {}
     }
@@ -679,8 +721,8 @@ pub fn route_df_to_world(program: &mut Program) {
             },
         );
         let mut uid_vars = std::collections::HashSet::new();
-        let mut key_for_var = std::collections::HashMap::new();
-        collect_uid_info(program, &body, &mut uid_vars, &mut key_for_var);
+        let mut keys = BorrowKeys::default();
+        collect_uid_info(program, &body, &mut uid_vars, &mut keys);
         // A dynamic field borrowed directly off a `&mut UID` (or `UID`)
         // PARAMETER is just as much a World-routed df as one off `self.id`:
         // e.g. `assert_not_equal_and_set(id: &mut UID, name, v)` does
@@ -701,7 +743,7 @@ pub fn route_df_to_world(program: &mut Program) {
             df_mod,
             fids: StoreFids { ..fids },
             uid_vars,
-            key_for_var,
+            keys,
             bag_ids: &bag_ids,
             option_fids,
         };
@@ -1224,7 +1266,7 @@ fn route_block(b: &mut Block, ctx: &RouteCtx) {
                 };
                 if let Some(nv) = nv {
                     if ctx.uid_vars.contains(&nv) {
-                        if let Some((key, kt, vt)) = ctx.key_for_var.get(&nv) {
+                        if let Some((key, kt, vt)) = ctx.keys.written_back(child, &nv) {
                             // bag-valued -> store_bag_set; everything
                             // else (incl. bag-containing structs) -> set.
                             let set_fid = if value_is_bag(vt, ctx.program) {
@@ -1420,11 +1462,14 @@ fn route_block(b: &mut Block, ctx: &RouteCtx) {
         // `world` is re-produced. (Simple in-function df ops are already
         // converted to store_*/store_bag_* Calls in the sites above.)
         if let Stmt::Let {
-            value: Expr::WriteBack { edge, world, .. },
+            value: Expr::WriteBack {
+                node, edge, world, ..
+            },
             ..
         } = &mut stmt
         {
-            if world.is_none() && hyper_has_df_mapkey(edge, ctx.program) {
+            let node_is_uid = borrownode_var(node).is_some_and(|v| ctx.uid_vars.contains(v));
+            if world.is_none() && hyper_has_df_mapkey(edge, node_is_uid, ctx.program) {
                 *world = Some(crate::stage_04_effects::common::world_varid());
             }
         }

@@ -1,7 +1,7 @@
 //! Borrow-source machinery (split from `expr/mod.rs`,
 //! `plans/lean-pipeline/renderer-split.md`).
 
-use super::{BorrowMutOrigin, RuntimeBorrowSource};
+use super::{BorrowMutOrigin, ExprCtx, RuntimeBorrowSource};
 use crate::ir::visit::Visitor;
 use crate::ir::{Block, BlockTail, BorrowNode, Const, Expr, FunId, Program, Stmt, Type, VarId};
 use ethnum::U256;
@@ -662,6 +662,48 @@ fn threaded_mut_slots(program: &Program, fid: FunId) -> Vec<(usize, usize)> {
         .filter(|((_, arg_ty), (_, slot_ty))| arg_ty == slot_ty)
         .map(|((arg, _), (slot, _))| (arg, *slot))
         .collect()
+}
+
+/// Whether `child` is a reference exactly as the call that borrowed it returned
+/// it, so writing it back changes nothing. A write rebinds the variable.
+pub(in crate::render) fn returned_unwritten(child: &Expr, ctx: &ExprCtx<'_>) -> bool {
+    struct W<'a> {
+        program: &'a Program,
+        child: &'a VarId,
+        found: bool,
+    }
+    impl Visitor for W<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            if let Stmt::Let {
+                pattern,
+                value: Expr::Call { fun, .. },
+            } = s
+            {
+                let slot = pattern.iter().position(|v| v.as_ref() == Some(self.child));
+                if let (Some(slot), Some(callee)) = (slot, self.program.lookup_callee(*fun)) {
+                    let params = &callee.signature().params;
+                    let muts = params.iter().filter(|p| mut_inner(&p.ty).is_some()).count();
+                    let threaded = threaded_mut_slots(self.program, *fun);
+                    self.found |=
+                        threaded.len() == muts && threaded.iter().all(|(_, s)| *s != slot);
+                }
+            }
+            crate::ir::visit::walk_stmt_default(self, s);
+        }
+    }
+    let (Some(child), Some(function)) = (
+        plain_var(child),
+        ctx.program.functions.get(&ctx.current_fn_id),
+    ) else {
+        return false;
+    };
+    let mut w = W {
+        program: ctx.program,
+        child,
+        found: false,
+    };
+    w.visit_block(&function.body);
+    w.found
 }
 
 /// Which result slot of a call is the container passed as which argument.
