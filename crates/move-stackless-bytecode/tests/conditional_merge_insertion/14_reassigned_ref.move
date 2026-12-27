@@ -30,8 +30,8 @@ module 0x42::reassigned_ref {
         r.paid = 8;
     }
 
-    // `best` stands for `cur` after the inner `if` and loses it at the outer one. `best = cur` is not
-    // repeated there: `cur` does not have its own write, and `best` has the value it needs.
+    // `best` stands for `cur` after the inner `if` and loses it at the outer one. The code assigns it
+    // from `a` or from `b`, so `best = cur` would be new and is not added. `best` is right without it.
     fun taken_from_another(
         a: &mut Slot, b: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool,
     ) {
@@ -55,7 +55,8 @@ module 0x42::reassigned_ref {
         due
     }
 
-    // The same with `s`, for which nothing stands after `r = w`.
+    // After `r = w` only `s` is left to stand for `q`, which the code assigns from `r`. So `q = s`
+    // would be new too.
     fun source_not_taken_back(
         x: &mut Slot, y: &mut Slot, z: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool, e: bool,
     ): u64 {
@@ -70,7 +71,7 @@ module 0x42::reassigned_ref {
         q.due
     }
 
-    // Nor is `u = s` repeated. If `u` might have been taken from `s`, the write to `s.due` would wait
+    // Nor is `u = s` added. If `u` might have been taken from `s`, the write to `s.due` would wait
     // for `u` where `u` is `x`, and be lost. `s = s` keeps `s` in use up to there.
     #[allow(unused_assignment)]
     fun not_taken_from_another(
@@ -87,5 +88,21 @@ module 0x42::reassigned_ref {
         };
         s = s;
         u.paid = 8;
+    }
+
+    // `best = cur` is repeated in front of `best.paid = 8`. What `best` is assigned from later does not
+    // matter there.
+    fun assigned_again_later(
+        x: &mut Slot, y: &mut Slot, z: &mut Slot, w: &mut Slot, c: bool, d: bool,
+    ) {
+        let mut cur;
+        if (c) { cur = x } else { cur = y };
+        let mut best = w;
+        if (d) { best = cur; best.due = 7 };
+        best.paid = 8;
+        cur = z;
+        cur.paid = 3;
+        best = cur;
+        best.due = 1;
     }
 }

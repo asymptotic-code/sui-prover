@@ -6,7 +6,7 @@ exiting with verification errors
 error: prover::ensures does not hold
    ┌─ tests/inputs/mut_ref_choice/reassigned_ref_part.fail.move:23:5
    │
-23 │     ensures(x.due == old_due);
-   │     ^^^^^^^^^^^^^^^^^^^^^^^^^
+23 │     ensures(c || x.due == old_due);
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    │
    =     at tests/inputs/mut_ref_choice/reassigned_ref_part.fail.move:20: part_read_later_spec

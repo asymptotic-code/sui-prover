@@ -15,11 +15,11 @@ fun part_read_later(x: &mut Slot, y: &mut Slot, c: bool): u64 {
     due
 }
 
-// False: `*p = 7` stays in `x`.
+// False: with `c` false, `*p = 7` stays in `x`.
 #[mode(spec), ext(spec(prove))]
 fun part_read_later_spec(x: &mut Slot, y: &mut Slot, c: bool): u64 {
     let old_due = x.due;
     let due = part_read_later(x, y, c);
-    ensures(x.due == old_due);
+    ensures(c || x.due == old_due);
     due
 }

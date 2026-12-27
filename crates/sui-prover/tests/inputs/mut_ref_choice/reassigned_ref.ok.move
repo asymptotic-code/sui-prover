@@ -96,8 +96,8 @@ fun swapped_spec(x: &mut Slot, y: &mut Slot) {
     ensures(y.paid == if (a > b) 1 else 2);
 }
 
-// `best` stands for `cur` after the inner `if` and loses it at the outer one. `best = cur` is not
-// repeated there: `cur` does not have its own write, and `best` has the value it needs.
+// `best` stands for `cur` after the inner `if` and loses it at the outer one. The code assigns it
+// from `a` or from `b`, so `best = cur` would be new and is not added. `best` is right without it.
 fun taken_from_another(
     a: &mut Slot, b: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool,
 ) {
@@ -150,14 +150,16 @@ fun part_read_later_spec(x: &mut Slot, y: &mut Slot, c: bool): u64 {
     due
 }
 
-// The same with `s`, for which nothing stands after `r = w`.
+// After `r = w` only `s` is left to stand for `q`, which the code assigns from `r`. So `q = s`
+// would be new too.
+#[allow(unused_mut_parameter)]
 fun source_not_taken_back(
     x: &mut Slot, y: &mut Slot, z: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool, e: bool,
 ): u64 {
     let mut r = x;
     if (e) { r = y };
     let mut q = z;
-    let mut s;
+    let s;
     if (c) {
         if (d) { s = r; s.due = 7; q = s; r = w; r.paid = 5 } else { s = w; s.paid = 6; q = s };
         *n = 1;
@@ -178,7 +180,7 @@ fun source_not_taken_back_spec(
     due
 }
 
-// Nor is `u = s` repeated. If `u` might have been taken from `s`, the write to `s.due` would wait
+// Nor is `u = s` added. If `u` might have been taken from `s`, the write to `s.due` would wait
 // for `u` where `u` is `x`, and be lost. `s = s` keeps `s` in use up to there.
 #[allow(unused_assignment)]
 fun not_taken_from_another(
@@ -208,4 +210,38 @@ fun not_taken_from_another_spec(
     ensures(z.due == if (!c && d) 7 else old_z.due);
     ensures(w.due == if (!c && !d) 7 else old_w.due);
     ensures(x.paid == if (c) old_x.paid else 8);
+}
+
+// `best = cur` is repeated in front of `best.paid = 8`. What `best` is assigned from later does not
+// matter there.
+fun assigned_again_later(
+    x: &mut Slot, y: &mut Slot, z: &mut Slot, w: &mut Slot, c: bool, d: bool,
+) {
+    let mut cur;
+    if (c) { cur = x } else { cur = y };
+    let mut best = w;
+    if (d) { best = cur; best.due = 7 };
+    best.paid = 8;
+    cur = z;
+    cur.paid = 3;
+    best = cur;
+    best.due = 1;
+}
+
+#[mode(spec), ext(spec(prove))]
+fun assigned_again_later_spec(
+    x: &mut Slot, y: &mut Slot, z: &mut Slot, w: &mut Slot, c: bool, d: bool,
+) {
+    let old_x = *x;
+    let old_y = *y;
+    let old_w = *w;
+    assigned_again_later(x, y, z, w, c, d);
+    ensures(x.due == if (c && d) 7 else old_x.due);
+    ensures(x.paid == if (c && d) 8 else old_x.paid);
+    ensures(y.due == if (!c && d) 7 else old_y.due);
+    ensures(y.paid == if (!c && d) 8 else old_y.paid);
+    ensures(z.due == 1);
+    ensures(z.paid == 3);
+    ensures(w.due == old_w.due);
+    ensures(w.paid == if (d) old_w.paid else 8);
 }

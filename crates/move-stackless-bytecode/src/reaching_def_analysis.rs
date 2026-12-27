@@ -31,6 +31,8 @@ type DefMap = BTreeMap<TempIndex, BTreeSet<TempIndex>>;
 #[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Default)]
 pub struct ReachingDefState {
     pub map: DefMap,
+    /// The assignments of each mutable reference which may reach here.
+    assigned_at: BTreeMap<TempIndex, BTreeSet<CodeOffset>>,
 }
 
 /// The annotation for reaching definitions. For each code position, we have a map of local
@@ -88,10 +90,11 @@ impl ReachingDefProcessor {
     /// does not. After it `r` stands for itself. Assigned again there, it has the write too.
     /// Where the code can also go elsewhere from there, this changes nothing.
     ///
-    /// Only an assignment the code already has is made again. `s = r; q = s` becomes `q = r`, so
-    /// `q = s` would be new where only `s` is left to stand for `q`. It could take an old value
-    /// from `s`. And a write still waiting in `s` would be lost on a path where `q` is not taken
-    /// from it. So `q` keeps its own value there, which lacks what was written through `s`.
+    /// Only an assignment the code already has is made again: each one which may reach the join
+    /// must take the same source. `s = r; q = s` becomes `q = r`, so `q = s` would be new where
+    /// only `s` is left to stand for `q`. It could take an old value from `s`. And a write still
+    /// waiting in `s` would be lost on a path where `q` is not taken from it. So `q` keeps its
+    /// own value there, which lacks what was written through `s`.
     fn lost_at_joins(
         target: &FunctionTarget<'_>,
         defs: &ReachingDefAnnotation,
@@ -99,24 +102,19 @@ impl ReachingDefProcessor {
         let code = target.get_bytecode();
         let labels = Bytecode::label_offsets(code);
         let analyzer = ReachingDefAnalysis {
-            _target: target.clone(),
+            target: target.clone(),
             borrowed_locals: Self::borrowed_locals(code),
         };
         let mut lost: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
-        // Pairs `(q, s)` where `s` stands for `q`, but `q` is assigned from something else.
-        let mut not_assigned = BTreeSet::new();
+        // After propagation, does the assignment at `offset` take its value from `source`?
+        let assigns = |offset: &CodeOffset, source: TempIndex| {
+            matches!(&code[*offset as usize], Bytecode::Assign(_, _, src, AssignKind::Store)
+                if Self::get_propagated_local(*src, &defs.0[offset]) == source)
+        };
         for (pc, before) in &defs.0 {
             let bytecode = &code[*pc as usize];
             let mut after = before.clone();
             analyzer.execute(&mut after, bytecode, *pc);
-            if let Bytecode::Assign(_, dest, src, kind) = bytecode {
-                let assigned = Self::get_propagated_local(*src, before);
-                for alias in after.map.get(dest).into_iter().flatten() {
-                    if *alias != assigned || *kind != AssignKind::Store {
-                        not_assigned.insert((*dest, *alias));
-                    }
-                }
-            }
             for succ in Bytecode::get_successors(*pc, code, &labels) {
                 if !matches!(code[succ as usize], Bytecode::Label(..)) {
                     continue;
@@ -126,15 +124,14 @@ impl ReachingDefProcessor {
                         && !defs.0[&succ].map.contains_key(local)
                     {
                         let source = Self::get_propagated_local(*local, &after);
-                        lost.entry(*pc).or_default().insert((*local, source));
+                        let assigned_at = &after.assigned_at[local];
+                        if assigned_at.iter().all(|at| assigns(at, source)) {
+                            lost.entry(*pc).or_default().insert((*local, source));
+                        }
                     }
                 }
             }
         }
-        for copies in lost.values_mut() {
-            copies.retain(|copy| !not_assigned.contains(copy));
-        }
-        lost.retain(|_, copies| !copies.is_empty());
         lost
     }
 
@@ -196,12 +193,13 @@ impl ReachingDefProcessor {
     ) -> BTreeMap<CodeOffset, ReachingDefState> {
         let cfg = StacklessControlFlowGraph::new_forward(&data.code);
         let analyzer = ReachingDefAnalysis {
-            _target: FunctionTarget::new(func_env, &data),
+            target: FunctionTarget::new(func_env, &data),
             borrowed_locals: Self::borrowed_locals(&data.code),
         };
         let block_state_map = analyzer.analyze_function(
             ReachingDefState {
                 map: BTreeMap::new(),
+                assigned_at: BTreeMap::new(),
             },
             &data.code,
             &cfg,
@@ -252,7 +250,7 @@ impl FunctionTargetProcessor for ReachingDefProcessor {
 }
 
 struct ReachingDefAnalysis<'a> {
-    _target: FunctionTarget<'a>,
+    target: FunctionTarget<'a>,
     borrowed_locals: BTreeSet<TempIndex>,
 }
 
@@ -262,7 +260,7 @@ impl TransferFunctions for ReachingDefAnalysis<'_> {
     type State = ReachingDefState;
     const BACKWARD: bool = false;
 
-    fn execute(&self, state: &mut ReachingDefState, instr: &Bytecode, _offset: CodeOffset) {
+    fn execute(&self, state: &mut ReachingDefState, instr: &Bytecode, offset: CodeOffset) {
         use Bytecode::*;
 
         for dest in instr.dests() {
@@ -271,6 +269,9 @@ impl TransferFunctions for ReachingDefAnalysis<'_> {
 
         match instr {
             Assign(_, dest, src, _) => {
+                if self.target.get_local_type(*dest).is_mutable_reference() {
+                    state.assigned_at.insert(*dest, BTreeSet::from([offset]));
+                }
                 if !self.borrowed_locals.contains(dest) && !self.borrowed_locals.contains(src) {
                     state.def_alias(*dest, *src);
                 }
@@ -288,6 +289,14 @@ impl DataflowAnalysis for ReachingDefAnalysis<'_> {}
 impl AbstractDomain for ReachingDefState {
     fn join(&mut self, other: &Self) -> JoinResult {
         let mut result = JoinResult::Unchanged;
+        for (local, offsets) in &other.assigned_at {
+            let known = self.assigned_at.entry(*local).or_default();
+            let before = known.len();
+            known.extend(offsets);
+            if known.len() != before {
+                result = JoinResult::Changed;
+            }
+        }
         // intersection: only keep keys that exist in both, with intersected values
         for idx in self.map.keys().cloned().collect_vec() {
             if let Some(other_aliases) = other.map.get(&idx) {
@@ -326,6 +335,7 @@ impl ReachingDefState {
     // kill(dest): remove entry for dest and remove dest from all entries
     fn kill(&mut self, dest: TempIndex) {
         self.map.remove(&dest);
+        self.assigned_at.remove(&dest);
         self.map.retain(|_, aliases| {
             aliases.remove(&dest);
             !aliases.is_empty()
