@@ -159,6 +159,8 @@ impl ReachingDefProcessor {
                     before.clone()
                 });
             let partly_replaced = Self::partly_replaced(&analyzer.target, &data.code, &states);
+            // Every other round adds a local, so this ends: one that is listed is never an
+            // alias again, and what is no alias is not replaced.
             if partly_replaced.is_empty() {
                 return states;
             }

@@ -16,4 +16,16 @@ module 0x42::reassigned_ref {
         r.due = 7;
         r.paid = 8;
     }
+
+    // `s` is a copy of `r`. Only once `r` keeps its own name does that copy lose its source
+    // where `r` is assigned again, so it is found in a second round.
+    fun through_another(x: &mut Slot, y: &mut Slot, z: &mut Slot, c: bool) {
+        let mut r = x;
+        r.due = 1;
+        let s = r;
+        s.due = 2;
+        if (c) r = y else r = z;
+        r.due = 3;
+        s.paid = 4;
+    }
 }
