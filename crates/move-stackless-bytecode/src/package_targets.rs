@@ -962,6 +962,10 @@ impl PackageTargets {
     fn system_spec(qid: &QualifiedId<FunId>, env: &GlobalEnv) -> bool {
         let func_env = env.get_function(*qid);
         let module_env = &func_env.module_env;
+        if func_env.is_target() && !module_env.is_target() {
+            // A package wrote it in an `extend module` of the prover's module: it is that package's.
+            return false;
+        }
         if module_env.get_name().addr() == &0u16.into() {
             let module_name = module_env
                 .get_name()

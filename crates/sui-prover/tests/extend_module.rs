@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 use sui_prover::build_model::move_model_for_package_legacy_unlocked;
 
-const DEPENDENCY: &str = r#"module base::counter {
+const COUNTER: &str = r#"module base::counter {
     public fun bump(x: u64): u64 {
         x
     }
@@ -20,8 +20,9 @@ const DEPENDENCY: &str = r#"module base::counter {
         x
     }
 }
+"#;
 
-module base::counter_specs {
+const COUNTER_SPECS: &str = r#"module base::counter_specs {
     #[mode(spec)]
     use base::counter;
 
@@ -56,9 +57,13 @@ fn write_package(dir: &Path, manifest: String, source: &str) {
     fs::write(dir.join("sources/m.move"), source).unwrap();
 }
 
-/// Runs the prover on a package that holds nothing but the extension. Returns its verdict with
+/// Runs the prover on a package that holds nothing but `extension`. Returns its verdict with
 /// the diagnostics, and the procedures Boogie is asked to verify, one line each.
-fn run_on_extension(configure: impl FnOnce(&mut Options)) -> (Result<String, String>, String) {
+fn run_on_extension(
+    dependency: &str,
+    extension: &str,
+    configure: impl FnOnce(&mut Options),
+) -> (Result<String, String>, String) {
     let temp = tempfile::tempdir().unwrap();
     let prover_package = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../packages/sui-prover")
@@ -81,7 +86,7 @@ SuiProver = {{ local = "{prover_package}", override = true }}
 base = "0x42"
 "#
         ),
-        DEPENDENCY,
+        dependency,
     );
     let root = temp.path().join("root");
     write_package(
@@ -96,7 +101,7 @@ Base = {{ local = "../base" }}
 SuiProver = {{ local = "{prover_package}", override = true }}
 "#
         ),
-        EXTENSION,
+        extension,
     );
 
     let mut config = MoveBuildConfig::default();
@@ -140,13 +145,19 @@ SuiProver = {{ local = "{prover_package}", override = true }}
 }
 
 /// Writes the Boogie files and starts nothing.
+fn generate_only(options: &mut Options) {
+    options.prover.generate_only = true;
+    options.backend.boogie_exe = String::new();
+    options.backend.z3_exe = String::new();
+}
+
 #[test]
 fn an_extension_is_verified_with_the_package_that_wrote_it() {
-    let (result, verified) = run_on_extension(|options| {
-        options.prover.generate_only = true;
-        options.backend.boogie_exe = String::new();
-        options.backend.z3_exe = String::new();
-    });
+    let (result, verified) = run_on_extension(
+        &format!("{COUNTER}\n{COUNTER_SPECS}"),
+        EXTENSION,
+        generate_only,
+    );
     assert_eq!(result.unwrap(), "Verification successful");
     for expected in [
         "counter_specs__extension_spec_Check.bpl: procedure {:timeLimit 40} $42_counter_bump$verify(",
@@ -160,9 +171,46 @@ fn an_extension_is_verified_with_the_package_that_wrote_it() {
     );
 }
 
+/// An extension of one of the prover's own spec modules, with specs for `bump`.
+fn extend_prover_module(specs: &[&str]) -> String {
+    let specs: String = specs
+        .iter()
+        .map(|name| {
+            format!(
+                r#"
+    #[mode(spec), ext(spec(prove, target = 0x42::counter::bump))]
+    fun {name}(x: u64): u64 {{
+        0x42::counter::bump(x)
+    }}
+"#
+            )
+        })
+        .collect();
+    format!("#[test_only]\nextend module specs::object_spec {{{specs}}}\n")
+}
+
+#[test]
+fn the_only_spec_is_in_an_extension_of_a_prover_module() {
+    let extension = extend_prover_module(&["only_spec"]);
+    let (result, verified) = run_on_extension(COUNTER, &extension, generate_only);
+    assert_eq!(result.unwrap(), "Verification successful");
+    assert!(
+        verified.contains("object_spec__only_spec_Check.bpl"),
+        "{verified}"
+    );
+}
+
+#[test]
+fn two_specs_for_one_function_in_an_extension_of_a_prover_module() {
+    let extension = extend_prover_module(&["first_spec", "second_spec"]);
+    let (result, _) = run_on_extension(COUNTER, &extension, generate_only);
+    let error = result.expect_err("one of the two would be dropped");
+    assert!(error.contains("Duplicate target function: bump"), "{error}");
+}
+
 #[test]
 fn a_false_ensures_in_an_extension_fails_with_boogie() {
-    let (result, _) = run_on_extension(|_| {});
+    let (result, _) = run_on_extension(&format!("{COUNTER}\n{COUNTER_SPECS}"), EXTENSION, |_| {});
     let error = result.expect_err("the extension's ensures is false");
     assert!(error.contains("ensures does not hold"), "{error}");
 }
