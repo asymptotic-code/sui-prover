@@ -980,7 +980,7 @@ impl PackageTargets {
     }
 
     pub fn is_target(&self, func_env: &FunctionEnv) -> bool {
-        func_env.module_env.is_target() && self.filter.is_targeted(func_env)
+        func_env.is_target() && self.filter.is_targeted(func_env)
     }
 
     fn handle_explicit_spec_attributes(

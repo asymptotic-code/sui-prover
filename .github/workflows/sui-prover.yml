@@ -177,6 +177,7 @@ jobs:
       - name: Run
         working-directory: crates/sui-prover
         run: |
+          cargo test --test extend_module
           cargo test --lib -- --skip lean::
           cargo test --bins --test integration --test backend_selection --test check_only
 
