@@ -1098,8 +1098,9 @@ fn native_map_key_insert(
     ctx: &ExprCtx<'_>,
 ) -> Option<String> {
     let (stored_key, key_ctor) = native_map_key_match(key_type, "k", ctx)?;
+    let other = if key_ctor == "some" { "none" } else { "_" };
     Some(format!(
-        "(fun p k v => match {stored_key} with | {key_ctor} k_v => {native_set} _ _ p k_v v | _ => p)"
+        "(fun p k v => match {stored_key} with | {key_ctor} k_v => {native_set} _ _ p k_v v | {other} => p)"
     ))
 }
 
@@ -1139,7 +1140,7 @@ fn native_map_key_match(
     } else if is_dyn_key(key_type, ctx) {
         let key = key_arg();
         Some((
-            format!("({ks}.toDyn? (A := {key}) {any})"),
+            format!("{ks}.toDyn? (A := {key}) {any}"),
             "some".to_string(),
         ))
     } else {
