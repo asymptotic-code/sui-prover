@@ -656,7 +656,7 @@ pub(in crate::render) fn render_encodable_df_writeback<W: Write>(
     // A struct key over a type param (`TreasuryKey<T>`) has no per-type
     // `AnyKey` constructor; the borrow site wrapped it with `AnyKey.ofDyn`
     // (`render_anykey_wrap`), so recover it with the partial `toDyn?`.
-    let dyn_key = !generic_key && is_dyn_key(&k1, ctx);
+    let dyn_key = !generic_key && dyn_key_reads_back(&k1, ctx);
     // A concrete instantiation (`TreasuryKey<FUN_SUI>`) of a struct some
     // generic helper borrows through `AnyKey.ofDyn`: the key may arrive in
     // either encoding (its own constructor from a monomorphic borrow, `k_dyn`
@@ -1100,9 +1100,19 @@ fn native_map_key_insert(
     ))
 }
 
+/// Whether a key in the `AnyKey.ofDyn` encoding can be read back from a path.
+/// Not for a struct some lemma-package function borrows by: it leaves the
+/// `AnyKey.unit` placeholder, `toDyn?` answers `none`, and the write is dropped.
+fn dyn_key_reads_back(key_type: &crate::ir::Type, ctx: &ExprCtx<'_>) -> bool {
+    let placeholders = ctx.render_context.placeholder_key_structs();
+    is_dyn_key(key_type, ctx)
+        && matches!(key_type, crate::ir::Type::Struct { struct_id, .. } if !placeholders.contains(struct_id))
+}
+
 /// How to read a `key_type` key back out of the runtime `AnyKey` `any`: the
 /// term to match on and the constructor that binds the key. `None` for a bare
-/// type parameter, which no constructor names.
+/// type parameter, which no constructor names, and for a key that may not be on
+/// the path (`dyn_key_reads_back`).
 fn native_map_key_match(
     key_type: &crate::ir::Type,
     any: &str,
@@ -1133,7 +1143,7 @@ fn native_map_key_match(
         } else {
             (any.to_string(), format!("{ks}.{ctor}"))
         })
-    } else if is_dyn_key(key_type, ctx) {
+    } else if dyn_key_reads_back(key_type, ctx) {
         let key = key_arg();
         Some((
             format!("{ks}.toDyn? (A := {key}) {any}"),
@@ -1756,24 +1766,15 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
             // produced (`collect_user_borrow_carriers`), and never for a key
             // struct some lemma-package function leaves the `AnyKey.unit`
             // placeholder for. Every other child keeps the render error.
-            let dyn_key = _key_ctor_str.is_none() && is_dyn_key(key_type, ctx);
+            let dyn_key = _key_ctor_str.is_none() && dyn_key_reads_back(key_type, ctx);
             let mut dyn_key_carriers = std::collections::BTreeSet::new();
             if dyn_key && parent_native_info.is_some() && captured_key_text.is_none() {
-                let placeholder_possible = match key_type {
-                    crate::ir::Type::Struct { struct_id, .. } => ctx
-                        .render_context
-                        .placeholder_key_structs()
-                        .contains(struct_id),
-                    _ => true,
-                };
-                if !placeholder_possible {
-                    if let Some(function) = ctx.program.functions.get(&ctx.current_fn_id) {
-                        collect_user_borrow_carriers(
-                            ctx.program,
-                            &function.body,
-                            &mut dyn_key_carriers,
-                        );
-                    }
+                if let Some(function) = ctx.program.functions.get(&ctx.current_fn_id) {
+                    collect_user_borrow_carriers(
+                        ctx.program,
+                        &function.body,
+                        &mut dyn_key_carriers,
+                    );
                 }
             }
             let dyn_child_carries_key = child_is_mut

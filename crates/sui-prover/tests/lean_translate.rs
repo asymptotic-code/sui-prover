@@ -4520,12 +4520,19 @@ use sui::table::Table;
 
 public struct Key<phantom T> has copy, drop, store {}
 
+public struct Slot has store { due: u64 }
+
 public struct Store<phantom T> has store {
     entries: Table<Key<T>, u64>,
+    slots: Table<Key<T>, Slot>,
 }
 
 public fun entry_mut<T>(self: &mut Store<T>): &mut u64 {
     &mut self.entries[Key<T> {}]
+}
+
+public fun due_mut<T>(self: &mut Store<T>): &mut u64 {
+    &mut self.slots[Key<T> {}].due
 }
 "#;
 
@@ -4538,9 +4545,19 @@ public fun bump<T>(s: &mut Store<T>) {
     *e = *e + 1;
 }
 
+public fun bump_part<T>(s: &mut Store<T>) {
+    let due = s.due_mut();
+    *due = *due + 1;
+}
+
 #[spec(prove, target = playground::uses_store::bump, ignore_abort)]
 public fun bump_spec<T>(s: &mut Store<T>) {
     bump(s)
+}
+
+#[spec(prove, target = playground::uses_store::bump_part, ignore_abort)]
+public fun bump_part_spec<T>(s: &mut Store<T>) {
+    bump_part(s)
 }
 "#;
 
@@ -4626,17 +4643,22 @@ fn generic_struct_map_key_from_lemma_package_stays_unrendered() {
     );
     let module = std::fs::read_to_string(out.join("playground/Uses_store.lean"))
         .expect("read rendered playground/Uses_store.lean");
-    let bump = module
-        .split_once("\ndef bump ")
-        .expect("bump body")
-        .1
-        .split_once("\n\n")
-        .expect("end of bump")
-        .0;
-    assert!(
-        bump.contains("MapKey writeback into a non-native-map parent") && !bump.contains("toDyn?"),
-        "a key the helper never wrapped with ofDyn must not be recovered with toDyn?:\n{bump}"
-    );
+    for (name, reason) in [
+        ("bump", "MapKey writeback into a non-native-map parent"),
+        ("bump_part", "cannot be traced back to it"),
+    ] {
+        let body = module
+            .split_once(&format!("\ndef {name} "))
+            .unwrap_or_else(|| panic!("{name} body"))
+            .1
+            .split_once("\n\n")
+            .unwrap_or_else(|| panic!("end of {name}"))
+            .0;
+        assert!(
+            body.contains(reason) && !body.contains("toDyn?"),
+            "a key the helper never wrapped with ofDyn must not be recovered with toDyn?:\n{body}"
+        );
+    }
 }
 
 const ENTRY_AFTER_REMOVAL_SOURCE: &str = r#"module ledger::m;
