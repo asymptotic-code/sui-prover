@@ -183,8 +183,12 @@ impl Optimizer<'_> {
                     new_instrs.pop();
                     continue;
                 }
-                (Some(Call(_, dests, IsParent(..), srcs, _)), Branch(_, _, _, tmp))
+                // The liveness rerun can put a `Destroy` block between the branch and
+                // the block it guards. That block says nothing about the write-backs, so
+                // the check stays: without it they run for the wrong parent, or never.
+                (Some(Call(_, dests, IsParent(..), srcs, _)), Branch(_, guarded, _, tmp))
                     if dests[0] == *tmp
+                        && matches!(&instrs[code_offset + 1], Label(_, next) if next == guarded)
                         && !is_unwritten(code_offset as CodeOffset, &Reference(srcs[0])) =>
                 {
                     assert!(matches!(instrs[code_offset + 1], Label(..)));

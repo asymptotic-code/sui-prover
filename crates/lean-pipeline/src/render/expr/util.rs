@@ -1,7 +1,10 @@
 //! Small render utilities (split from `expr/mod.rs`,
 //! `plans/lean-pipeline/renderer-split.md`).
 
-use super::{render_expr, render_in_form, ExpectedForm, ExprCtx, ExprSyntax, RuntimeBorrowSource};
+use super::{
+    render_expr, render_in_form, ExpectedForm, ExprCtx, ExprSyntax, MutationSlot,
+    RuntimeBorrowSource,
+};
 use crate::ir::{BorrowEdge, BorrowNode, Expr, Program, VarId};
 use crate::render::escape;
 use crate::render::writer::LeanWriter;
@@ -15,8 +18,8 @@ use std::fmt::Write;
 /// emits a literal `false` instead of trying to construct a Mutation
 /// value -- ghost variables aren't valid parents of local-rooted
 /// borrows in any well-typed Move program. For LocalRoot / Reference
-/// nodes, returns the underlying VarId name; the caller wraps in
-/// `Mutation.isParent`.
+/// nodes, renders the variable like any other use of it (a parameter goes
+/// by its source name); the caller wraps in `Mutation.isParent`.
 ///
 /// Returns `Ok(true)` iff the caller should emit a full
 /// `Mutation.isParent <parent> <edge> <child>` shape, or `Ok(false)`
@@ -26,10 +29,19 @@ pub(in crate::render) fn render_borrow_node_as_mutation_local<W: Write>(
     ctx: &ExprCtx<'_>,
     w: &mut LeanWriter<W>,
 ) -> RenderResult<bool> {
-    let _ = ctx;
     match node {
         BorrowNode::LocalRoot(name) | BorrowNode::Reference(name) => {
-            w.write(&escape::escape_identifier(name));
+            render_in_form(
+                &Expr::Var(name.clone()),
+                ExpectedForm::Mutation {
+                    value_target: None,
+                    slot: MutationSlot::DerivedFromExpr,
+                },
+                ExprSyntax::Contextual,
+                ExprSyntax::Contextual,
+                ctx,
+                w,
+            )?;
             Ok(true)
         }
         BorrowNode::GlobalRoot(id) => Err(RenderError::UnthreadedGlobal {

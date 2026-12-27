@@ -237,6 +237,9 @@ jobs:
       - name: Evaluate writes into dynamic field values against Move
         run: cargo test --locked -p sui-prover --test lean_translate returned_field_entry -- --nocapture
 
+      - name: Evaluate writes through a chosen reference against Move
+        run: cargo test --locked -p sui-prover --test lean_translate chosen_reference -- --nocapture
+
   internal-tests-stackless-bytecode:
     needs: build-prover
     runs-on: macos-latest

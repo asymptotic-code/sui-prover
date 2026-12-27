@@ -1,0 +1,12 @@
+---
+source: crates/sui-prover/tests/integration.rs
+expression: output
+---
+exiting with verification errors
+error: prover::ensures does not hold
+   ┌─ tests/inputs/mut_ref_choice/chosen_ref.fail.move:20:5
+   │
+20 │     ensures(x == 7);
+   │     ^^^^^^^^^^^^^^^
+   │
+   =     at tests/inputs/mut_ref_choice/chosen_ref.fail.move:18: two_locals_spec
