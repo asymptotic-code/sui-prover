@@ -1833,6 +1833,7 @@ mod tests {
         let p = candidate_shape_program();
         assert!(hyper_has_df_mapkey(
             &candidate_shape_edge(Type::UInt(64)),
+            false,
             &p
         ));
     }
@@ -1885,7 +1886,7 @@ mod tests {
                 value_type: sty(5),
             },
         ]);
-        assert!(hyper_has_df_mapkey(&edge, &p));
+        assert!(hyper_has_df_mapkey(&edge, false, &p));
         // A field that is not a native map in front of the key stays off.
         add_struct(
             &mut p,
@@ -1898,7 +1899,7 @@ mod tests {
                 })
                 .collect(),
         );
-        assert!(!hyper_has_df_mapkey(&edge, &p));
+        assert!(!hyper_has_df_mapkey(&edge, false, &p));
     }
 
     #[test]
@@ -1923,6 +1924,28 @@ mod tests {
         assert!(!prefix_is_world_reconstructable(&bad, &p));
     }
 
+    /// What a helper taking `&mut UID` hands back: the path starts at the key.
+    #[test]
+    fn hyper_has_df_mapkey_accepts_a_leading_key_only_on_a_uid() {
+        use crate::ir::borrow::BorrowEdge;
+        let p = candidate_shape_program();
+        let key = BorrowEdge::MapKey {
+            key_type: Type::UInt(64),
+            value_type: sty(2),
+        };
+        let part = BorrowEdge::Hyper(vec![
+            key.clone(),
+            BorrowEdge::StructField {
+                struct_id: 5,
+                field_index: 0,
+            },
+        ]);
+        for edge in [&key, &part] {
+            assert!(hyper_has_df_mapkey(edge, true, &p));
+            assert!(!hyper_has_df_mapkey(edge, false, &p));
+        }
+    }
+
     #[test]
     fn hyper_has_df_mapkey_rejects_generic_df_key_with_map_prefix() {
         // The map-prefixed renderer arm binds AnyKey constructors with no
@@ -1931,6 +1954,7 @@ mod tests {
         let p = candidate_shape_program();
         assert!(!hyper_has_df_mapkey(
             &candidate_shape_edge(Type::TypeParam(0)),
+            false,
             &p
         ));
     }
