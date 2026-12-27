@@ -430,7 +430,9 @@ pub(in crate::render) fn if_match_common_source(
 ///
 /// The key is `args.last()` for the native `Dynamic_field.borrow_mut(parent,
 /// key)` and for a Move wrapper that looks up nothing but its last parameter
-/// (`looks_up_last_param`). Recorded entries are read by
+/// (`looks_up_last_param`). It is the key of the reference the call lends, so
+/// there is none for a call that lends nothing (`table::remove(t, k)`), nor for
+/// a container that is borrowed from again in place. Recorded entries are read by
 /// `apply_edge_inner_only`'s cross-type bridge branch via
 /// `ExprCtx::borrow_mut_origins`.
 ///
@@ -456,8 +458,12 @@ pub(in crate::render) fn collect_borrow_mut_origins(
                     if let Some(parent_alias) = &pattern[1] {
                         if let Expr::Call { fun, args, .. } = value {
                             if let Some(key) = args.last() {
-                                let is_key =
-                                    looks_up_last_param(self.program, *fun, &mut BTreeSet::new());
+                                let is_key = lends_mut_ref(self.program, *fun)
+                                    && looks_up_last_param(
+                                        self.program,
+                                        *fun,
+                                        &mut BTreeSet::new(),
+                                    );
                                 self.out.insert(
                                     parent_alias.clone(),
                                     BorrowMutOrigin {
@@ -473,6 +479,15 @@ pub(in crate::render) fn collect_borrow_mut_origins(
         }
 
         fn visit_expr(&mut self, e: &Expr) {
+            if let Expr::Borrow {
+                step: PathStep::MapKey { .. },
+                base,
+            } = e
+            {
+                if let Some(origin) = plain_var(base).and_then(|v| self.out.get_mut(v)) {
+                    origin.key = None;
+                }
+            }
             walk_nested_blocks(self, e);
         }
 
@@ -556,10 +571,11 @@ fn looks_up_last_param(program: &Program, fun: FunId, seen: &mut BTreeSet<FunId>
 
 /// Whether `fun` returns a `&mut` besides the arguments it hands back.
 fn lends_mut_ref(program: &Program, fun: FunId) -> bool {
-    program.functions.get(&fun).is_some_and(|f| {
-        let taken = f.signature.params.iter();
+    program.lookup_callee(fun).is_some_and(|callee| {
+        let signature = callee.signature();
+        let taken = signature.params.iter();
         let taken = taken.filter(|p| mut_inner(&p.ty).is_some()).count();
-        returned_mut_refs(&f.signature.return_type).len() > taken
+        returned_mut_refs(&signature.return_type).len() > taken
     })
 }
 
@@ -1524,7 +1540,9 @@ mod conversion_tests {
     /// parameter up. One that derives its key internally
     /// (`borrow_or_create(&mut map) -> &mut V`, current-lending xoracle) has the
     /// `&mut` container there, and `entry(t, key, other)` has another value of
-    /// the key's own type: the write went to that value's entry.
+    /// the key's own type: the write went to that value's entry. A call that
+    /// lends no reference (`remove(t, key)`) has no key to give, and neither has
+    /// a container that is borrowed from again in place.
     #[test]
     fn borrow_mut_origins_take_only_a_key_the_helper_looks_up() {
         use crate::ir::Type;
@@ -1534,7 +1552,20 @@ mod conversion_tests {
             inner: Box::new(map_ty.clone()),
             root: Box::new(map_ty),
         };
-        let helper = |params: Vec<(&str, Type)>| crate::ir::Function {
+        let entry = Expr::Borrow {
+            step: PathStep::MapKey {
+                key: Box::new(var("key")),
+                key_type: Type::UInt(64),
+                value_type: Type::UInt(64),
+                df_value: None,
+            },
+            base: Box::new(var("updates")),
+        };
+        let lent = Type::MutableRef {
+            inner: Box::new(Type::UInt(64)),
+            root: Box::new(Type::UInt(64)),
+        };
+        let helper = |returned: &Type, params: Vec<(&str, Type)>| crate::ir::Function {
             module: 0,
             name: "helper".to_string(),
             signature: crate::ir::Signature {
@@ -1547,33 +1578,27 @@ mod conversion_tests {
                         ty,
                     })
                     .collect(),
-                return_type: Type::Unit,
+                return_type: Type::Tuple(vec![returned.clone(), mut_map.clone()]),
             },
             body: block(
-                vec![let_stmt_pat(
-                    vec![Some("entry")],
-                    Expr::Borrow {
-                        step: PathStep::MapKey {
-                            key: Box::new(var("key")),
-                            key_type: Type::UInt(64),
-                            value_type: Type::UInt(64),
-                            df_value: None,
-                        },
-                        base: Box::new(var("updates")),
-                    },
-                )],
+                vec![let_stmt_pat(vec![Some("entry")], entry.clone())],
                 tail_value(Expr::Unit),
             ),
             kind: crate::ir::FunctionKind::Source,
             effects: crate::ir::Effects::CONSERVATIVE,
             explicit_pure: false,
         };
-        let map = ("updates", mut_map);
+        let map = ("updates", mut_map.clone());
         let (key, other) = (("key", Type::UInt(64)), ("other", Type::UInt(64)));
-        prog.functions.insert(0, helper(vec![map.clone()]));
-        prog.functions
-            .insert(1, helper(vec![map.clone(), key.clone()]));
-        prog.functions.insert(2, helper(vec![map, key, other]));
+        let by_key = vec![map.clone(), key.clone()];
+        for (id, returned, params) in [
+            (0, &lent, vec![map.clone()]),
+            (1, &lent, by_key.clone()),
+            (2, &lent, vec![map, key, other]),
+            (3, &Type::UInt(64), by_key),
+        ] {
+            prog.functions.insert(id, helper(returned, params));
+        }
         let b = block(
             vec![
                 let_stmt_pat(vec![Some("v0"), Some("m1")], call(0, vec![var("m0")])),
@@ -1585,16 +1610,25 @@ mod conversion_tests {
                     vec![Some("v2"), Some("m3")],
                     call(2, vec![var("m2"), var("k"), var("l")]),
                 ),
+                let_stmt_pat(
+                    vec![Some("old"), Some("m4")],
+                    call(3, vec![var("m3"), var("k")]),
+                ),
+                let_stmt_pat(
+                    vec![Some("v3"), Some("updates")],
+                    call(1, vec![var("m4"), var("k")]),
+                ),
+                let_stmt_pat(vec![Some("again")], entry),
             ],
             tail_value(Expr::Unit),
         );
         let mut out = BTreeMap::new();
         collect_borrow_mut_origins(&prog, &b, &mut out);
-        for parent in ["m1", "m3"] {
+        for parent in ["m1", "m3", "m4", "updates"] {
             assert!(
                 out.get(&VarId::from(parent))
                     .is_some_and(|o| o.key.is_none()),
-                "{parent}: an argument the helper does not look up was taken as the key: {out:?}"
+                "{parent}: took an argument that is not the key of what is written: {out:?}"
             );
         }
         assert_eq!(

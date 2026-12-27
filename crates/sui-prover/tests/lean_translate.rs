@@ -5695,7 +5695,10 @@ fun slot(n: u64): Slot { Slot { due: n, paid: 0 } }
 
 fun due_mut<T>(t: &mut Table<Tag<T>, Slot>): &mut u64 { &mut t.borrow_mut(Tag<T> {}).due }
 fun first_mut(t: &mut Table<Id, Slot>, key: Id, _other: Id): &mut Slot { t.borrow_mut(key) }
+fun slot_mut(t: &mut Table<Id, Slot>, key: Id): &mut Slot { t.borrow_mut(key) }
 fun next_mut(t: &mut Table<Id, Slot>, key: Id): &mut Slot { t.borrow_mut(Id { n: key.n + 1 }) }
+
+fun set_due(n: u64, s: &mut Slot) { s.due = n; }
 
 fun add_slots(t: &mut Table<Id, Slot>) {
     t.add(Id { n: 1 }, slot(1));
@@ -5730,6 +5733,30 @@ public fun computed_key(t: &mut Table<Id, Slot>): vector<u64> {
     row(t)
 }
 
+public fun after_a_removal(t: &mut Table<Id, Slot>): vector<u64> {
+    add_slots(t);
+    t.add(Id { n: 3 }, slot(3));
+    let gone = t.remove(Id { n: 3 });
+    set_due(gone.due + 4, t.borrow_mut(Id { n: 1 }));
+    row(t)
+}
+
+public fun chosen_after_a_removal(t: &mut Table<Id, Slot>, c: bool): vector<u64> {
+    add_slots(t);
+    t.add(Id { n: 3 }, slot(3));
+    let gone = t.remove(Id { n: 3 });
+    let r = if (c) t.borrow_mut(Id { n: 1 }) else t.borrow_mut(Id { n: 2 });
+    r.due = gone.due + 4;
+    row(t)
+}
+
+public fun after_a_look(t: &mut Table<Id, Slot>): vector<u64> {
+    add_slots(t);
+    let seen = slot_mut(t, Id { n: 1 }).due;
+    set_due(seen + 6, t.borrow_mut(Id { n: 2 }));
+    row(t)
+}
+
 public fun bag_in_a_field(id: &mut UID, bag: Bag): vector<u64> {
     df::add(id, 1u64, bag);
     df::borrow_mut<u64, Bag>(id, 1).add(5u64, 7u64);
@@ -5751,6 +5778,17 @@ fun key_before_another_spec(t: &mut Table<Id, Slot>): vector<u64> { key_before_a
 #[spec(prove, target = ledger::m::computed_key, ignore_abort)]
 fun computed_key_spec(t: &mut Table<Id, Slot>): vector<u64> { computed_key(t) }
 
+#[spec(prove, target = ledger::m::after_a_removal, ignore_abort)]
+fun after_a_removal_spec(t: &mut Table<Id, Slot>): vector<u64> { after_a_removal(t) }
+
+#[spec(prove, target = ledger::m::chosen_after_a_removal, ignore_abort)]
+fun chosen_after_a_removal_spec(t: &mut Table<Id, Slot>, c: bool): vector<u64> {
+    chosen_after_a_removal(t, c)
+}
+
+#[spec(prove, target = ledger::m::after_a_look, ignore_abort)]
+fun after_a_look_spec(t: &mut Table<Id, Slot>): vector<u64> { after_a_look(t) }
+
 #[spec(prove, target = ledger::m::bag_in_a_field, ignore_abort)]
 fun bag_in_a_field_spec(id: &mut UID, bag: Bag): vector<u64> { bag_in_a_field(id, bag) }
 "#;
@@ -5768,13 +5806,18 @@ def t0 : Mutation (_root_.Table.Table Id Slot) := Prover.Mutation.Mutation.ofPar
 #guard (generic_key_in_a_struct b0).1.val = 7
 #guard (key_before_another t0).1 = [7, 2]
 #guard (computed_key t0).1 = [1, 7]
+#guard (after_a_removal t0).1 = [7, 2]
+#guard (chosen_after_a_removal t0 true).1 = [7, 2]
+#guard (chosen_after_a_removal t0 false).1 = [1, 7]
+#guard (after_a_look t0).1 = [1, 7]
 #guard (bag_in_a_field id0 default default).1 = [1, 7, 8]
 "#;
 
 /// Regression: a write through a helper went to no entry when the key was a
 /// generic struct, and to the entry of the helper's last argument when that was
-/// not the key. A bag in a dynamic field, borrowed in place, was right and has
-/// to stay so.
+/// not the key. After `remove(t, a)` a write to another entry could go to `a`,
+/// when the reference was handed to a helper or chosen in a branch. Three
+/// borrows of one bag in a dynamic field did not generate.
 #[test]
 fn returned_field_entry_is_written_at_the_key_it_was_borrowed_with() {
     generate_and_evaluate(
