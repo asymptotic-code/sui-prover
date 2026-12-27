@@ -6702,13 +6702,15 @@ impl<'env> FunctionEnv<'env> {
 
     /// Returns true if this function is target of compilation. An `extend module` puts functions
     /// into a module of a dependency; they belong to the package that wrote the extension, so
-    /// the file of the function decides, not the file of its module.
+    /// the file of the function decides there. In a target module every function is a target:
+    /// its file does not say so when a dependency holds an identical one, which shares its id.
     pub fn is_target(&self) -> bool {
-        !self
-            .module_env
-            .env
-            .file_id_is_dep
-            .contains(&self.data.loc.file_id)
+        self.module_env.is_target()
+            || !self
+                .module_env
+                .env
+                .file_id_is_dep
+                .contains(&self.data.loc.file_id)
     }
 
     /// Determine whether the function is target of verification.
