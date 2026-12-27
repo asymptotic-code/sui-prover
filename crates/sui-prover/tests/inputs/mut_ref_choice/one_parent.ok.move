@@ -87,7 +87,11 @@ fun elements_spec(v: &mut vector<u64>, c: bool) {
     requires(v.length() == 2);
     let old = *v;
     elements(v, c);
-    ensures(*v == if (c) vector[7, old[1]] else vector[old[0], 7]);
+    ensures(v.length() == 2);
+    if (v.length() == 2) {
+        ensures(v[0] == if (c) 7 else old[0]);
+        ensures(v[1] == if (c) old[1] else 7);
+    }
 }
 
 #[mode(spec), ext(spec(prove))]
