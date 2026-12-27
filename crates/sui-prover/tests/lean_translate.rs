@@ -5308,6 +5308,288 @@ fn returned_field_entry_writes_reach_the_field() {
     );
 }
 
+const ONE_OF_TWO_PLACES_SOURCE: &str = r#"module ledger::m;
+
+use sui::dynamic_field as df;
+
+public struct Page has copy, drop, store {
+    left: vector<u64>,
+    right: vector<u64>,
+    spare: Option<u64>,
+}
+
+fun head_mut(id: &mut UID, c: bool): &mut u64 {
+    let p = df::borrow_mut<u64, Page>(id, 1);
+    if (c) &mut p.left[0] else &mut p.right[0]
+}
+
+fun spare_mut(id: &mut UID, c: bool): &mut u64 {
+    let p = df::borrow_mut<u64, Page>(id, 1);
+    if (c) &mut p.left[1] else p.spare.borrow_mut()
+}
+
+fun last_mut(id: &mut UID): &mut u64 { &mut df::borrow_mut<u64, vector<u64>>(id, 2)[1] }
+
+fun add_page(id: &mut UID) {
+    df::add(id, 1u64, Page { left: vector[1, 2], right: vector[3], spare: option::some(4) });
+}
+
+fun row(id: &UID): vector<u64> {
+    let p = df::borrow<u64, Page>(id, 1);
+    vector[p.left[0], p.left[1], p.right[0], *p.spare.borrow()]
+}
+
+public fun elements(id: &mut UID, c: bool): vector<u64> {
+    add_page(id);
+    *head_mut(id, c) = 7;
+    row(id)
+}
+
+public fun element_or_option(id: &mut UID, c: bool): vector<u64> {
+    add_page(id);
+    *spare_mut(id, c) = 7;
+    row(id)
+}
+
+public fun of_a_vector(id: &mut UID): vector<u64> {
+    df::add(id, 2u64, vector[1u64, 2]);
+    *last_mut(id) = 7;
+    *df::borrow<u64, vector<u64>>(id, 2)
+}
+
+#[spec(prove, target = ledger::m::elements, ignore_abort)]
+fun elements_spec(id: &mut UID, c: bool): vector<u64> { elements(id, c) }
+
+#[spec(prove, target = ledger::m::element_or_option, ignore_abort)]
+fun element_or_option_spec(id: &mut UID, c: bool): vector<u64> { element_or_option(id, c) }
+
+#[spec(prove, target = ledger::m::of_a_vector, ignore_abort)]
+fun of_a_vector_spec(id: &mut UID): vector<u64> { of_a_vector(id) }
+"#;
+
+const ONE_OF_TWO_PLACES_EVAL: &str = r#"import ledger.M
+
+open ledger.M
+
+def id0 : Mutation _root_.Object.UID := Prover.Mutation.Mutation.ofParam 0 default
+
+-- What the Move VM returns for each.
+#guard (elements id0 true default).1 = [7, 2, 3, 4]
+#guard (elements id0 false default).1 = [1, 2, 7, 4]
+#guard (element_or_option id0 true default).1 = [1, 7, 3, 4]
+#guard (element_or_option id0 false default).1 = [1, 2, 3, 7]
+#guard (of_a_vector id0 default).1 = [1, 7]
+"#;
+
+/// Regression: a helper returns one of two places inside a dynamic field, and
+/// the place is a vector element or an `Option`'s content. The check for which
+/// place was chosen looked for a map key where the path has a vector index, so
+/// the write was lost and `elements` read back `[1, 2, 3, 4]`. The same
+/// happened when the field's value is itself a vector.
+#[test]
+fn returned_field_entry_of_two_places_is_written() {
+    generate_and_evaluate(
+        "ledger",
+        "m",
+        ONE_OF_TWO_PLACES_SOURCE,
+        "ledger.M",
+        ONE_OF_TWO_PLACES_EVAL,
+    );
+}
+
+const ONE_OF_TWO_FIELDS_SOURCE: &str = r#"module ledger::m;
+
+use sui::dynamic_field as df;
+
+public struct Slot has copy, drop, store { due: u64, paid: u64 }
+
+fun slot_mut(id: &mut UID, k: u64): &mut Slot { df::borrow_mut(id, k) }
+
+fun add_slots(id: &mut UID) {
+    df::add(id, 1u64, Slot { due: 1, paid: 0 });
+    df::add(id, 2u64, Slot { due: 2, paid: 0 });
+}
+
+fun row(id: &UID): vector<u64> {
+    let x = df::borrow<u64, Slot>(id, 1);
+    let y = df::borrow<u64, Slot>(id, 2);
+    vector[x.due, x.paid, y.due, y.paid]
+}
+
+public fun chosen(id: &mut UID, c: bool): vector<u64> {
+    add_slots(id);
+    let r = if (c) df::borrow_mut<u64, Slot>(id, 1) else slot_mut(id, 2);
+    r.due = 7;
+    row(id)
+}
+
+public fun reassigned(id: &mut UID, c: bool): vector<u64> {
+    add_slots(id);
+    let mut r = slot_mut(id, 1);
+    r.due = 7;
+    if (c) {
+        r = slot_mut(id, 2);
+    };
+    r.paid = 8;
+    row(id)
+}
+
+public fun reassigned_in_a_loop(id: &mut UID, n: u64): vector<u64> {
+    add_slots(id);
+    let mut r = slot_mut(id, 1);
+    let mut i = 0;
+    while (i < n) {
+        r = slot_mut(id, 2);
+        r.due = 9;
+        i = i + 1;
+    };
+    r.paid = 4;
+    row(id)
+}
+
+#[spec(prove, target = ledger::m::chosen, ignore_abort)]
+fun chosen_spec(id: &mut UID, c: bool): vector<u64> { chosen(id, c) }
+
+#[spec(prove, target = ledger::m::reassigned, ignore_abort)]
+fun reassigned_spec(id: &mut UID, c: bool): vector<u64> { reassigned(id, c) }
+
+#[spec(prove, target = ledger::m::reassigned_in_a_loop, ignore_abort)]
+fun reassigned_in_a_loop_spec(id: &mut UID, n: u64): vector<u64> { reassigned_in_a_loop(id, n) }
+"#;
+
+const ONE_OF_TWO_FIELDS_EVAL: &str = r#"import ledger.M
+
+open ledger.M
+
+def id0 : Mutation _root_.Object.UID := Prover.Mutation.Mutation.ofParam 0 default
+
+-- What the Move VM returns for each.
+#guard (chosen id0 true default).1 = [7, 0, 2, 0]
+#guard (chosen id0 false default).1 = [1, 0, 7, 0]
+#guard (reassigned id0 true default).1 = [7, 0, 2, 8]
+#guard (reassigned id0 false default).1 = [7, 8, 2, 0]
+#guard (reassigned_in_a_loop id0 0 default).1 = [1, 4, 2, 0]
+#guard (reassigned_in_a_loop id0 2 default).1 = [1, 0, 9, 4]
+"#;
+
+/// Regression: a reference to one of two dynamic fields, chosen in a branch or
+/// assigned again. `chosen` lost the write to the first field. `reassigned`
+/// lost the first write when the branch was not taken: it went to the source
+/// `r` was copied from, and the second write carried on from the old copy.
+#[test]
+fn returned_field_entry_of_two_fields_is_written() {
+    generate_and_evaluate(
+        "ledger",
+        "m",
+        ONE_OF_TWO_FIELDS_SOURCE,
+        "ledger.M",
+        ONE_OF_TWO_FIELDS_EVAL,
+    );
+}
+
+const ENTRY_IN_A_CONTAINER_SOURCE: &str = r#"module ledger::m;
+
+use sui::dynamic_field as df;
+use sui::vec_map::{Self, VecMap};
+
+public enum Kind has copy, drop, store { Open { n: u64 }, Closed }
+public struct Tag<phantom T> has copy, drop, store {}
+public struct Tagged<phantom T> has copy, drop, store { m: VecMap<Tag<T>, u64> }
+public struct Named<K: copy + drop + store> has copy, drop, store { m: VecMap<K, u64> }
+
+fun open_mut(id: &mut UID, i: u64): &mut u64 {
+    match (&mut df::borrow_mut<u64, vector<Kind>>(id, 1)[i]) {
+        Kind::Open { n } => n,
+        Kind::Closed => abort 1,
+    }
+}
+
+fun open(k: &Kind): u64 { match (k) { Kind::Open { n } => *n, Kind::Closed => 0 } }
+
+fun tagged_mut<T>(id: &mut UID): &mut u64 {
+    df::borrow_mut<u64, Tagged<T>>(id, 1).m.get_mut(&Tag<T> {})
+}
+
+fun named_mut<K: copy + drop + store>(id: &mut UID, k: K): &mut u64 {
+    df::borrow_mut<u64, Named<K>>(id, 1).m.get_mut(&k)
+}
+
+fun inner_mut(id: &mut UID, i: u64): &mut vector<u64> {
+    &mut df::borrow_mut<u64, vector<vector<u64>>>(id, 1)[i]
+}
+
+public fun enum_in_a_vector(id: &mut UID): vector<u64> {
+    df::add(id, 1u64, vector[Kind::Open { n: 1 }, Kind::Open { n: 2 }]);
+    *open_mut(id, 1) = 7;
+    let v = df::borrow<u64, vector<Kind>>(id, 1);
+    vector[open(&v[0]), open(&v[1])]
+}
+
+public fun map_by_generic_struct(id: &mut UID): vector<u64> {
+    let mut m = vec_map::empty();
+    m.insert(Tag<u64> {}, 1);
+    df::add(id, 1u64, Tagged<u64> { m });
+    *tagged_mut<u64>(id) = 7;
+    vector[*df::borrow<u64, Tagged<u64>>(id, 1).m.get(&Tag<u64> {})]
+}
+
+public fun map_by_type_parameter(id: &mut UID): vector<u64> {
+    let mut m = vec_map::empty();
+    m.insert(@0x3, 1);
+    m.insert(@0x4, 2);
+    df::add(id, 1u64, Named<address> { m });
+    *named_mut(id, @0x4) = 7;
+    let m = &df::borrow<u64, Named<address>>(id, 1).m;
+    vector[*m.get(&@0x3), *m.get(&@0x4)]
+}
+
+public fun push_to_an_inner_vector(id: &mut UID): vector<u64> {
+    df::add(id, 1u64, vector[vector[1u64], vector[2]]);
+    inner_mut(id, 1).push_back(7);
+    let v = df::borrow<u64, vector<vector<u64>>>(id, 1);
+    vector[v[0].length(), v[1].length(), v[1][1]]
+}
+
+#[spec(prove, target = ledger::m::enum_in_a_vector, ignore_abort)]
+fun enum_in_a_vector_spec(id: &mut UID): vector<u64> { enum_in_a_vector(id) }
+
+#[spec(prove, target = ledger::m::map_by_generic_struct, ignore_abort)]
+fun map_by_generic_struct_spec(id: &mut UID): vector<u64> { map_by_generic_struct(id) }
+
+#[spec(prove, target = ledger::m::map_by_type_parameter, ignore_abort)]
+fun map_by_type_parameter_spec(id: &mut UID): vector<u64> { map_by_type_parameter(id) }
+
+#[spec(prove, target = ledger::m::push_to_an_inner_vector, ignore_abort)]
+fun push_to_an_inner_vector_spec(id: &mut UID): vector<u64> { push_to_an_inner_vector(id) }
+"#;
+
+const ENTRY_IN_A_CONTAINER_EVAL: &str = r#"import ledger.M
+
+open ledger.M
+
+def id0 : Mutation _root_.Object.UID := Prover.Mutation.Mutation.ofParam 0 default
+
+-- What the Move VM returns for each.
+#guard (enum_in_a_vector id0 default).1 = [1, 7]
+#guard (map_by_generic_struct id0 default).1 = [7]
+#guard (map_by_type_parameter id0 default).1 = [1, 7]
+#guard (push_to_an_inner_vector id0 default).1 = [1, 2, 7]
+"#;
+
+/// Regression: each of these four writes stopped the whole package from
+/// generating: an enum below a vector, a map keyed by a generic struct or by a
+/// type parameter, and a native call on an inner vector.
+#[test]
+fn returned_field_entry_in_a_container_generates() {
+    generate_and_evaluate(
+        "ledger",
+        "m",
+        ENTRY_IN_A_CONTAINER_SOURCE,
+        "ledger.M",
+        ENTRY_IN_A_CONTAINER_EVAL,
+    );
+}
+
 const FIELD_ENTRY_RENDER_SOURCE: &str = r#"module ledger::m;
 
 use sui::dynamic_field as df;
