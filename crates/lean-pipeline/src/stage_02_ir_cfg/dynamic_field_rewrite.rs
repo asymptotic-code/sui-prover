@@ -10,10 +10,10 @@
 //! The former ghost-`TypedMap` rewrite half (Pack inflation + call
 //! substitution) was deleted in step-2 slice C.
 
-use crate::ir::expr::{Block, BlockTail, Expr, Stmt};
+use crate::ir::expr::{Block, BlockTail, Expr, MatchArm, Stmt};
 use crate::ir::path::PathStep;
-use crate::ir::visit::MutVisitor;
-use crate::ir::{FunId, Program, StructId, Type, VarId};
+use crate::ir::visit::{walk_expr_default, walk_stmt_default, MutVisitor, Visitor};
+use crate::ir::{BorrowEdge, FunId, Param, Program, StructId, Type, VarId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DfOp {
@@ -432,7 +432,7 @@ struct RouteCtx<'a> {
     df_mod: crate::ir::ModId,
     fids: StoreFids,
     uid_vars: std::collections::HashSet<crate::ir::VarId>,
-    keys: BorrowKeys,
+    keyed_refs: std::collections::HashMap<VarId, (Type, Type)>,
     /// Structs that (transitively) contain a `Bag` / `ObjectBag`, hence
     /// are excluded from the closed `TyCode` universe. A df whose VALUE
     /// type references one of these is NOT routed to the World store_*
@@ -510,37 +510,158 @@ fn call_result_is_uid(program: &Program, fun: crate::ir::FunId) -> bool {
     }
 }
 
-type BorrowKey = (Expr, Type, Type);
-
-/// The keys of a body's map-key borrows. `by_ref` is keyed by the reference a
-/// borrow makes; `None` marks one a call returned, whose key is in its path
-/// and at no borrow site here. `by_base` is keyed by the borrowed-from var and
-/// keeps the last borrow, for a reference that reaches its writeback under
-/// another name.
-#[derive(Default)]
-struct BorrowKeys {
-    by_ref: std::collections::HashMap<VarId, Option<BorrowKey>>,
-    by_base: std::collections::HashMap<VarId, BorrowKey>,
+/// The variable [`route_block`] keeps a dynamic-field reference's key in.
+fn key_var(reference: &VarId) -> VarId {
+    format!("{reference}__dfk").into()
 }
 
-impl BorrowKeys {
-    fn written_back(&self, child: &VarId, base: &VarId) -> Option<&BorrowKey> {
-        match self.by_ref.get(child) {
-            Some(key) => key.as_ref(),
-            None => self.by_base.get(base),
+/// The dynamic-field references a body writes back whose key it knows, with the
+/// field's key and value types. Every binding of such a reference borrows it
+/// off a UID, copies another one, or hands the same reference back from a write
+/// or a call. One a call returned is not here: only its runtime path has the
+/// key.
+///
+/// `route_block` binds the key beside each of them, so SSA joins the two at a
+/// branch or a loop, and a later change to the variables the key came from does
+/// not move the write.
+fn refs_with_known_key(
+    program: &Program,
+    params: &[Param],
+    body: &Block,
+    uid_vars: &std::collections::HashSet<VarId>,
+) -> std::collections::HashMap<VarId, (Type, Type)> {
+    enum Binding {
+        Borrow(Type, Type),
+        Copy(VarId),
+        Other,
+    }
+    struct Bindings<'a> {
+        program: &'a Program,
+        uid_vars: &'a std::collections::HashSet<VarId>,
+        found: Vec<(VarId, Binding)>,
+        written_back: Vec<VarId>,
+    }
+    impl Visitor for Bindings<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            if let Stmt::Let { pattern, value } = s {
+                // The last slots of a call's pattern rebind its `&mut` arguments.
+                let handed_back = match value {
+                    Expr::Call { fun, .. } => self.program.lookup_callee(*fun).map_or(0, |f| {
+                        let params = f.signature().params.iter();
+                        params
+                            .filter(|p| matches!(p.ty, Type::MutableRef { .. }))
+                            .count()
+                    }),
+                    _ => 0,
+                };
+                let results = pattern.len().saturating_sub(handed_back);
+                for v in pattern[..results].iter().flatten() {
+                    let binding = match value {
+                        Expr::Borrow {
+                            step:
+                                PathStep::MapKey {
+                                    key_type,
+                                    value_type,
+                                    ..
+                                },
+                            base,
+                        } if matches!(&**base, Expr::Var(b) if self.uid_vars.contains(b)) => {
+                            Binding::Borrow(key_type.clone(), value_type.clone())
+                        }
+                        Expr::Var(from) => Binding::Copy(from.clone()),
+                        Expr::WriteRef { reference, .. } if matches!(&**reference, Expr::Var(r) if r == v) => {
+                            continue
+                        }
+                        Expr::WriteBack { node, .. } if borrownode_var(node) == Some(v) => continue,
+                        _ => Binding::Other,
+                    };
+                    self.found.push((v.clone(), binding));
+                }
+            }
+            walk_stmt_default(self, s);
+        }
+
+        fn visit_expr(&mut self, e: &Expr) {
+            if let Expr::WriteBack {
+                edge: BorrowEdge::MapKey { .. },
+                child,
+                ..
+            } = e
+            {
+                self.written_back.push(child.clone());
+            }
+            walk_expr_default(self, e);
+        }
+
+        fn visit_match_arm(&mut self, arm: &MatchArm) {
+            let bound = arm.bindings.iter().map(|v| (v.clone(), Binding::Other));
+            self.found.extend(bound);
+            self.visit_block(&arm.body);
         }
     }
+    let mut bindings = Bindings {
+        program,
+        uid_vars,
+        found: params
+            .iter()
+            .map(|p| (p.var.clone(), Binding::Other))
+            .collect(),
+        written_back: Vec::new(),
+    };
+    bindings.visit_block(body);
+    let Bindings {
+        mut found,
+        written_back,
+        ..
+    } = bindings;
+
+    let mut wanted = std::collections::HashSet::new();
+    let mut next = written_back;
+    while let Some(v) = next.pop() {
+        for (bound, binding) in &found {
+            if let (true, Binding::Copy(from)) = (*bound == v, binding) {
+                if !wanted.contains(from) {
+                    next.push(from.clone());
+                }
+            }
+        }
+        wanted.insert(v);
+    }
+    found.retain(|(v, _)| wanted.contains(v));
+
+    let mut refs: std::collections::HashMap<VarId, Option<(Type, Type)>> = Default::default();
+    loop {
+        let before = refs.clone();
+        for (v, binding) in &found {
+            let field = match binding {
+                Binding::Borrow(key, value) => Some((key.clone(), value.clone())),
+                Binding::Copy(from) => match refs.get(from) {
+                    Some(field) => field.clone(),
+                    None if found.iter().any(|(bound, _)| bound == from) => continue,
+                    None => None,
+                },
+                Binding::Other => None,
+            };
+            let known = refs.entry(v.clone()).or_insert_with(|| field.clone());
+            if *known != field {
+                *known = None;
+            }
+        }
+        if refs == before {
+            break;
+        }
+    }
+    refs.into_iter()
+        .filter_map(|(v, field)| Some((v, field?)))
+        .collect()
 }
 
-/// Walk a function body recording (a) vars bound to a `BorrowField` of an
-/// `object::UID` field -- the df "anchor" UIDs -- and (b) the key for each
-/// `BorrowMapKey` (the WriteBack edge doesn't carry the key value, only its
-/// type, so we recover it from the borrow site).
+/// Walk a function body recording the vars bound to a `BorrowField` of an
+/// `object::UID` field -- the df "anchor" UIDs.
 fn collect_uid_info(
     program: &Program,
     b: &Block,
     uid_vars: &mut std::collections::HashSet<crate::ir::VarId>,
-    keys: &mut BorrowKeys,
 ) {
     for st in &b.stmts {
         if let Stmt::Let { pattern, value } = st {
@@ -570,36 +691,12 @@ fn collect_uid_info(
                     }
                 }
             }
-            if let Expr::Call { .. } = value {
-                for v in pattern.iter().flatten() {
-                    keys.by_ref.insert(v.clone(), None);
-                }
-            }
-            if let Expr::Borrow {
-                step:
-                    PathStep::MapKey {
-                        key,
-                        key_type,
-                        value_type,
-                        df_value: _,
-                    },
-                base,
-            } = value
-            {
-                let borrow_key = ((**key).clone(), key_type.clone(), value_type.clone());
-                if let [Some(v)] = pattern.as_slice() {
-                    keys.by_ref.insert(v.clone(), Some(borrow_key.clone()));
-                }
-                if let Expr::Var(bv) = base.as_ref() {
-                    keys.by_base.insert(bv.clone(), borrow_key);
-                }
-            }
         }
         let val = match st {
             Stmt::Let { value, .. } => value,
             Stmt::Eval(e) => e,
         };
-        collect_uid_info_nested(program, val, uid_vars, keys);
+        collect_uid_info_nested(program, val, uid_vars);
     }
 }
 
@@ -607,7 +704,6 @@ fn collect_uid_info_nested(
     program: &Program,
     e: &Expr,
     uid_vars: &mut std::collections::HashSet<crate::ir::VarId>,
-    keys: &mut BorrowKeys,
 ) {
     match e {
         Expr::If {
@@ -615,20 +711,20 @@ fn collect_uid_info_nested(
             else_branch,
             ..
         } => {
-            collect_uid_info(program, then_branch, uid_vars, keys);
-            collect_uid_info(program, else_branch, uid_vars, keys);
+            collect_uid_info(program, then_branch, uid_vars);
+            collect_uid_info(program, else_branch, uid_vars);
         }
         Expr::While { header, body, .. } => {
-            collect_uid_info(program, header, uid_vars, keys);
-            collect_uid_info(program, body, uid_vars, keys);
+            collect_uid_info(program, header, uid_vars);
+            collect_uid_info(program, body, uid_vars);
         }
         Expr::Match { cases, .. } => {
             for a in cases {
-                collect_uid_info(program, &a.body, uid_vars, keys);
+                collect_uid_info(program, &a.body, uid_vars);
             }
         }
         Expr::Quantifier { body, .. } | Expr::LabeledBlock { body, .. } => {
-            collect_uid_info(program, body, uid_vars, keys)
+            collect_uid_info(program, body, uid_vars)
         }
         _ => {}
     }
@@ -721,8 +817,7 @@ pub fn route_df_to_world(program: &mut Program) {
             },
         );
         let mut uid_vars = std::collections::HashSet::new();
-        let mut keys = BorrowKeys::default();
-        collect_uid_info(program, &body, &mut uid_vars, &mut keys);
+        collect_uid_info(program, &body, &mut uid_vars);
         // A dynamic field borrowed directly off a `&mut UID` (or `UID`)
         // PARAMETER is just as much a World-routed df as one off `self.id`:
         // e.g. `assert_not_equal_and_set(id: &mut UID, name, v)` does
@@ -733,17 +828,19 @@ pub fn route_df_to_world(program: &mut Program) {
         // that silently drops the write (and reads `default`). Seed such
         // params so the borrow -> `borrow`/`bag_borrow` and writeback ->
         // `set`/`bag_set` World conversions in `route_block` fire.
-        for p in &program.functions.get(&fid).unwrap().signature.params {
+        let params = &program.functions.get(&fid).unwrap().signature.params;
+        for p in params {
             if is_uid_type(&p.ty, program) {
                 uid_vars.insert(p.var.clone());
             }
         }
+        let keyed_refs = refs_with_known_key(program, params, &body, &uid_vars);
         let ctx = RouteCtx {
             program,
             df_mod,
             fids: StoreFids { ..fids },
             uid_vars,
-            keys,
+            keyed_refs,
             bag_ids: &bag_ids,
             option_fids,
         };
@@ -1240,8 +1337,33 @@ fn route_block(b: &mut Block, ctx: &RouteCtx) {
                                 base: base.clone(),
                             },
                         });
+                        if let [Some(m)] = pattern.as_slice() {
+                            if ctx.keyed_refs.contains_key(m) {
+                                out.push(Stmt::Let {
+                                    pattern: vec![Some(key_var(m))],
+                                    value: (**key).clone(),
+                                });
+                            }
+                        }
                         continue;
                     }
+                }
+            }
+        }
+        // A copy of a dynamic-field reference takes its key along.
+        if let Stmt::Let {
+            pattern,
+            value: Expr::Var(from),
+        } = &stmt
+        {
+            if let [Some(r)] = pattern.as_slice() {
+                if ctx.keyed_refs.contains_key(r) {
+                    let key = Stmt::Let {
+                        pattern: vec![Some(key_var(r))],
+                        value: Expr::Var(key_var(from)),
+                    };
+                    out.extend([stmt, key]);
+                    continue;
                 }
             }
         }
@@ -1266,7 +1388,7 @@ fn route_block(b: &mut Block, ctx: &RouteCtx) {
                 };
                 if let Some(nv) = nv {
                     if ctx.uid_vars.contains(&nv) {
-                        if let Some((key, kt, vt)) = ctx.keys.written_back(child, &nv) {
+                        if let Some((kt, vt)) = ctx.keyed_refs.get(child) {
                             // bag-valued -> store_bag_set; everything
                             // else (incl. bag-containing structs) -> set.
                             let set_fid = if value_is_bag(vt, ctx.program) {
@@ -1284,7 +1406,7 @@ fn route_block(b: &mut Block, ctx: &RouteCtx) {
                                     type_args: vec![kt.clone(), vt.clone()],
                                     args: vec![
                                         Expr::Var(nv.clone()),
-                                        key.clone(),
+                                        Expr::Var(key_var(child)),
                                         Expr::Var(child.clone()),
                                     ],
                                 }));
@@ -2179,6 +2301,95 @@ mod tests {
         p.natives.decls[&fid].name.clone()
     }
 
+    /// Route a body that borrows fields of `uid` and return the key each of its
+    /// writes stores under when its branches go the `taken` way; `None` for a
+    /// write that reads the key from the reference's path. `body` is given a
+    /// function that takes a `&mut u64` and returns one.
+    fn written_keys(body: impl Fn(FunId) -> Vec<Stmt>, taken: bool) -> Vec<Option<String>> {
+        use crate::ir::{Effects, Function, FunctionKind, Signature};
+        fn run(
+            p: &Program,
+            b: &Block,
+            taken: bool,
+            env: &mut std::collections::HashMap<VarId, String>,
+            keys: &mut Vec<Option<String>>,
+        ) {
+            for s in &b.stmts {
+                match s {
+                    Stmt::Let {
+                        pattern,
+                        value: Expr::Var(from),
+                    } => {
+                        let value = env.get(from).cloned().unwrap_or_else(|| from.to_string());
+                        env.insert(pattern[0].clone().unwrap(), value);
+                    }
+                    Stmt::Let {
+                        value: Expr::WriteBack { world: Some(_), .. },
+                        ..
+                    } => keys.push(None),
+                    Stmt::Eval(Expr::If {
+                        then_branch,
+                        else_branch,
+                        ..
+                    }) => {
+                        let arm = if taken { then_branch } else { else_branch };
+                        run(p, arm, taken, env, keys);
+                    }
+                    Stmt::Eval(Expr::Call { fun, args, .. })
+                        if p.natives.decls[fun].name == "set" =>
+                    {
+                        let Expr::Var(key) = &args[1] else {
+                            panic!("expected a variable key, got {:?}", args[1])
+                        };
+                        keys.push(Some(env[key].clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let (mut p, _) = routed_df_program();
+        add_struct(&mut p, 0, "object::UID", Vec::new());
+        let module = find_df_module(&p).expect("dynamic_field module");
+        let param = |name: &str, ty: Type| Param {
+            name: name.to_string(),
+            var: name.into(),
+            ty,
+        };
+        let mut declare = |name: &str, params: Vec<Param>, return_type: Type, stmts: Vec<Stmt>| {
+            let fid = p.next_function_id();
+            p.functions.insert(
+                fid,
+                Function {
+                    module,
+                    name: name.to_string(),
+                    signature: Signature {
+                        type_params: Vec::new(),
+                        params,
+                        return_type,
+                    },
+                    body: Block {
+                        stmts,
+                        tail: BlockTail::Value(Expr::Unit),
+                    },
+                    kind: FunctionKind::Source,
+                    effects: Effects::PURE,
+                    explicit_pure: false,
+                },
+            );
+            fid
+        };
+        let slot = mut_ref(Type::UInt(64));
+        let helper = declare("helper", vec![param("r", slot.clone())], slot, Vec::new());
+        let uid = param("uid", mut_ref(sty(0)));
+        let caller = declare("caller", vec![uid], Type::Unit, body(helper));
+        route_df_to_world(&mut p);
+        let mut keys = Vec::new();
+        let body = &p.functions[&caller].body;
+        run(&p, body, taken, &mut Default::default(), &mut keys);
+        keys
+    }
+
     // `exists_with_type<K, V>` is true only when the field holds a V, so it
     // routes to the typed presence check with V kept; `exists<K>` routes to
     // the key-only one.
@@ -2331,5 +2542,121 @@ mod tests {
                 .any(|d| d.name == "remove.aborts" && d.spec_target == Some(remove)),
             "the removal `remove_opt` / `replace` lower to must be able to abort"
         );
+    }
+
+    fn bind(names: &[&str], value: Expr) -> Stmt {
+        Stmt::Let {
+            pattern: names.iter().map(|n| Some((*n).into())).collect(),
+            value,
+        }
+    }
+
+    fn copy(to: &str, from: &str) -> Stmt {
+        bind(&[to], Expr::Var(from.into()))
+    }
+
+    fn borrow_field(to: &str, key: &str) -> Stmt {
+        let step = PathStep::MapKey {
+            key: Box::new(Expr::Var(key.into())),
+            key_type: Type::UInt(64),
+            value_type: Type::UInt(64),
+            df_value: None,
+        };
+        let base = Box::new(Expr::Var("uid".into()));
+        bind(&[to], Expr::Borrow { step, base })
+    }
+
+    fn write_back(child: &str) -> Stmt {
+        let value = Expr::WriteBack {
+            node: crate::ir::borrow::BorrowNode::Reference("uid".into()),
+            edge: BorrowEdge::MapKey {
+                key_type: Type::UInt(64),
+                value_type: Type::UInt(64),
+            },
+            child: child.into(),
+            world: None,
+        };
+        bind(&["uid"], value)
+    }
+
+    fn either(then_stmts: Vec<Stmt>, else_stmts: Vec<Stmt>) -> Stmt {
+        let block = |stmts| {
+            Box::new(Block {
+                stmts,
+                tail: BlockTail::Value(Expr::Unit),
+            })
+        };
+        Stmt::Eval(Expr::If {
+            cond: Box::new(Expr::Var("c".into())),
+            then_branch: block(then_stmts),
+            else_branch: block(else_stmts),
+        })
+    }
+
+    fn call(results: &[&str], fun: FunId, arg: &str) -> Stmt {
+        let call = Expr::Call {
+            fun,
+            type_args: Vec::new(),
+            args: vec![Expr::Var(arg.into())],
+        };
+        bind(results, call)
+    }
+
+    /// `let r = if (c) borrow_mut(id, a) else borrow_mut(id, b); *r = 7`: the
+    /// borrow edges are the same, so one write-back serves both.
+    #[test]
+    fn a_field_chosen_in_a_branch_is_written_at_its_own_key() {
+        let body = |_| {
+            vec![
+                either(
+                    vec![borrow_field("t", "a"), copy("r", "t")],
+                    vec![borrow_field("u", "b"), copy("r", "u")],
+                ),
+                write_back("r"),
+            ]
+        };
+        assert_eq!(written_keys(body, true), [Some("a".to_string())]);
+        assert_eq!(written_keys(body, false), [Some("b".to_string())]);
+    }
+
+    #[test]
+    fn a_field_is_written_at_the_key_it_was_borrowed_with() {
+        let body = |_| {
+            vec![
+                borrow_field("r", "k"),
+                copy("k", "next"),
+                either(vec![borrow_field("r", "k")], Vec::new()),
+                copy("k", "last"),
+                write_back("r"),
+            ]
+        };
+        assert_eq!(written_keys(body, true), [Some("next".to_string())]);
+        assert_eq!(written_keys(body, false), [Some("k".to_string())]);
+    }
+
+    /// A call hands its `&mut` argument back, so the key is still known. What
+    /// the call returns has its key in its path only, whichever branch bound it.
+    #[test]
+    fn a_returned_reference_takes_its_key_from_its_path() {
+        let passed = |helper| {
+            vec![
+                borrow_field("r", "a"),
+                call(&["part", "r"], helper, "r"),
+                write_back("r"),
+            ]
+        };
+        assert_eq!(written_keys(passed, true), [Some("a".to_string())]);
+        let returned = |helper| {
+            vec![
+                either(
+                    vec![call(&["t", "s"], helper, "s"), copy("r", "t")],
+                    vec![borrow_field("u", "b"), copy("r", "u")],
+                ),
+                write_back("r"),
+            ]
+        };
+        for taken in [true, false] {
+            assert_eq!(written_keys(returned, taken), [None]);
+        }
     }
 }

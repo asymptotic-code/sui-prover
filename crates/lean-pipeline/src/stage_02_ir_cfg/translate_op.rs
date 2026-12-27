@@ -957,7 +957,7 @@ pub(super) fn dyn_field_borrow_mut_liftable_key(
     // since step-2 slice B1: the World store keys ride `HasCode TyCode`
     // (the dyn-type universe derives composite instances via wrapping
     // structs), and the same-function writeback recovers the key from
-    // the borrow site's IR expression (`route_block`'s `BorrowKeys`),
+    // the borrow site's IR expression (`refs_with_known_key`),
     // never touching AnyKey. The previous exclusion left these sites as
     // unlifted native calls rendering through the Inhabited-DEFAULT
     // `def borrow_mut` stub -- a silent wrong-value read. Escaping
