@@ -75,9 +75,13 @@ impl ProverHandler {
         ))?))
     }
 
-    /// A killed Boogie or a dead solver says nothing about the file: the next request runs it again.
+    /// A run that stopped early, or whose solver died, says nothing about the file: the next
+    /// request runs it again. Boogie can exit 0 without its summary line.
     fn is_answer(out: &str, status: i32) -> bool {
-        status == 0 && !out.contains("solver exception") && !out.contains("out of memory")
+        status == 0
+            && out.contains("Boogie program verifier finished with")
+            && !out.contains("solver exception")
+            && !out.contains("out of memory")
     }
 
     async fn check_cache(&self, hash: &str) -> Result<Option<(String, String, i32)>> {
@@ -303,10 +307,12 @@ mod tests {
         let summary = "Boogie program verifier finished with";
         for (out, status, cached) in [
             (format!("{summary} 2 verified, 0 errors"), 0, true),
+            (format!("\n{summary} 0 errors\n"), 0, true), // -noVerify
             (format!("{summary} 1 verified, 1 error"), 0, true),
             (format!("{summary} 0 errors, 1 time out"), 0, true),
             (format!("{summary} 0 errors, 1 solver exceptions"), 0, false),
             (format!("{summary} 0 errors, 1 out of memory"), 0, false),
+            (String::new(), 0, false),
             (String::new(), -1, false),
         ] {
             assert_eq!(ProverHandler::is_answer(&out, status), cached, "{out}");

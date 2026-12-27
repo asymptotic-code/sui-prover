@@ -173,7 +173,7 @@ concurrency = 4
 - Cache key: SHA256 of the Boogie file content and the options, in any order
 - Default TTL: 2 days
 - Stores: (stdout, stderr, exit_code) tuple
-- Not stored: a run that was killed, or whose solver died or ran out of memory
+- Not stored: a run without Boogie's summary line, one that was killed, or one whose solver died or ran out of memory
 
 ## HTTP Status Codes
 
