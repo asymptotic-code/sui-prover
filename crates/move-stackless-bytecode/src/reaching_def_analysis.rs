@@ -21,8 +21,7 @@ use crate::{
     function_data_builder::{FunctionDataBuilder, FunctionDataBuilderOptions},
     function_target::{FunctionData, FunctionTarget},
     function_target_pipeline::{FunctionTargetProcessor, FunctionTargetsHolder},
-    livevar_analysis::LiveVarAnalysisProcessor,
-    stackless_bytecode::{AssignKind, BorrowNode, Bytecode, Label, Operation},
+    stackless_bytecode::{AssignKind, BorrowNode, Bytecode, Operation},
     stackless_control_flow_graph::StacklessControlFlowGraph,
 };
 
@@ -32,9 +31,6 @@ type DefMap = BTreeMap<TempIndex, BTreeSet<TempIndex>>;
 #[derive(Debug, Clone, Eq, PartialEq, PartialOrd, Default)]
 pub struct ReachingDefState {
     pub map: DefMap,
-    /// The locals assigned before some write through a reference. That write may have changed
-    /// the source, which leaves the local with an old value.
-    outdated: BTreeSet<TempIndex>,
 }
 
 /// The annotation for reaching definitions. For each code position, we have a map of local
@@ -83,22 +79,71 @@ impl ReachingDefProcessor {
         res
     }
 
-    /// Gives a mutable reference its value back where paths join and it stops standing for its
-    /// source, like `r` after this `if`:
+    /// Finds the assignments of mutable references to make again in front of a join, like
+    /// `r = x` in front of the last statement here:
     /// ```move
     /// let mut r = x; r.a = 1; if (c) r = y; r.b = 2;
     /// ```
-    /// Up to there every use of `r` is a use of `x`, so the first write is in `x` and not in `r`.
-    /// This adds the missing `else r = x`, on each way into the join which has such a write.
-    fn restore_at_joins(
+    /// Up to the join every use of `r` becomes a use of `x`, so `x` has the first write and `r`
+    /// does not. After it `r` stands for itself. Assigned again there, it has the write too.
+    /// Where the code can also go elsewhere from there, this changes nothing.
+    ///
+    /// Only an assignment the code already has is made again. `s = r; q = s` becomes `q = r`, so
+    /// `q = s` would be new where only `s` is left to stand for `q`. It could take an old value
+    /// from `s`. And a write still waiting in `s` would be lost on a path where `q` is not taken
+    /// from it. So `q` keeps its own value there, which lacks what was written through `s`.
+    fn lost_at_joins(
+        target: &FunctionTarget<'_>,
+        defs: &ReachingDefAnnotation,
+    ) -> BTreeMap<CodeOffset, BTreeSet<(TempIndex, TempIndex)>> {
+        let code = target.get_bytecode();
+        let labels = Bytecode::label_offsets(code);
+        let analyzer = ReachingDefAnalysis {
+            _target: target.clone(),
+            borrowed_locals: Self::borrowed_locals(code),
+        };
+        let mut lost: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        // Pairs `(q, s)` where `s` stands for `q`, but `q` is assigned from something else.
+        let mut not_assigned = BTreeSet::new();
+        for (pc, before) in &defs.0 {
+            let bytecode = &code[*pc as usize];
+            let mut after = before.clone();
+            analyzer.execute(&mut after, bytecode, *pc);
+            if let Bytecode::Assign(_, dest, src, kind) = bytecode {
+                let assigned = Self::get_propagated_local(*src, before);
+                for alias in after.map.get(dest).into_iter().flatten() {
+                    if *alias != assigned || *kind != AssignKind::Store {
+                        not_assigned.insert((*dest, *alias));
+                    }
+                }
+            }
+            for succ in Bytecode::get_successors(*pc, code, &labels) {
+                if !matches!(code[succ as usize], Bytecode::Label(..)) {
+                    continue;
+                }
+                for local in after.map.keys() {
+                    if target.get_local_type(*local).is_mutable_reference()
+                        && !defs.0[&succ].map.contains_key(local)
+                    {
+                        let source = Self::get_propagated_local(*local, &after);
+                        lost.entry(*pc).or_default().insert((*local, source));
+                    }
+                }
+            }
+        }
+        for copies in lost.values_mut() {
+            copies.retain(|copy| !not_assigned.contains(copy));
+        }
+        lost.retain(|_, copies| !copies.is_empty());
+        lost
+    }
+
+    /// Assigns the given references in front of the joins.
+    fn assign_at_joins(
         func_env: &FunctionEnv,
         data: FunctionData,
-        defs: &ReachingDefAnnotation,
+        mut lost: BTreeMap<CodeOffset, BTreeSet<(TempIndex, TempIndex)>>,
     ) -> FunctionData {
-        let mut restored = Self::restored_at_joins(&FunctionTarget::new(func_env, &data), defs);
-        if restored.is_empty() {
-            return data;
-        }
         let mut builder = FunctionDataBuilder::new_with_options(
             func_env,
             data,
@@ -106,102 +151,26 @@ impl ReachingDefProcessor {
                 no_fallthrough_jump_removal: true,
             },
         );
-        let assign = |builder: &mut FunctionDataBuilder, copies: &Vec<(TempIndex, TempIndex)>| {
-            for (local, source) in copies {
-                builder.emit_with(|id| Bytecode::Assign(id, *local, *source, AssignKind::Store));
-            }
-        };
-        for (pc, mut bytecode) in std::mem::take(&mut builder.data.code)
+        for (pc, bytecode) in std::mem::take(&mut builder.data.code)
             .into_iter()
             .enumerate()
         {
-            let edges = restored.remove(&(pc as CodeOffset)).unwrap_or_default();
-            builder.set_loc_from_attr(bytecode.get_attr_id());
-            // One of several ways out gets a block of its own.
-            let mut blocks = vec![];
-            let mut split = |label: &mut Label| {
-                if let Some(copies) = edges.get(label) {
-                    let new_label = builder.new_label();
-                    blocks.push((new_label, *label, copies));
-                    *label = new_label;
+            let copies = lost.remove(&(pc as CodeOffset)).unwrap_or_default();
+            let assign = |builder: &mut FunctionDataBuilder| {
+                for (local, source) in copies {
+                    builder.emit_with(|id| Bytecode::Assign(id, local, source, AssignKind::Store));
                 }
             };
-            match &mut bytecode {
-                Bytecode::Branch(_, then_label, else_label, _) => {
-                    split(then_label);
-                    split(else_label);
-                }
-                Bytecode::VariantSwitch(_, _, labels) => labels.iter_mut().for_each(split),
-                Bytecode::Jump(..) => edges.values().for_each(|c| assign(&mut builder, c)),
-                _ => {}
-            }
-            let falls_through = !bytecode.is_branch();
-            builder.emit(bytecode);
-            if falls_through {
-                edges.values().for_each(|c| assign(&mut builder, c));
-            }
-            for (new_label, label, copies) in blocks {
-                builder.emit_with(|id| Bytecode::Label(id, new_label));
-                assign(&mut builder, copies);
-                builder.emit_with(|id| Bytecode::Jump(id, label));
+            builder.set_loc_from_attr(bytecode.get_attr_id());
+            if bytecode.is_branch() {
+                assign(&mut builder);
+                builder.emit(bytecode);
+            } else {
+                builder.emit(bytecode);
+                assign(&mut builder);
             }
         }
         builder.data
-    }
-
-    /// The references to restore, with their sources: for each instruction in front of a join,
-    /// by the label of the join.
-    fn restored_at_joins(
-        target: &FunctionTarget<'_>,
-        defs: &ReachingDefAnnotation,
-    ) -> BTreeMap<CodeOffset, BTreeMap<Label, Vec<(TempIndex, TempIndex)>>> {
-        let code = target.get_bytecode();
-        let mut restored: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
-        let is_mut_ref = |local: &TempIndex| target.get_local_type(*local).is_mutable_reference();
-        let mut states = defs.0.values();
-        if !states.any(|state| state.outdated.iter().any(is_mut_ref)) {
-            return restored;
-        }
-        // After `s = r; r = y`, all that is left to stand for `s` is the copy of `r` which the
-        // assignment took from the stack. It has none of the later writes, so it is no source.
-        let stack_copies: BTreeSet<TempIndex> = code
-            .iter()
-            .filter_map(|bytecode| match bytecode {
-                Bytecode::Assign(_, dest, _, AssignKind::Copy | AssignKind::Move) => Some(*dest),
-                _ => None,
-            })
-            .collect();
-        let analyzer = ReachingDefAnalysis {
-            _target: target.clone(),
-            borrowed_locals: Self::borrowed_locals(code),
-        };
-        let live = LiveVarAnalysisProcessor::analyze(target, code);
-        let labels = Bytecode::label_offsets(code);
-        for (pc, before) in &defs.0 {
-            for succ in Bytecode::get_successors(*pc, code, &labels) {
-                let Bytecode::Label(_, label) = code[succ as usize] else {
-                    continue;
-                };
-                let mut after = before.clone();
-                analyzer.execute(&mut after, &code[*pc as usize], *pc);
-                let copies = after
-                    .map
-                    .keys()
-                    .filter(|local| {
-                        is_mut_ref(local)
-                            && after.outdated.contains(local)
-                            && live[&succ].before.contains(local)
-                            && !defs.0[&succ].map.contains_key(local)
-                    })
-                    .map(|local| (*local, Self::get_propagated_local(*local, &after)))
-                    .filter(|(_, source)| !stack_copies.contains(source))
-                    .collect_vec();
-                if !copies.is_empty() {
-                    restored.entry(*pc).or_default().insert(label, copies);
-                }
-            }
-        }
-        restored
     }
 
     /// Compute the set of locals which are borrowed from or which are otherwise used to refer to.
@@ -230,8 +199,13 @@ impl ReachingDefProcessor {
             _target: FunctionTarget::new(func_env, &data),
             borrowed_locals: Self::borrowed_locals(&data.code),
         };
-        let block_state_map =
-            analyzer.analyze_function(ReachingDefState::default(), &data.code, &cfg);
+        let block_state_map = analyzer.analyze_function(
+            ReachingDefState {
+                map: BTreeMap::new(),
+            },
+            &data.code,
+            &cfg,
+        );
         analyzer.state_per_instruction(block_state_map, &data.code, &cfg, |before, _| {
             before.clone()
         })
@@ -255,11 +229,14 @@ impl FunctionTargetProcessor for ReachingDefProcessor {
 
             // Run copy propagation transformation.
             let annotations = ReachingDefAnnotation(per_bytecode_state);
+            let lost = Self::lost_at_joins(&FunctionTarget::new(func_env, &data), &annotations);
             let code = std::mem::take(&mut data.code);
             let target = FunctionTarget::new(func_env, &data);
             let new_code = Self::copy_propagation(&target, code, &annotations);
             data.code = new_code;
-            data = Self::restore_at_joins(func_env, data, &annotations);
+            if !lost.is_empty() {
+                data = Self::assign_at_joins(func_env, data, lost);
+            }
 
             // Currently we do not need reaching defs after this phase. If so in the future, we
             // need to uncomment this statement.
@@ -298,16 +275,8 @@ impl TransferFunctions for ReachingDefAnalysis<'_> {
                     state.def_alias(*dest, *src);
                 }
             }
-            Call(_, _, oper, _, _) => {
-                if let Operation::WriteBack(BorrowNode::LocalRoot(local), ..) = oper {
-                    state.kill(*local);
-                }
-                if matches!(
-                    oper,
-                    Operation::WriteRef | Operation::WriteBack(..) | Operation::Function(..)
-                ) {
-                    state.outdated.extend(state.map.keys());
-                }
+            Call(_, _, Operation::WriteBack(BorrowNode::LocalRoot(local), ..), _, _) => {
+                state.kill(*local);
             }
             _ => {}
         }
@@ -338,10 +307,6 @@ impl AbstractDomain for ReachingDefState {
                 result = JoinResult::Changed;
             }
         }
-        if !other.outdated.is_subset(&self.outdated) {
-            self.outdated.extend(&other.outdated);
-            result = JoinResult::Changed;
-        }
 
         result
     }
@@ -361,7 +326,6 @@ impl ReachingDefState {
     // kill(dest): remove entry for dest and remove dest from all entries
     fn kill(&mut self, dest: TempIndex) {
         self.map.remove(&dest);
-        self.outdated.remove(&dest);
         self.map.retain(|_, aliases| {
             aliases.remove(&dest);
             !aliases.is_empty()

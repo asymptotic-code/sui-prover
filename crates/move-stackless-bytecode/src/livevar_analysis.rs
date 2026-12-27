@@ -147,7 +147,7 @@ impl LiveVarAnalysisProcessor {
         (new_bytecode, annotations)
     }
 
-    pub(crate) fn analyze(
+    fn analyze(
         func_target: &FunctionTarget,
         code: &[Bytecode],
     ) -> BTreeMap<CodeOffset, LiveVarInfoAtCodeOffset> {

@@ -95,3 +95,117 @@ fun swapped_spec(x: &mut Slot, y: &mut Slot) {
     ensures(x.paid == if (a > b) 2 else 1);
     ensures(y.paid == if (a > b) 1 else 2);
 }
+
+// `best` stands for `cur` after the inner `if` and loses it at the outer one. `best = cur` is not
+// repeated there: `cur` does not have its own write, and `best` has the value it needs.
+fun taken_from_another(
+    a: &mut Slot, b: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool,
+) {
+    let cur;
+    let mut best = w;
+    if (c) {
+        if (d) { cur = a; cur.due = 7; best = cur } else { cur = b; cur.due = 9; best = cur };
+        *n = 1;
+    };
+    best.paid = 8;
+}
+
+#[mode(spec), ext(spec(prove))]
+fun taken_from_another_spec(
+    a: &mut Slot, b: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool,
+) {
+    let old_a = *a;
+    let old_b = *b;
+    let old_w = *w;
+    taken_from_another(a, b, w, n, c, d);
+    ensures(a.due == if (c && d) 7 else old_a.due);
+    ensures(a.paid == if (c && d) 8 else old_a.paid);
+    ensures(b.due == if (c && !d) 9 else old_b.due);
+    ensures(b.paid == if (c && !d) 8 else old_b.paid);
+    ensures(w.due == old_w.due);
+    ensures(w.paid == if (c) old_w.paid else 8);
+}
+
+// The write through `p` is in `x` only after the last use of `p`, which comes after `r = x`.
+fun part_read_later(x: &mut Slot, y: &mut Slot, c: bool): u64 {
+    let p = &mut x.due;
+    *p = 7;
+    let mut r = x;
+    let due = *p;
+    if (c) { r = y };
+    r.paid = 8;
+    due
+}
+
+#[mode(spec), ext(spec(prove))]
+fun part_read_later_spec(x: &mut Slot, y: &mut Slot, c: bool): u64 {
+    let old_x = *x;
+    let old_y = *y;
+    let due = part_read_later(x, y, c);
+    ensures(due == 7);
+    ensures(x.due == 7);
+    ensures(x.paid == if (c) old_x.paid else 8);
+    ensures(y.due == old_y.due);
+    ensures(y.paid == if (c) 8 else old_y.paid);
+    due
+}
+
+// The same with `s`, for which nothing stands after `r = w`.
+fun source_not_taken_back(
+    x: &mut Slot, y: &mut Slot, z: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool, e: bool,
+): u64 {
+    let mut r = x;
+    if (e) { r = y };
+    let mut q = z;
+    let mut s;
+    if (c) {
+        if (d) { s = r; s.due = 7; q = s; r = w; r.paid = 5 } else { s = w; s.paid = 6; q = s };
+        *n = 1;
+    };
+    q.due
+}
+
+#[mode(spec), ext(spec(prove))]
+fun source_not_taken_back_spec(
+    x: &mut Slot, y: &mut Slot, z: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool, e: bool,
+): u64 {
+    let old_x = *x;
+    let old_z = *z;
+    let old_w = *w;
+    let due = source_not_taken_back(x, y, z, w, n, c, d, e);
+    ensures(due == if (!c) old_z.due else if (d) 7 else old_w.due);
+    ensures(x.due == if (c && d && !e) 7 else old_x.due);
+    due
+}
+
+// Nor is `u = s` repeated. If `u` might have been taken from `s`, the write to `s.due` would wait
+// for `u` where `u` is `x`, and be lost. `s = s` keeps `s` in use up to there.
+#[allow(unused_assignment)]
+fun not_taken_from_another(
+    x: &mut Slot, y: &mut Slot, z: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool,
+) {
+    let mut u = x;
+    let mut s;
+    if (c) {
+        if (d) { s = y; u = s } else { s = w; u = s };
+        *n = 1;
+    } else {
+        if (d) { s = z } else { s = w };
+        s.due = 7;
+    };
+    s = s;
+    u.paid = 8;
+}
+
+#[mode(spec), ext(spec(prove))]
+fun not_taken_from_another_spec(
+    x: &mut Slot, y: &mut Slot, z: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool,
+) {
+    let old_x = *x;
+    let old_z = *z;
+    let old_w = *w;
+    not_taken_from_another(x, y, z, w, n, c, d);
+    ensures(z.due == if (!c && d) 7 else old_z.due);
+    ensures(w.due == if (!c && !d) 7 else old_w.due);
+    ensures(x.paid == if (c) old_x.paid else 8);
+}
