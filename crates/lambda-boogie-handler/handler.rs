@@ -75,6 +75,11 @@ impl ProverHandler {
         ))?))
     }
 
+    /// A killed Boogie or a dead solver says nothing about the file: the next request runs it again.
+    fn is_answer(out: &str, status: i32) -> bool {
+        status == 0 && !out.contains("solver exception") && !out.contains("out of memory")
+    }
+
     async fn check_cache(&self, hash: &str) -> Result<Option<(String, String, i32)>> {
         if let Some(redis_client) = &self.redis_client {
             let mut conn = redis_client
@@ -235,7 +240,9 @@ impl ProverHandler {
             ),
         };
 
-        if let Err(e) = self.cache_result(&hash, &out, &err, status).await {
+        if !Self::is_answer(&out, status) {
+            println!("Not cached, Boogie did not finish (status {})", status);
+        } else if let Err(e) = self.cache_result(&hash, &out, &err, status).await {
             println!("Failed to cache result: {}", e);
         } else {
             println!("Result cached successfully for hash: {}", hash);
@@ -289,6 +296,21 @@ mod tests {
         assert_ne!(key("a", &["bc"]), key("a", &["b", "c"]));
         assert_ne!(key("a", &["b", ""]), key("a", &["b"]));
         assert_ne!(key("a\",[\"b", &[]), key("a", &["b"]));
+    }
+
+    #[test]
+    fn only_a_finished_check_is_cached() {
+        let summary = "Boogie program verifier finished with";
+        for (out, status, cached) in [
+            (format!("{summary} 2 verified, 0 errors"), 0, true),
+            (format!("{summary} 1 verified, 1 error"), 0, true),
+            (format!("{summary} 0 errors, 1 time out"), 0, true),
+            (format!("{summary} 0 errors, 1 solver exceptions"), 0, false),
+            (format!("{summary} 0 errors, 1 out of memory"), 0, false),
+            (String::new(), -1, false),
+        ] {
+            assert_eq!(ProverHandler::is_answer(&out, status), cached, "{out}");
+        }
     }
 
     #[test]
