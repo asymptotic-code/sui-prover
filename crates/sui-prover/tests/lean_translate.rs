@@ -4883,6 +4883,86 @@ fn chosen_reference_writes_reach_the_chosen_place() {
     );
 }
 
+const REASSIGNED_REFERENCE_SOURCE: &str = r#"module ledger::m;
+
+public struct Slot has copy, drop, store { due: u64, paid: u64 }
+
+fun slot(n: u64): Slot { Slot { due: n, paid: 0 } }
+
+public fun in_one_branch(c: bool): vector<u64> {
+    let mut x = slot(1);
+    let mut y = slot(2);
+    let mut r = &mut x;
+    r.due = 7;
+    if (c) { r = &mut y };
+    r.paid = 8;
+    vector[x.due, x.paid, y.due, y.paid]
+}
+
+public fun borrowed_before(c: bool): vector<u64> {
+    let mut x = slot(1);
+    let mut y = slot(2);
+    let mut z = slot(3);
+    let mut r = &mut x;
+    r.paid = 1;
+    let p = &mut r.due;
+    if (c) { r = &mut y } else { r = &mut z };
+    *p = 7;
+    r.paid = 8;
+    vector[x.due, x.paid, y.due, y.paid, z.due, z.paid]
+}
+
+fun swap(x: &mut Slot, y: &mut Slot) {
+    let mut lo = x;
+    let mut hi = y;
+    if (lo.due > hi.due) { let t = lo; lo = hi; hi = t; };
+    lo.paid = 1;
+    hi.paid = 2;
+}
+
+public fun swapped(a: u64, b: u64): vector<u64> {
+    let mut x = slot(a);
+    let mut y = slot(b);
+    swap(&mut x, &mut y);
+    vector[x.due, x.paid, y.due, y.paid]
+}
+
+#[spec(prove, target = ledger::m::in_one_branch, ignore_abort)]
+fun in_one_branch_spec(c: bool): vector<u64> { in_one_branch(c) }
+
+#[spec(prove, target = ledger::m::borrowed_before, ignore_abort)]
+fun borrowed_before_spec(c: bool): vector<u64> { borrowed_before(c) }
+
+#[spec(prove, target = ledger::m::swapped, ignore_abort)]
+fun swapped_spec(a: u64, b: u64): vector<u64> { swapped(a, b) }
+"#;
+
+const REASSIGNED_REFERENCE_EVAL: &str = r#"import ledger.M
+
+open ledger.M
+
+-- What Move returns for each.
+#guard in_one_branch true = [7, 0, 2, 8]
+#guard in_one_branch false = [7, 8, 2, 0]
+#guard borrowed_before true = [7, 1, 2, 8, 3, 0]
+#guard borrowed_before false = [7, 1, 2, 0, 3, 8]
+#guard swapped 5 3 = [5, 2, 3, 1]
+#guard swapped 3 5 = [3, 1, 5, 2]
+"#;
+
+/// Regression: a reference assigned again in one branch. The write made
+/// through it before the branch was lost.
+#[test]
+fn reassigned_reference_keeps_its_earlier_writes() {
+    generate_and_evaluate(
+        "ledger",
+        "m",
+        REASSIGNED_REFERENCE_SOURCE,
+        "ledger.M",
+        REASSIGNED_REFERENCE_EVAL,
+    );
+}
+
 const ENTRY_AFTER_UNIT_CALL_SOURCE: &str = r#"module ledger::m;
 
 use sui::object_table::ObjectTable;

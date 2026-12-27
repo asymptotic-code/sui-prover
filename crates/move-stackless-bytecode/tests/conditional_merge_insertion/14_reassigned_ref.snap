@@ -1,0 +1,160 @@
+---
+source: crates/move-stackless-bytecode/tests/testsuite.rs
+---
+============ initial translation from Move ================
+
+[variant baseline]
+fun reassigned_ref::assigned_once($t0|x: &mut reassigned_ref::Slot, $t1|c: bool) {
+     var $t2|r#1#0: &mut reassigned_ref::Slot
+     var $t3: &mut reassigned_ref::Slot
+     var $t4: u64
+     var $t5: &mut reassigned_ref::Slot
+     var $t6: &mut u64
+     var $t7: bool
+     var $t8: u64
+     var $t9: &mut reassigned_ref::Slot
+     var $t10: &mut u64
+     var $t11: u64
+     var $t12: &mut reassigned_ref::Slot
+     var $t13: &mut u64
+  0: $t3 := move($t0)
+  1: $t2 := $t3
+  2: $t4 := 7
+  3: $t5 := copy($t2)
+  4: $t6 := borrow_field<reassigned_ref::Slot>.due($t5)
+  5: write_ref($t6, $t4)
+  6: $t7 := move($t1)
+  7: if ($t7) goto 8 else goto 14
+  8: label L1
+  9: $t8 := 9
+ 10: $t9 := copy($t2)
+ 11: $t10 := borrow_field<reassigned_ref::Slot>.due($t9)
+ 12: write_ref($t10, $t8)
+ 13: goto 14
+ 14: label L0
+ 15: $t11 := 8
+ 16: $t12 := move($t2)
+ 17: $t13 := borrow_field<reassigned_ref::Slot>.paid($t12)
+ 18: write_ref($t13, $t11)
+ 19: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::reassigned($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|c: bool) {
+     var $t3|r#1#0: &mut reassigned_ref::Slot
+     var $t4: &mut reassigned_ref::Slot
+     var $t5: u64
+     var $t6: &mut reassigned_ref::Slot
+     var $t7: &mut u64
+     var $t8: bool
+     var $t9: &mut reassigned_ref::Slot
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: &mut reassigned_ref::Slot
+     var $t12: u64
+     var $t13: &mut reassigned_ref::Slot
+     var $t14: &mut u64
+  0: $t4 := move($t0)
+  1: $t3 := $t4
+  2: $t5 := 7
+  3: $t6 := copy($t3)
+  4: $t7 := borrow_field<reassigned_ref::Slot>.due($t6)
+  5: write_ref($t7, $t5)
+  6: $t8 := move($t2)
+  7: if ($t8) goto 8 else goto 14
+  8: label L1
+  9: $t9 := move($t3)
+ 10: destroy($t9)
+ 11: $t10 := move($t1)
+ 12: $t3 := $t10
+ 13: goto 18
+ 14: label L0
+ 15: $t11 := move($t1)
+ 16: destroy($t11)
+ 17: goto 18
+ 18: label L2
+ 19: $t12 := 8
+ 20: $t13 := move($t3)
+ 21: $t14 := borrow_field<reassigned_ref::Slot>.paid($t13)
+ 22: write_ref($t14, $t12)
+ 23: return ()
+}
+
+
+[variant baseline]
+native fun prover::__stub_placeholder();
+
+
+[variant baseline]
+native fun ghost::__stub_placeholder();
+
+
+[variant baseline]
+native fun log::__stub_placeholder();
+
+============ after pipeline `conditional_merge_insertion` ================
+
+[variant baseline]
+fun reassigned_ref::assigned_once($t0|x: &mut reassigned_ref::Slot, $t1|c: bool) {
+     var $t2|r#1#0: &mut reassigned_ref::Slot
+     var $t3: u64
+     var $t4: &mut u64
+     var $t5: u64
+     var $t6: &mut u64
+     var $t7: u64
+     var $t8: &mut u64
+  0: $t3 := 7
+  1: $t4 := borrow_field<reassigned_ref::Slot>.due($t0)
+  2: write_ref($t4, $t3)
+  3: if ($t1) goto 4 else goto 8
+  4: label L1
+  5: $t5 := 9
+  6: $t6 := borrow_field<reassigned_ref::Slot>.due($t0)
+  7: write_ref($t6, $t5)
+  8: label L0
+  9: $t7 := 8
+ 10: $t8 := borrow_field<reassigned_ref::Slot>.paid($t0)
+ 11: write_ref($t8, $t7)
+ 12: trace_local[x]($t0)
+ 13: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::reassigned($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|c: bool) {
+     var $t3|r#1#0: &mut reassigned_ref::Slot
+     var $t4: u64
+     var $t5: &mut u64
+     var $t6: u64
+     var $t7: &mut u64
+  0: $t4 := 7
+  1: $t5 := borrow_field<reassigned_ref::Slot>.due($t0)
+  2: write_ref($t5, $t4)
+  3: if ($t2) goto 4 else goto 8
+  4: label L1
+  5: destroy($t0)
+  6: $t3 := $t1
+  7: goto 11
+  8: label L0
+  9: destroy($t1)
+ 10: $t3 := $t0
+ 11: label L2
+ 12: $t6 := 8
+ 13: $t7 := borrow_field<reassigned_ref::Slot>.paid($t3)
+ 14: write_ref($t7, $t6)
+ 15: trace_local[x]($t0)
+ 16: trace_local[y]($t1)
+ 17: return ()
+}
+
+
+[variant baseline]
+native fun prover::__stub_placeholder();
+
+
+[variant baseline]
+native fun ghost::__stub_placeholder();
+
+
+[variant baseline]
+native fun log::__stub_placeholder();
