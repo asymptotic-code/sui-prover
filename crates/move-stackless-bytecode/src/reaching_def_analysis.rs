@@ -289,14 +289,6 @@ impl DataflowAnalysis for ReachingDefAnalysis<'_> {}
 impl AbstractDomain for ReachingDefState {
     fn join(&mut self, other: &Self) -> JoinResult {
         let mut result = JoinResult::Unchanged;
-        for (local, offsets) in &other.assigned_at {
-            let known = self.assigned_at.entry(*local).or_default();
-            let before = known.len();
-            known.extend(offsets);
-            if known.len() != before {
-                result = JoinResult::Changed;
-            }
-        }
         // intersection: only keep keys that exist in both, with intersected values
         for idx in self.map.keys().cloned().collect_vec() {
             if let Some(other_aliases) = other.map.get(&idx) {
@@ -313,6 +305,15 @@ impl AbstractDomain for ReachingDefState {
                 }
             } else {
                 self.map.remove(&idx);
+                result = JoinResult::Changed;
+            }
+        }
+        self.assigned_at
+            .retain(|local, _| self.map.contains_key(local));
+        for (local, offsets) in &mut self.assigned_at {
+            let before = offsets.len();
+            offsets.extend(&other.assigned_at[local]);
+            if offsets.len() != before {
                 result = JoinResult::Changed;
             }
         }
