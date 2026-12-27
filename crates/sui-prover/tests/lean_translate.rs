@@ -5447,6 +5447,35 @@ public fun reassigned_in_a_loop(id: &mut UID, n: u64): vector<u64> {
     row(id)
 }
 
+fun slot_of(x: &mut UID, y: &mut UID, c: bool): &mut Slot {
+    if (c) slot_mut(x, 1) else slot_mut(y, 1)
+}
+
+fun pick(x: &mut UID, y: &mut UID, c: bool): &mut UID { if (c) x else y }
+
+fun slot_or(id: &mut UID, s: &mut Slot, c: bool): &mut Slot { if (c) slot_mut(id, 1) else s }
+
+public fun of_two_objects(x: &mut UID, y: &mut UID, c: bool): vector<u64> {
+    add_slots(x);
+    add_slots(y);
+    slot_of(x, y, c).due = 7;
+    vector[row(x)[0], row(y)[0]]
+}
+
+public fun of_a_picked_object(x: &mut UID, y: &mut UID, c: bool): vector<u64> {
+    add_slots(x);
+    add_slots(y);
+    slot_mut(pick(x, y, c), 1).due = 7;
+    vector[row(x)[0], row(y)[0]]
+}
+
+public fun or_a_parameter(id: &mut UID, c: bool): vector<u64> {
+    add_slots(id);
+    let mut s = Slot { due: 3, paid: 0 };
+    slot_or(id, &mut s, c).due = 7;
+    vector[row(id)[0], s.due]
+}
+
 #[spec(prove, target = ledger::m::chosen, ignore_abort)]
 fun chosen_spec(id: &mut UID, c: bool): vector<u64> { chosen(id, c) }
 
@@ -5455,6 +5484,17 @@ fun reassigned_spec(id: &mut UID, c: bool): vector<u64> { reassigned(id, c) }
 
 #[spec(prove, target = ledger::m::reassigned_in_a_loop, ignore_abort)]
 fun reassigned_in_a_loop_spec(id: &mut UID, n: u64): vector<u64> { reassigned_in_a_loop(id, n) }
+
+#[spec(prove, target = ledger::m::of_two_objects, ignore_abort)]
+fun of_two_objects_spec(x: &mut UID, y: &mut UID, c: bool): vector<u64> { of_two_objects(x, y, c) }
+
+#[spec(prove, target = ledger::m::of_a_picked_object, ignore_abort)]
+fun of_a_picked_object_spec(x: &mut UID, y: &mut UID, c: bool): vector<u64> {
+    of_a_picked_object(x, y, c)
+}
+
+#[spec(prove, target = ledger::m::or_a_parameter, ignore_abort)]
+fun or_a_parameter_spec(id: &mut UID, c: bool): vector<u64> { or_a_parameter(id, c) }
 "#;
 
 const ONE_OF_TWO_FIELDS_EVAL: &str = r#"import ledger.M
@@ -5463,6 +5503,11 @@ open ledger.M
 
 def id0 : Mutation _root_.Object.UID := Prover.Mutation.Mutation.ofParam 0 default
 
+def id1 : Mutation _root_.Object.UID :=
+  Prover.Mutation.Mutation.ofParam 0 { id := ⟨⟨1001, by decide⟩⟩, key := 1001 }
+def id2 : Mutation _root_.Object.UID :=
+  Prover.Mutation.Mutation.ofParam 1 { id := ⟨⟨1002, by decide⟩⟩, key := 1002 }
+
 -- What the Move VM returns for each.
 #guard (chosen id0 true default).1 = [7, 0, 2, 0]
 #guard (chosen id0 false default).1 = [1, 0, 7, 0]
@@ -5470,10 +5515,16 @@ def id0 : Mutation _root_.Object.UID := Prover.Mutation.Mutation.ofParam 0 defau
 #guard (reassigned id0 false default).1 = [7, 8, 2, 0]
 #guard (reassigned_in_a_loop id0 0 default).1 = [1, 4, 2, 0]
 #guard (reassigned_in_a_loop id0 2 default).1 = [1, 0, 9, 4]
+#guard (of_two_objects id1 id2 true default).1 = [7, 1]
+#guard (of_two_objects id1 id2 false default).1 = [1, 7]
+#guard (of_a_picked_object id1 id2 true default).1 = [7, 1]
+#guard (of_a_picked_object id1 id2 false default).1 = [1, 7]
+#guard (or_a_parameter id0 true default).1 = [7, 3]
+#guard (or_a_parameter id0 false default).1 = [1, 7]
 "#;
 
-/// Regression: a reference to one of two dynamic fields, chosen in a branch or
-/// assigned again. `chosen` lost the write to the first field. `reassigned`
+/// Regression: a reference to one of two dynamic fields, of one object or of
+/// two, chosen in a branch or assigned again. `chosen` lost the write to the first field. `reassigned`
 /// lost the first write when the branch was not taken: it went to the source
 /// `r` was copied from, and the second write carried on from the old copy.
 #[test]
