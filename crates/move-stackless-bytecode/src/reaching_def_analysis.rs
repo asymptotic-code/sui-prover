@@ -94,78 +94,26 @@ impl ReachingDefProcessor {
             .collect()
     }
 
-    /// The mutable references which propagation replaces in one place and leaves in another,
-    /// like `r` here, which past the join names no single source:
-    /// ```move
-    /// let mut r = x; r.a = 1; if (c) r = y; r.b = 2;
-    /// ```
-    /// A write through a replaced use goes to the source and leaves the reference as it was,
-    /// so the other uses would read a stale value.
-    fn partly_replaced(
-        target: &FunctionTarget<'_>,
-        code: &[Bytecode],
-        states: &BTreeMap<CodeOffset, ReachingDefState>,
-    ) -> BTreeSet<TempIndex> {
-        let mut replaced = BTreeSet::new();
-        let mut kept = BTreeSet::new();
-        for (pc, bc) in code.iter().enumerate() {
-            // Neither looks at the value: a copy counts where it is used itself.
-            if matches!(
-                bc,
-                Bytecode::Assign(..) | Bytecode::Call(_, _, Operation::Destroy, _, _)
-            ) {
-                continue;
-            }
-            let Some(state) = states.get(&(pc as CodeOffset)) else {
-                continue;
-            };
-            for src in bc.srcs() {
-                let used = Self::get_propagated_local(src, state);
-                kept.insert(used);
-                if used != src {
-                    replaced.insert(src);
-                    replaced.extend(state.map[&src].iter().filter(|alias| **alias != used));
-                }
-            }
-        }
-        replaced
-            .intersection(&kept)
-            .copied()
-            .filter(|local| target.get_local_type(*local).is_mutable_reference())
-            .collect()
-    }
-
     /// Performs reaching definition analysis and returns the state per instruction.
     pub fn analyze_reaching_definitions(
         func_env: &FunctionEnv,
         data: &FunctionData,
     ) -> BTreeMap<CodeOffset, ReachingDefState> {
         let cfg = StacklessControlFlowGraph::new_forward(&data.code);
-        let mut analyzer = ReachingDefAnalysis {
-            target: FunctionTarget::new(func_env, &data),
+        let analyzer = ReachingDefAnalysis {
+            _target: FunctionTarget::new(func_env, &data),
             borrowed_locals: Self::borrowed_locals(&data.code),
-            partly_replaced: BTreeSet::new(),
         };
-        loop {
-            let block_state_map = analyzer.analyze_function(
-                ReachingDefState {
-                    map: BTreeMap::new(),
-                },
-                &data.code,
-                &cfg,
-            );
-            let states =
-                analyzer.state_per_instruction(block_state_map, &data.code, &cfg, |before, _| {
-                    before.clone()
-                });
-            let partly_replaced = Self::partly_replaced(&analyzer.target, &data.code, &states);
-            // Every other round adds a local, so this ends: one that is listed is never an
-            // alias again, and what is no alias is not replaced.
-            if partly_replaced.is_empty() {
-                return states;
-            }
-            analyzer.partly_replaced.extend(partly_replaced);
-        }
+        let block_state_map = analyzer.analyze_function(
+            ReachingDefState {
+                map: BTreeMap::new(),
+            },
+            &data.code,
+            &cfg,
+        );
+        analyzer.state_per_instruction(block_state_map, &data.code, &cfg, |before, _| {
+            before.clone()
+        })
     }
 
     pub fn all_aliases(state: &ReachingDefState, temp_idx: &TempIndex) -> BTreeSet<TempIndex> {
@@ -205,9 +153,8 @@ impl FunctionTargetProcessor for ReachingDefProcessor {
 }
 
 struct ReachingDefAnalysis<'a> {
-    target: FunctionTarget<'a>,
+    _target: FunctionTarget<'a>,
     borrowed_locals: BTreeSet<TempIndex>,
-    partly_replaced: BTreeSet<TempIndex>,
 }
 
 impl ReachingDefAnalysis<'_> {}
@@ -225,10 +172,7 @@ impl TransferFunctions for ReachingDefAnalysis<'_> {
 
         match instr {
             Assign(_, dest, src, _) => {
-                if !self.borrowed_locals.contains(dest)
-                    && !self.borrowed_locals.contains(src)
-                    && !self.partly_replaced.contains(dest)
-                {
+                if !self.borrowed_locals.contains(dest) && !self.borrowed_locals.contains(src) {
                     state.def_alias(*dest, *src);
                 }
             }

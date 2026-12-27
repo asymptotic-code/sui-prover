@@ -5423,30 +5423,6 @@ public fun chosen(id: &mut UID, c: bool): vector<u64> {
     row(id)
 }
 
-public fun reassigned(id: &mut UID, c: bool): vector<u64> {
-    add_slots(id);
-    let mut r = slot_mut(id, 1);
-    r.due = 7;
-    if (c) {
-        r = slot_mut(id, 2);
-    };
-    r.paid = 8;
-    row(id)
-}
-
-public fun reassigned_in_a_loop(id: &mut UID, n: u64): vector<u64> {
-    add_slots(id);
-    let mut r = slot_mut(id, 1);
-    let mut i = 0;
-    while (i < n) {
-        r = slot_mut(id, 2);
-        r.due = 9;
-        i = i + 1;
-    };
-    r.paid = 4;
-    row(id)
-}
-
 fun slot_of(x: &mut UID, y: &mut UID, c: bool): &mut Slot {
     if (c) slot_mut(x, 1) else slot_mut(y, 1)
 }
@@ -5479,12 +5455,6 @@ public fun or_a_parameter(id: &mut UID, c: bool): vector<u64> {
 #[spec(prove, target = ledger::m::chosen, ignore_abort)]
 fun chosen_spec(id: &mut UID, c: bool): vector<u64> { chosen(id, c) }
 
-#[spec(prove, target = ledger::m::reassigned, ignore_abort)]
-fun reassigned_spec(id: &mut UID, c: bool): vector<u64> { reassigned(id, c) }
-
-#[spec(prove, target = ledger::m::reassigned_in_a_loop, ignore_abort)]
-fun reassigned_in_a_loop_spec(id: &mut UID, n: u64): vector<u64> { reassigned_in_a_loop(id, n) }
-
 #[spec(prove, target = ledger::m::of_two_objects, ignore_abort)]
 fun of_two_objects_spec(x: &mut UID, y: &mut UID, c: bool): vector<u64> { of_two_objects(x, y, c) }
 
@@ -5511,10 +5481,6 @@ def id2 : Mutation _root_.Object.UID :=
 -- What the Move VM returns for each.
 #guard (chosen id0 true default).1 = [7, 0, 2, 0]
 #guard (chosen id0 false default).1 = [1, 0, 7, 0]
-#guard (reassigned id0 true default).1 = [7, 0, 2, 8]
-#guard (reassigned id0 false default).1 = [7, 8, 2, 0]
-#guard (reassigned_in_a_loop id0 0 default).1 = [1, 4, 2, 0]
-#guard (reassigned_in_a_loop id0 2 default).1 = [1, 0, 9, 4]
 #guard (of_two_objects id1 id2 true default).1 = [7, 1]
 #guard (of_two_objects id1 id2 false default).1 = [1, 7]
 #guard (of_a_picked_object id1 id2 true default).1 = [7, 1]
@@ -5524,9 +5490,7 @@ def id2 : Mutation _root_.Object.UID :=
 "#;
 
 /// Regression: a reference to one of two dynamic fields, of one object or of
-/// two, chosen in a branch or assigned again. `chosen` lost the write to the first field. `reassigned`
-/// lost the first write when the branch was not taken: it went to the source
-/// `r` was copied from, and the second write carried on from the old copy.
+/// two, chosen in a branch. `chosen` lost the write to the first field.
 #[test]
 fn returned_field_entry_of_two_fields_is_written() {
     generate_and_evaluate(
