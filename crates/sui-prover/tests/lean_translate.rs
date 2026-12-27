@@ -4953,7 +4953,7 @@ open ledger.M
 /// Regression: a reference assigned again in one branch. The write made
 /// through it before the branch was lost.
 #[test]
-fn reassigned_reference_keeps_its_earlier_writes() {
+fn chosen_reference_assigned_again_keeps_earlier_writes() {
     generate_and_evaluate(
         "ledger",
         "m",
