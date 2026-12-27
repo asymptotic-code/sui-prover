@@ -253,6 +253,7 @@ jobs:
           STACKLESS_TEST_IGNORE_DEPS: 1
         run: |
           cargo test -p move-stackless-bytecode --test testsuite -- 'test_runner::conditional_merge_insertion'
+          cargo test --locked -p lambda-boogie-handler handler::tests
 
   token-distribution-specs:
     needs: build-prover

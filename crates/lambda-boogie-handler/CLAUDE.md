@@ -67,7 +67,8 @@ impl ProverHandler {
 
 **Key methods**:
 - `new()` - Initialize with optional Redis connection
-- `generate_hash()` - SHA256 of Boogie file (cache key)
+- `generate_hash()` - SHA256 of a string (API key check, cache key)
+- `cache_key()` - SHA256 of the Boogie file and its options
 - `check_cache()` / `cache_result()` - Redis operations
 - `execute_boogie()` - Spawns Boogie process with timeout
 
@@ -169,7 +170,7 @@ concurrency = 4
 ## Caching
 
 - Optional Redis-based caching (graceful degradation if unavailable)
-- Cache key: SHA256 of Boogie file content
+- Cache key: SHA256 of the Boogie file content and the options, in any order
 - Default TTL: 2 days
 - Stores: (stdout, stderr, exit_code) tuple
 

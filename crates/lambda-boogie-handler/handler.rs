@@ -66,6 +66,15 @@ impl ProverHandler {
         format!("{:x}", hasher.finalize())
     }
 
+    /// The options are sorted because sui-prover sends them in a random order.
+    fn cache_key(file_text: &str, options: &[String]) -> Result<String> {
+        let mut options = options.to_vec();
+        options.sort();
+        Ok(Self::generate_hash(&serde_json::to_string(&(
+            file_text, options,
+        ))?))
+    }
+
     async fn check_cache(&self, hash: &str) -> Result<Option<(String, String, i32)>> {
         if let Some(redis_client) = &self.redis_client {
             let mut conn = redis_client
@@ -194,7 +203,7 @@ impl ProverHandler {
         file_text: String,
         remote_args: Vec<String>,
     ) -> Result<ProverResponse> {
-        let hash = Self::generate_hash(&file_text);
+        let hash = Self::cache_key(&file_text, &remote_args)?;
 
         if let Some((out, err, status)) = self.check_cache(&hash).await? {
             return Ok(ProverResponse {
@@ -240,5 +249,53 @@ impl ProverHandler {
             status: status,
             cached: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(file_text: &str, options: &[&str]) -> String {
+        let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+        ProverHandler::cache_key(file_text, &options).unwrap()
+    }
+
+    #[test]
+    fn the_same_file_and_options_share_a_key() {
+        let one = key("procedure p();", &["-infer:j", "-vcsCores:4"]);
+        assert_eq!(one, key("procedure p();", &["-infer:j", "-vcsCores:4"]));
+        assert_eq!(one, key("procedure p();", &["-vcsCores:4", "-infer:j"]));
+    }
+
+    #[test]
+    fn a_generate_only_answer_is_not_found_by_a_real_check() {
+        assert_ne!(
+            key("procedure p();", &["-infer:j", "-noVerify"]),
+            key("procedure p();", &["-infer:j"])
+        );
+    }
+
+    #[test]
+    fn a_changed_option_or_file_changes_the_key() {
+        let one = key("procedure p();", &["-loopUnroll:2"]);
+        assert_ne!(one, key("procedure p();", &["-loopUnroll:3"]));
+        assert_ne!(one, key("procedure q();", &["-loopUnroll:2"]));
+    }
+
+    #[test]
+    fn text_moved_across_a_boundary_changes_the_key() {
+        assert_ne!(key("ab", &["c"]), key("a", &["bc"]));
+        assert_ne!(key("a", &["bc"]), key("a", &["b", "c"]));
+        assert_ne!(key("a", &["b", ""]), key("a", &["b"]));
+        assert_ne!(key("a\",[\"b", &[]), key("a", &["b"]));
+    }
+
+    #[test]
+    fn generate_hash_is_plain_sha256() {
+        assert_eq!(
+            ProverHandler::generate_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }
