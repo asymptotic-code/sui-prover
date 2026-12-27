@@ -317,25 +317,36 @@ pub(in crate::render) fn render_nested_df_field_update(
     let Some((head, rest)) = trailing.split_first() else {
         return Ok(child.to_string());
     };
+    // Both container steps below read their index or key off the child's
+    // runtime path. A child that is the bare value a native returned for its
+    // `&mut` argument (`v.push_back(x)`) is put back on that argument's path.
+    let child_ref = || {
+        let mut reference = LeanWriter::new(String::new());
+        render_in_form(
+            child_expr,
+            ExpectedForm::Mutation {
+                value_target: None,
+                slot: MutationSlot::DerivedFromExpr,
+            },
+            ExprSyntax::Contextual,
+            ExprSyntax::Contextual,
+            ctx,
+            &mut reference,
+        )?;
+        Ok::<_, RenderError>(reference.into_inner())
+    };
     // Value-form container LEAF (last edge): `node_expr` IS the container
     // (a `vector` field or a Sui native map field of the stored df value).
     // Emit the element update. `cur_ty` (the walked type of `node_expr`)
-    // decides vector vs native-map; the edge KIND is unreliable here --
-    // cetus dlmm's `group.bins[offset]` is a `vector<Bin>` whose leaf edge
-    // can arrive mistyped as a MapKey through the borrow_mut_bin call
-    // boundary, so we trust the type, not the edge.
+    // decides vector vs native-map.
     if rest.is_empty() && matches!(head, BorrowEdge::VecIndex | BorrowEdge::MapKey { .. }) {
         let stripped = cur_ty.map(strip_refs);
         let is_vector = matches!(stripped, Some(crate::ir::Type::Vector(_)));
         let ks = key_slot(ctx);
         // The leaf index/key is NOT a recoverable static source here (the
-        // child is a deeply-derived Mutation from a callee-borrow), and
-        // the edge KIND can be mistyped through the call boundary. Use the
-        // `*Auto` writebacks, which recover the index/key from the child
-        // Mutation's runtime path -- and pass the child MUTATION (not its
-        // `.val`) so the path is visible. The container type decides
-        // vector vs native-map.
-        let child_mut = render_expr_to_string(child_expr, ctx)?;
+        // child is a deeply-derived Mutation from a callee-borrow). Use the
+        // `*Last` writebacks, which recover it from the child's runtime path.
+        let child_mut = child_ref()?;
         let slot = match child_expr {
             Expr::Var(v) => slot_from_var(v),
             _ => 0,
@@ -382,8 +393,7 @@ pub(in crate::render) fn render_nested_df_field_update(
     // would confuse. A vector element in the middle is rebuilt the same way
     // from its `.vecIndex`.
     if matches!(head, BorrowEdge::MapKey { .. } | BorrowEdge::VecIndex) {
-        let ks = key_slot(ctx);
-        let child_mut = render_expr_to_string(child_expr, ctx)?;
+        let child_mut = child_ref()?;
         let rest_len = rest.len();
         // `node_expr` may read through the key an enclosing level bound.
         let level = |name: &str| match node_expr.contains("__mk") || node_expr.contains("__mi") {
@@ -406,8 +416,10 @@ pub(in crate::render) fn render_nested_df_field_update(
                  | _ => ({node_expr}))"
             ));
         }
-        if let Some((get_fn, set_fn, ctor, elem_ty)) = in_value_map_recon(cur_ty, ctx) {
+        if let Some((get_fn, set_fn, key_type, elem_ty)) = in_value_map_recon(cur_ty, ctx) {
             let key = level("__mk");
+            let (stored_key, key_ctor) =
+                native_map_key_match(&key_type, "__mkany", ctx).ok_or(UNREBUILT_CONTAINER)?;
             let inner = render_nested_df_field_update(
                 &format!("({} _ _ ({}) {})", get_fn, node_expr, key),
                 rest,
@@ -418,8 +430,8 @@ pub(in crate::render) fn render_nested_df_field_update(
             )?;
             return Ok(format!(
                 "(match (({child_mut}).path.reverse.drop {rest_len}).head? with \
-                 | some (.mapKey __mkany) => (match __mkany with \
-                 | {ks}.{ctor} {key} => {set_fn} _ _ ({node_expr}) {key} ({inner}) \
+                 | some (.mapKey __mkany) => (match {stored_key} with \
+                 | {key_ctor} {key} => {set_fn} _ _ ({node_expr}) {key} ({inner}) \
                  | _ => ({node_expr})) \
                  | _ => ({node_expr}))"
             ));
@@ -435,7 +447,10 @@ pub(in crate::render) fn render_nested_df_field_update(
         }
         let mut updated = LeanWriter::new(String::new());
         render_nested_update_str(node_expr, trailing, &[], &[], child_expr, ctx, &mut updated)?;
-        return Ok(updated.into_inner());
+        // On one line, like every other step here: an alternative on a line of
+        // its own does not parse inside an enclosing step's `match`.
+        let updated = updated.into_inner();
+        return Ok(updated.lines().map(str::trim).collect::<Vec<_>>().join(" "));
     }
     let (sid, fidx) = match head {
         BorrowEdge::StructField {
@@ -449,12 +464,7 @@ pub(in crate::render) fn render_nested_df_field_update(
         }
     };
     let fname = escape::escape_identifier(&field_name(sid, fidx, ctx));
-    let field_ty = ctx
-        .program
-        .structs
-        .get(&sid)
-        .and_then(|s| s.fields.get(fidx))
-        .map(|f| f.field_type.clone());
+    let field_ty = projected_field_type(cur_ty, sid, None, fidx, ctx);
     let inner = render_nested_df_field_update(
         &format!("({}).{}", node_expr, fname),
         rest,
@@ -1087,6 +1097,20 @@ fn native_map_key_insert(
     key_type: &crate::ir::Type,
     ctx: &ExprCtx<'_>,
 ) -> Option<String> {
+    let (stored_key, key_ctor) = native_map_key_match(key_type, "k", ctx)?;
+    Some(format!(
+        "(fun p k v => match {stored_key} with | {key_ctor} k_v => {native_set} _ _ p k_v v | _ => p)"
+    ))
+}
+
+/// How to read a `key_type` key back out of the runtime `AnyKey` `any`: the
+/// term to match on and the constructor that binds the key. `None` for a bare
+/// type parameter, which no constructor names.
+fn native_map_key_match(
+    key_type: &crate::ir::Type,
+    any: &str,
+    ctx: &ExprCtx<'_>,
+) -> Option<(String, String)> {
     let ks = key_slot(ctx);
     let key_arg = || {
         let mut buf = LeanWriter::new(String::new());
@@ -1101,20 +1125,22 @@ fn native_map_key_insert(
                 ctx.render_context.dyn_universe(),
                 ctx.render_context.dyn_key_structs(),
             );
-        if either_encoding {
-            Some(format!(
-                "(fun p k v => match (match k with | {ks}.{ctor} k_c => some k_c | k_d => {ks}.toDyn? (A := {key}) k_d) with | some k_v => {native_set} _ _ p k_v v | none => p)",
-                key = key_arg(),
-            ))
+        Some(if either_encoding {
+            let key = key_arg();
+            (
+                format!(
+                    "(match {any} with | {ks}.{ctor} k_c => some k_c | k_d => {ks}.toDyn? (A := {key}) k_d)"
+                ),
+                "some".to_string(),
+            )
         } else {
-            Some(format!(
-                "(fun p k v => match k with | {ks}.{ctor} k_v => {native_set} _ _ p k_v v | _ => p)"
-            ))
-        }
+            (any.to_string(), format!("{ks}.{ctor}"))
+        })
     } else if is_dyn_key(key_type, ctx) {
-        Some(format!(
-            "(fun p k v => match {ks}.toDyn? (A := {key}) k with | some k_v => {native_set} _ _ p k_v v | none => p)",
-            key = key_arg(),
+        let key = key_arg();
+        Some((
+            format!("({ks}.toDyn? (A := {key}) {any})"),
+            "some".to_string(),
         ))
     } else {
         None
@@ -1553,12 +1579,9 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
             // be inferred.
             //
             // NOTE: a `&mut` element borrowed from a genuine `Vector`/`List`
-            // field never reaches this MapKey branch -- stage 2's
-            // `demote_map_key_for_vector_field` rewrites such a (mis-)
-            // summarized `MapKey` edge to `VecIndex`, so it is handled by the
-            // `VecIndex` arm above (which path-recovers the index via
-            // `writeBackVecIndex` for cross-function borrows). This
-            // branch therefore only sees genuine Sui-native-map / df keys.
+            // field never reaches this MapKey branch -- its edge is a
+            // `VecIndex`, handled by the arm above. This branch therefore
+            // only sees genuine Sui-native-map / df keys.
             // Smart insert lambda: if the parent is a Sui native map
             // (Table, VecMap, Bag, ObjectTable, ObjectBag) whose key
             // type matches a concrete AnyKey ctor, emit
@@ -1958,7 +1981,7 @@ pub(in crate::render) fn render_val_unwrap_to_string(
 /// attach the wrong `(K, V)` pair to a step in a multi-key chain such as
 /// `incentive.pools[k].rules[id]`. The container type the renderer tracks is
 /// authoritative, so recover the constructor from it here.
-/// Read/write primitives + AnyKey ctor + element type for an IN-VALUE
+/// Read/write primitives + key type + element type for an IN-VALUE
 /// (List-backed) Sui map -- `Table`, `VecMap`, or `ObjectTable` (the
 /// simple-signature maps; see `native_map_ops`). Used by
 /// `render_nested_df_field_update` to reconstruct a map FIELD of a stored
@@ -1970,7 +1993,7 @@ pub(in crate::render) fn render_val_unwrap_to_string(
 fn in_value_map_recon(
     ty: Option<&crate::ir::Type>,
     ctx: &ExprCtx<'_>,
-) -> Option<(String, String, String, crate::ir::Type)> {
+) -> Option<(&'static str, &'static str, crate::ir::Type, crate::ir::Type)> {
     let ty = ty?;
     let inner = match ty {
         crate::ir::Type::MutableRef { inner, .. } | crate::ir::Type::Reference(inner) => {
@@ -1989,13 +2012,7 @@ fn in_value_map_recon(
         return None;
     }
     let (get_fn, set_fn) = native_map_ops_for_struct(sid, ctx.program)?.recon?;
-    let ctor = crate::render::mutation::any_key_ctor_name(&type_args[0], ctx.program);
-    Some((
-        get_fn.to_string(),
-        set_fn.to_string(),
-        ctor,
-        type_args[1].clone(),
-    ))
+    Some((get_fn, set_fn, type_args[0].clone(), type_args[1].clone()))
 }
 
 fn reconstructable_map_fns(ty: &crate::ir::Type, ctx: &ExprCtx<'_>) -> Option<String> {
