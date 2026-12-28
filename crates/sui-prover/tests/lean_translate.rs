@@ -7958,9 +7958,9 @@ fn aborts_after_a_loop_in_a_branch() {
 }
 
 /// A source `return` in or after such a loop has to skip the code after the
-/// branch. The value function does not (the `return` becomes the loop's value),
-/// and only the `.aborts` companion says so: it is refused or left unmodelled,
-/// never a verdict that leaves out what the loop or the code after it aborts on.
+/// branch, and in the loop's helper it would only end the branch. The function
+/// is left unmodelled, so it has no verdict that leaves out what the loop or the
+/// code after it aborts on.
 #[test]
 fn a_return_in_or_after_a_loop_in_a_branch_has_no_verdict() {
     const LOOP: &str = "let mut i = 0; while (i < xs.length()) { let x = xs[i]; i = i + 1; \
@@ -8018,15 +8018,181 @@ fun leave_spec(till: &mut u64, xs: &vector<u64>, open: bool) {{ leave(till, xs, 
         let generated = run_lean_generate(&temp, name, &source);
         let output = lean_transcript(&generated);
         assert!(
-            if generated.status.success() {
-                output.contains("`leave.aborts` drops an abort inside a helper")
-            } else {
-                output.contains("leave.aborts.while_")
-            },
+            generated.status.success()
+                && output.contains(
+                    "`leave` returns from in or after a loop in a branch -- rendered as unmodelled"
+                ),
             "{name} has a verdict, or failed for another reason:
 {output}"
         );
     }
+}
+
+const RETURN_PAST_A_BRANCH_SOURCE: &str = r#"module loopret::m;
+
+/// (true, 6) is (7, 8), and would be (107, 108).
+public fun two_values(open: bool, n: u64): (u64, u64) {
+    let mut p = n;
+    let mut q = n;
+    if (open) {
+        assert!(n > 0, 2);
+        let mut i = 0;
+        while (i < 3) { i = i + 1; p = p + 1; q = q + 2; };
+        if (n > 5) return (7, 8);
+    };
+    (p + 100, q + 100)
+}
+
+/// (true, 6) is 7, and would be 107.
+public fun one_value(open: bool, n: u64): u64 {
+    let mut p = n;
+    if (open) {
+        assert!(n > 0, 2);
+        let mut i = 0;
+        while (i < 3) { i = i + 1; p = p + 1; };
+        if (n > 5) return 7;
+    };
+    p + 100
+}
+
+/// (true, 6, 0) is 7, and would be 107.
+public fun behind_two_loops(open: bool, n: u64, k: u64): u64 {
+    let mut p = n;
+    if (open) {
+        assert!(n > 0, 2);
+        let mut i = 0;
+        while (i < 3) { i = i + 1; p = p + 1; };
+        if (k > 1) {
+            let mut j = 0;
+            while (j < 3) { j = j + 1; p = p + 1; };
+            assert!(p < 100, 4);
+        };
+        if (n > 5) return 7;
+    };
+    p + 100
+}
+
+/// (true, false, 6) is 7, and would be 106: nothing reads `p` after its branch.
+public fun value_not_read(a: bool, b: bool, n: u64): u64 {
+    let mut p = 0;
+    let mut q = n;
+    if (a) {
+        let mut i = 0;
+        while (i < 3) { if (n > 5) return 7; i = i + 1; p = p + 1; };
+    };
+    if (b) {
+        let mut j = 0;
+        while (j < 3) { j = j + 1; q = q + 1; };
+        assert!(q < 100, 4);
+    };
+    q + 100
+}
+
+/// The branch has no value, so the code after it moves into its arms.
+public fun no_value(open: bool, n: u64): u64 {
+    if (open) {
+        let mut i = 0;
+        while (i < 3) { if (n == i) return 7; i = i + 1; };
+    };
+    n + 100
+}
+
+/// The branch is the result. The compiler copies the value of the inner one
+/// into the outer, as in Sui's `authenticator_state::string_bytes_lt`.
+public fun else_if(a: bool, b: bool, n: u64): u64 {
+    if (a) {
+        1
+    } else if (b) {
+        2
+    } else {
+        let mut i = 0;
+        while (i < 3) { if (n == i) return 7; i = i + 1; };
+        9
+    }
+}
+
+#[spec(prove, target = loopret::m::two_values)]
+fun two_values_spec(open: bool, n: u64): (u64, u64) { two_values(open, n) }
+
+#[spec(prove, target = loopret::m::one_value)]
+fun one_value_spec(open: bool, n: u64): u64 { one_value(open, n) }
+
+#[spec(prove, target = loopret::m::behind_two_loops)]
+fun behind_two_loops_spec(open: bool, n: u64, k: u64): u64 { behind_two_loops(open, n, k) }
+
+#[spec(prove, target = loopret::m::value_not_read)]
+fun value_not_read_spec(a: bool, b: bool, n: u64): u64 { value_not_read(a, b, n) }
+
+#[spec(prove, target = loopret::m::no_value)]
+fun no_value_spec(open: bool, n: u64): u64 { no_value(open, n) }
+
+#[spec(prove, target = loopret::m::else_if)]
+fun else_if_spec(a: bool, b: bool, n: u64): u64 { else_if(a, b, n) }
+"#;
+
+/// What Move returns for the same calls.
+const RETURN_PAST_A_BRANCH_EVAL: &str = r#"import loopret.M
+
+open loopret.M
+
+#guard no_value true 1 = 7
+#guard no_value true 6 = 106
+#guard no_value false 1 = 101
+#guard else_if true false 1 = 1
+#guard else_if false true 1 = 2
+#guard else_if false false 1 = 7
+#guard else_if false false 6 = 9
+"#;
+
+/// The same `return` with a value of the branch's type: the code after the
+/// branch would go on from the returned value, with nothing to show for it.
+#[test]
+fn a_return_in_or_after_a_loop_in_a_branch_has_no_value() {
+    let _cwd = lock_process_cwd();
+    let temp = TempDir::new().expect("tempdir");
+    let (out, generated) =
+        generate_one_module_package(&temp, "loopret", "m", RETURN_PAST_A_BRANCH_SOURCE);
+    generated.unwrap_or_else(|error| panic!("strict render of loopret::m: {error:?}"));
+    let lean = std::fs::read_to_string(out.join("loopret/M.lean")).expect("loopret/M.lean");
+    for (function, unmodelled) in [
+        ("two_values", true),
+        ("one_value", true),
+        ("behind_two_loops", true),
+        ("value_not_read", true),
+        ("no_value", false),
+        ("else_if", false),
+    ] {
+        for name in [function.to_string(), format!("{function}.aborts")] {
+            let start = lean
+                .find(&format!("def {name} "))
+                .unwrap_or_else(|| panic!("`{name}` is rendered:\n{lean}"));
+            let definition = lean[start..].split("\n\n").next().unwrap();
+            assert_eq!(
+                definition.contains("unmodelled"),
+                unmodelled,
+                "{name}:\n{lean}"
+            );
+        }
+        // Its companions and loop helpers included.
+        let own = [format!("def {function} "), format!("def {function}.")];
+        let sorry = lean
+            .split("\n\n")
+            .any(|d| d.contains("sorry") && own.iter().any(|name| d.contains(name)));
+        assert_eq!(sorry, unmodelled, "{function}:\n{lean}");
+    }
+
+    if std::env::var("FOXY_SKIP_LAKE_TEST").is_ok() || which("lake").is_none() {
+        eprintln!("lake unavailable or FOXY_SKIP_LAKE_TEST set; skipping the Lean half");
+        return;
+    }
+    lake_build(&out, "loopret.M");
+    let check = lean_check(&out, "Evaluation.lean", RETURN_PAST_A_BRANCH_EVAL);
+    assert!(
+        check.status.success(),
+        "concrete evaluation of loopret.M failed in {}:\n{}",
+        out.display(),
+        lean_transcript(&check),
+    );
 }
 
 const ADDRESS_LENGTH_SOURCE: &str = r#"module addrlen::m;
