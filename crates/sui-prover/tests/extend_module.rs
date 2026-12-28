@@ -33,6 +33,8 @@ const COUNTER_SPECS: &str = r#"module base::counter_specs {
 }
 "#;
 
+/// The spec is false. The helper never aborts, which takes Boogie to see: a helper with nothing
+/// in it that can abort gets no check, and one that does abort ends the run before the spec.
 const EXTENSION: &str = r#"#[test_only]
 extend module base::counter_specs {
     use prover::prover::ensures;
@@ -46,7 +48,11 @@ extend module base::counter_specs {
 
     #[ext(pure)]
     fun extension_helper(x: u64): u64 {
-        x + 1
+        if (x > 1) {
+            x - 1
+        } else {
+            0
+        }
     }
 }
 "#;
