@@ -57,16 +57,28 @@ extend module base::counter_specs {
 }
 "#;
 
-fn write_package(dir: &Path, manifest: String, source: &str) {
+fn write_package(dir: &Path, manifest: String, sources: &[&str]) {
     fs::create_dir_all(dir.join("sources")).unwrap();
     fs::write(dir.join("Move.toml"), manifest).unwrap();
-    fs::write(dir.join("sources/m.move"), source).unwrap();
+    for (i, source) in sources.iter().enumerate() {
+        fs::write(dir.join(format!("sources/m{i}.move")), source).unwrap();
+    }
 }
 
-/// Runs the prover on a package that holds nothing but `extension`. Returns its verdict with
-/// the diagnostics, and the procedures Boogie is asked to verify, one line each.
 fn run_on_extension(
     dependency: &str,
+    extension: &str,
+    configure: impl FnOnce(&mut Options),
+) -> (Result<String, String>, String) {
+    run_in("root", &[dependency], extension, configure)
+}
+
+/// Runs the prover on a package that holds nothing but `extension`, in the directory
+/// `root_dir` beside the dependency's `base`. Returns its verdict with the diagnostics, and
+/// the procedures Boogie is asked to verify, one line each.
+fn run_in(
+    root_dir: &str,
+    dependency: &[&str],
     extension: &str,
     configure: impl FnOnce(&mut Options),
 ) -> (Result<String, String>, String) {
@@ -83,7 +95,7 @@ fn run_on_extension(
         format!(
             r#"[package]
 name = "Base"
-edition = "2024.beta"
+edition = "2024.alpha"
 
 [dependencies]
 SuiProver = {{ local = "{prover_package}", override = true }}
@@ -94,7 +106,7 @@ base = "0x42"
         ),
         dependency,
     );
-    let root = temp.path().join("root");
+    let root = temp.path().join(root_dir);
     write_package(
         &root,
         format!(
@@ -107,7 +119,7 @@ Base = {{ local = "../base" }}
 SuiProver = {{ local = "{prover_package}", override = true }}
 "#
         ),
-        extension,
+        &[extension],
     );
 
     let mut config = MoveBuildConfig::default();
@@ -175,6 +187,26 @@ fn an_extension_is_verified_with_the_package_that_wrote_it() {
         !verified.contains("counter_keep"),
         "the dependency's own spec is not this package's to verify:\n{verified}"
     );
+}
+
+#[test]
+fn an_extension_is_verified_when_the_dependency_holds_the_same_file() {
+    let dependency = format!("{COUNTER}\n{COUNTER_SPECS}");
+    // The compiler reads files in path order: one directory sorts before `base`, one after.
+    for root_dir in ["app", "root"] {
+        let (result, verified) = run_in(
+            root_dir,
+            &[dependency.as_str(), EXTENSION],
+            EXTENSION,
+            generate_only,
+        );
+        assert_eq!(result.unwrap(), "Verification successful");
+        assert!(
+            verified.contains("counter_specs__extension_spec_Check.bpl"),
+            "not verified from `{root_dir}`:\n{verified}"
+        );
+        assert!(!verified.contains("counter_keep"), "{verified}");
+    }
 }
 
 /// An extension of one of the prover's own spec modules, with specs for `bump`.
