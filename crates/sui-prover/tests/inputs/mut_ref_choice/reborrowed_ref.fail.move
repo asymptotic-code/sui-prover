@@ -1,3 +1,4 @@
+#[allow(unused_mut_ref)]
 module 0x42::foo;
 
 #[mode(spec), ext(spec_only)]
