@@ -670,15 +670,9 @@ pub(in crate::render) fn render_encodable_df_writeback<W: Write>(
             ctx.render_context.dyn_universe(),
             ctx.render_context.dyn_key_structs(),
         );
-    let lost_key =
-        key_may_be_placeholder(&k1, ctx) && !returned_unwritten(&Expr::Var(child.clone()), ctx);
-    if !generic_key
-        && !dyn_key
-        && (lost_key || !crate::render::mutation::is_concrete_key_payload(&k1))
-    {
+    if !generic_key && !dyn_key && !crate::render::mutation::is_concrete_key_payload(&k1) {
         // Matching on `any_key_ctor_name(k1)` here would name a
-        // constructor `Generated/AnyKey.lean` never declares, or one that is
-        // not on the path (`token::rule_config_mut`).
+        // constructor `Generated/AnyKey.lean` never declares.
         return Err(RenderError::UnsupportedConstruct {
             what: "encodable df writeback: df key type has no AnyKey encoding",
         });
@@ -1106,33 +1100,24 @@ fn native_map_key_insert(
     ))
 }
 
-/// Whether some lemma-package function borrows by this struct key and leaves the
-/// `AnyKey.unit` placeholder on the path: a match on the key, concrete or not,
-/// would miss and drop the write.
-fn key_may_be_placeholder(key_type: &crate::ir::Type, ctx: &ExprCtx<'_>) -> bool {
-    let placeholders = ctx.render_context.placeholder_key_structs();
-    matches!(key_type, crate::ir::Type::Struct { struct_id, .. } if placeholders.contains(struct_id))
-}
-
 /// Whether a key in the `AnyKey.ofDyn` encoding can be read back from a path.
+/// Not for a struct some lemma-package function borrows by: it leaves the
+/// `AnyKey.unit` placeholder, `toDyn?` answers `none`, and the write is dropped.
 fn dyn_key_reads_back(key_type: &crate::ir::Type, ctx: &ExprCtx<'_>) -> bool {
+    let placeholders = ctx.render_context.placeholder_key_structs();
     is_dyn_key(key_type, ctx)
-        && matches!(key_type, crate::ir::Type::Struct { .. })
-        && !key_may_be_placeholder(key_type, ctx)
+        && matches!(key_type, crate::ir::Type::Struct { struct_id, .. } if !placeholders.contains(struct_id))
 }
 
 /// How to read a `key_type` key back out of the runtime `AnyKey` `any`: the
 /// term to match on and the constructor that binds the key. `None` for a bare
 /// type parameter, which no constructor names, and for a key that may not be on
-/// the path (`key_may_be_placeholder`).
+/// the path (`dyn_key_reads_back`).
 fn native_map_key_match(
     key_type: &crate::ir::Type,
     any: &str,
     ctx: &ExprCtx<'_>,
 ) -> Option<(String, String)> {
-    if key_may_be_placeholder(key_type, ctx) {
-        return None;
-    }
     let ks = key_slot(ctx);
     let key_arg = || {
         let mut buf = LeanWriter::new(String::new());
