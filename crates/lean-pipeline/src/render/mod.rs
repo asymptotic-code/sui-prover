@@ -3165,6 +3165,11 @@ fn write_proof_dependent_outputs(
 /// their package directory, so a set-aside shard stays out. The glob is
 /// emitted only while `Proofs/` exists: Lake fails on a glob over a missing
 /// directory.
+///
+/// The roots are one string, split when Lake loads the lakefile. Lean's
+/// compiler recurses once per element of an array literal, so a `#[...]` of
+/// about 1530 names stopped the lakefile loading with "maximum recursion depth
+/// has been reached" (perpsplexity clmm_specs, 2026-12-24).
 fn source_proofs_library(
     output_dir: &Path,
     source_dir: &Path,
@@ -3183,24 +3188,25 @@ fn source_proofs_library(
             });
         }
     };
-    let mut library = String::from("@[default_target]\nlean_lib SourceProofs where\n");
+    let mut library = format!(
+        "def sourceProofRoots : Array Lean.Name :=\n  ({}.splitOn \"\\n\").toArray.map \
+         fun m => (m.splitOn \".\").foldl Lean.Name.mkStr Lean.Name.anonymous\n\n",
+        environment::lean_string(&roots.join("\n"))
+    );
+    library.push_str("@[default_target]\nlean_lib SourceProofs where\n");
     library.push_str(&format!(
         "  srcDir := \"{}\"\n",
         lake_path_literal(&path_relative_to(output_dir, source_dir))
     ));
-    let quoted = roots
-        .iter()
-        .map(|root| format!("`{root}"))
-        .collect::<Vec<_>>();
-    library.push_str(&format!("  roots := #[{}]\n", quoted.join(", ")));
-    let mut globs = quoted
-        .iter()
-        .map(|root| format!(".one {root}"))
-        .collect::<Vec<_>>();
-    if helpers {
-        globs.push(".submodules `Proofs".to_string());
-    }
-    library.push_str(&format!("  globs := #[{}]\n\n", globs.join(", ")));
+    library.push_str("  roots := sourceProofRoots\n");
+    let helpers_glob = if helpers {
+        ".push (.submodules `Proofs)"
+    } else {
+        ""
+    };
+    library.push_str(&format!(
+        "  globs := (sourceProofRoots.map .one){helpers_glob}\n\n"
+    ));
     Ok(library)
 }
 
