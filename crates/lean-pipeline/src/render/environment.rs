@@ -250,7 +250,7 @@ fn nonce() -> String {
     format!("LEAN_ENV_{:016x}{:016x}", first.finish(), second.finish())
 }
 
-fn lean_string(value: &str) -> String {
+pub(super) fn lean_string(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len() + 2);
     escaped.push('"');
     for ch in value.chars() {

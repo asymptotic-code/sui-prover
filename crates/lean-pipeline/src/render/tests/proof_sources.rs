@@ -600,22 +600,14 @@ fn a_shard_restored_to_an_earlier_statement_during_the_render_is_set_aside() {
 
     assert_eq!(std::fs::read(&shard).unwrap(), earlier);
     let lakefile = std::fs::read_to_string(staging.join("lakefile.lean")).unwrap();
-    let roots = lakefile
-        .split("lean_lib SourceProofs where")
-        .nth(1)
-        .and_then(|block| {
-            block
-                .lines()
-                .find(|line| line.trim_start().starts_with("roots :="))
-        })
-        .unwrap();
+    let roots = source_proof_roots(&lakefile);
     assert!(
-        !roots.contains("`Playground.Math_Proofs.pow_correct"),
-        "{roots}"
+        !roots.contains(&"Playground.Math_Proofs.pow_correct".to_string()),
+        "{roots:?}"
     );
     assert!(
-        roots.contains("`Playground.Math_Proofs.pow_asserts_correct"),
-        "{roots}"
+        roots.contains(&"Playground.Math_Proofs.pow_asserts_correct".to_string()),
+        "{roots:?}"
     );
     let manifest: toml::Table =
         toml::from_str(&std::fs::read_to_string(staging.join("obligations.toml")).unwrap())
@@ -1439,7 +1431,7 @@ fn a_source_proofs_library_without_a_helpers_directory_still_builds() {
     )
     .unwrap();
     assert!(
-        library.contains("  globs := #[.one `Playground.Math_Proofs.pow_correct]\n"),
+        library.contains("  globs := (sourceProofRoots.map .one)\n"),
         "{library}"
     );
     std::fs::write(
@@ -1458,6 +1450,48 @@ fn a_source_proofs_library_without_a_helpers_directory_still_builds() {
         .current_dir(&output)
         .output()
         .expect("run lake build");
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A `#[...]` literal of about 1530 roots stopped the lakefile loading
+/// ("maximum recursion depth has been reached"); the roots string does not.
+#[test]
+fn a_source_proofs_library_with_thousands_of_roots_still_loads() {
+    let temp = tempfile::tempdir().unwrap();
+    let overlay = temp.path().join("lean");
+    let output = temp.path().join("output");
+    std::fs::create_dir_all(&output).unwrap();
+    write_proof(
+        &overlay.join("Proofs/Helper.lean"),
+        "theorem helper : True := trivial\n",
+    );
+    let roots = (0..5000)
+        .map(|index| format!("Playground.M{index}_Proofs.foo_correct"))
+        .collect::<Vec<_>>();
+    let library = crate::render::source_proofs_library(&output, &overlay, &roots).unwrap();
+    assert_eq!(source_proof_roots(&library), roots);
+    std::fs::write(
+        output.join("lakefile.lean"),
+        format!("import Lake\nopen Lake DSL\npackage helpers where\n\n{library}"),
+    )
+    .unwrap();
+    std::fs::write(
+        output.join("lean-toolchain"),
+        crate::render::GENERATED_LEAN_TOOLCHAIN,
+    )
+    .unwrap();
+
+    let output = std::process::Command::new("lake")
+        .args(["env", "true"])
+        .current_dir(&output)
+        .output()
+        .expect("run lake env");
 
     assert!(
         output.status.success(),
@@ -1528,6 +1562,22 @@ fn a_seeded_shard_is_the_fixture_foxy_recognises() {
         "a seeded shard's text changed: update {} and proof_stubs.py",
         fixture.display()
     );
+}
+
+/// The module names of the `SourceProofs` roots string in a rendered lakefile.
+fn source_proof_roots(lakefile: &str) -> Vec<String> {
+    let line = lakefile
+        .split("def sourceProofRoots")
+        .nth(1)
+        .and_then(|rest| rest.lines().nth(1))
+        .unwrap_or_default();
+    let start = line.find('"').map_or(0, |at| at + 1);
+    let end = line.find("\".splitOn").unwrap_or(start);
+    line[start..end]
+        .split("\\n")
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 /// A render of `program` into `<package>/output` over the proof overlay
