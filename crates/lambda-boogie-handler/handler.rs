@@ -7,6 +7,9 @@ use std::io::{BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
+/// What `boogie -version` and `z3 --version` print, written when the image is built.
+const TOOL_VERSIONS_FILE: &str = "/opt/tool-versions";
+
 #[derive(Serialize, Debug)]
 pub struct ProverResponse {
     pub out: String,
@@ -18,19 +21,31 @@ pub struct ProverResponse {
 pub struct ProverHandler {
     redis_client: Option<redis::Client>,
     cache_lifetime_seconds: u64,
+    tool_versions: String,
 }
 
 impl ProverHandler {
     pub fn new() -> Result<Self> {
+        Self::with_tool_versions(std::fs::read_to_string(TOOL_VERSIONS_FILE).unwrap_or_default())
+    }
+
+    /// With no versions the cache is off: a stored answer could come from other tools.
+    fn with_tool_versions(tool_versions: String) -> Result<Self> {
         let cache_lifetime_seconds = std::env::var("CACHE_LIFETIME_SECONDS")
             .unwrap_or_else(|_| "172800".to_string())
             .parse::<u64>()
             .context("Invalid CACHE_LIFETIME_SECONDS value")?;
 
-        if std::env::var("REDIS_HOST").is_err() {
+        let tools_unknown = tool_versions.trim().is_empty();
+        if tools_unknown {
+            println!("Cache is off: {TOOL_VERSIONS_FILE} is missing or empty");
+        }
+
+        if tools_unknown || std::env::var("REDIS_HOST").is_err() {
             return Ok(Self {
                 redis_client: None,
                 cache_lifetime_seconds,
+                tool_versions,
             });
         }
 
@@ -57,6 +72,7 @@ impl ProverHandler {
         Ok(Self {
             redis_client,
             cache_lifetime_seconds,
+            tool_versions,
         })
     }
 
@@ -67,11 +83,13 @@ impl ProverHandler {
     }
 
     /// The options are sorted because sui-prover sends them in a random order.
-    fn cache_key(file_text: &str, options: &[String]) -> Result<String> {
+    fn cache_key(tool_versions: &str, file_text: &str, options: &[String]) -> Result<String> {
         let mut options = options.to_vec();
         options.sort();
         Ok(Self::generate_hash(&serde_json::to_string(&(
-            file_text, options,
+            tool_versions,
+            file_text,
+            options,
         ))?))
     }
 
@@ -212,7 +230,7 @@ impl ProverHandler {
         file_text: String,
         remote_args: Vec<String>,
     ) -> Result<ProverResponse> {
-        let hash = Self::cache_key(&file_text, &remote_args)?;
+        let hash = Self::cache_key(&self.tool_versions, &file_text, &remote_args)?;
 
         if let Some((out, err, status)) = self.check_cache(&hash).await? {
             return Ok(ProverResponse {
@@ -267,9 +285,11 @@ impl ProverHandler {
 mod tests {
     use super::*;
 
+    const TOOLS: &str = "Boogie program verifier version 3.5.5.0\nZ3 version 4.15.3\n";
+
     fn key(file_text: &str, options: &[&str]) -> String {
         let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
-        ProverHandler::cache_key(file_text, &options).unwrap()
+        ProverHandler::cache_key(TOOLS, file_text, &options).unwrap()
     }
 
     #[test]
@@ -292,6 +312,26 @@ mod tests {
         let one = key("procedure p();", &["-loopUnroll:2"]);
         assert_ne!(one, key("procedure p();", &["-loopUnroll:3"]));
         assert_ne!(one, key("procedure q();", &["-loopUnroll:2"]));
+    }
+
+    #[test]
+    fn another_tool_version_changes_the_key() {
+        for other in [("3.5.5.0", "3.5.6.0"), ("4.15.3", "4.15.4")] {
+            let tools = TOOLS.replace(other.0, other.1);
+            assert_ne!(
+                ProverHandler::cache_key(&tools, "procedure p();", &[]).unwrap(),
+                key("procedure p();", &[])
+            );
+        }
+    }
+
+    #[test]
+    fn without_tool_versions_the_cache_is_off() {
+        std::env::set_var("REDIS_HOST", "localhost");
+        for (tool_versions, cached) in [(TOOLS, true), ("", false), ("\n", false)] {
+            let handler = ProverHandler::with_tool_versions(tool_versions.to_string()).unwrap();
+            assert_eq!(handler.redis_client.is_some(), cached, "{tool_versions:?}");
+        }
     }
 
     #[test]
