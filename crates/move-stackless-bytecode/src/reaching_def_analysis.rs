@@ -21,6 +21,7 @@ use crate::{
     function_data_builder::{FunctionDataBuilder, FunctionDataBuilderOptions},
     function_target::{FunctionData, FunctionTarget},
     function_target_pipeline::{FunctionTargetProcessor, FunctionTargetsHolder},
+    livevar_analysis::LiveVarAnalysisProcessor,
     stackless_bytecode::{AssignKind, BorrowNode, Bytecode, Operation},
     stackless_control_flow_graph::StacklessControlFlowGraph,
 };
@@ -95,6 +96,17 @@ impl ReachingDefProcessor {
     /// only `s` is left to stand for `q`. It could take an old value from `s`. And a write still
     /// waiting in `s` would be lost on a path where `q` is not taken from it. So `q` keeps its
     /// own value there, which lacks what was written through `s`.
+    ///
+    /// Where nothing is written through `x`, `r` has lost nothing and is left alone.
+    ///
+    /// `r = x` copies the value `x` has at the join, and writing `r` back later puts that value
+    /// in place of what was written through another reference taken from `x`, like `p` here:
+    /// ```move
+    /// let mut r = x; r.a = 1; let p = &mut r.a; *p = 2; if (c) r = y; let v = *p; r.b = 2;
+    /// ```
+    /// So if the code takes another reference from `x` or its copies anywhere, nothing is assigned
+    /// again in the whole function, as the write-backs of one reference also depend on what the
+    /// others were assigned. A second borrow of the place `x` names does not count.
     fn lost_at_joins(
         target: &FunctionTarget<'_>,
         defs: &ReachingDefAnnotation,
@@ -105,11 +117,21 @@ impl ReachingDefProcessor {
             target: target.clone(),
             borrowed_locals: Self::borrowed_locals(code),
         };
+        let live = LiveVarAnalysisProcessor::analyze(target, code);
         let mut lost: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         // After propagation, does the assignment at `offset` take its value from `source`?
         let assigns = |offset: &CodeOffset, source: TempIndex| {
             matches!(&code[*offset as usize], Bytecode::Assign(_, _, src, AssignKind::Store)
                 if Self::get_propagated_local(*src, &defs.0[offset]) == source)
+        };
+        // Is anything written, borrowed or passed to a call through `source`?
+        let changed_through = |source: TempIndex| {
+            use Operation::*;
+            defs.0.iter().any(|(offset, state)| {
+                matches!(&code[*offset as usize], Bytecode::Call(
+                    _, _, WriteRef | BorrowField(..) | UnpackVariant(..) | Function(..), srcs, _,
+                ) if srcs.iter().any(|src| Self::get_propagated_local(*src, state) == source))
+            })
         };
         for (pc, before) in &defs.0 {
             let bytecode = &code[*pc as usize];
@@ -119,20 +141,64 @@ impl ReachingDefProcessor {
                 if !matches!(code[succ as usize], Bytecode::Label(..)) {
                     continue;
                 }
-                for local in after.map.keys() {
-                    if target.get_local_type(*local).is_mutable_reference()
-                        && !defs.0[&succ].map.contains_key(local)
+                let joined = &defs.0[&succ].map;
+                for (local, aliases) in &after.map {
+                    // Propagation uses `local` in place of these after the join.
+                    let replaced = |other: &TempIndex| {
+                        joined.get(other).is_some_and(|names| names.contains(local))
+                    };
+                    if !target.get_local_type(*local).is_mutable_reference()
+                        || joined.contains_key(local)
+                        || !live[&succ]
+                            .before
+                            .iter()
+                            .any(|used| used == local || replaced(used))
                     {
-                        let source = Self::get_propagated_local(*local, &after);
-                        let assigned_at = &after.assigned_at[local];
-                        if assigned_at.iter().all(|at| assigns(at, source)) {
-                            lost.entry(*pc).or_default().insert((*local, source));
-                        }
+                        continue;
                     }
+                    let source = Self::get_propagated_local(*local, &after);
+                    let assigned_at = &after.assigned_at[local];
+                    if !assigned_at.iter().all(|at| assigns(at, source)) || !changed_through(source)
+                    {
+                        continue;
+                    }
+                    if Self::taken_from(target, source)
+                        .iter()
+                        .any(|other| other != local && !aliases.contains(other) && !replaced(other))
+                    {
+                        return BTreeMap::new();
+                    }
+                    lost.entry(*pc).or_default().insert((*local, source));
                 }
             }
         }
         lost
+    }
+
+    /// The locals which may hold a reference taken from `source` anywhere in the code: a copy, a
+    /// part or what a call returned for it, also through others. A temporary like the one for
+    /// `r.a` in `r.a = 1` is not stored in a local and does not count, only what is taken from it.
+    fn taken_from(target: &FunctionTarget<'_>, source: TempIndex) -> BTreeSet<TempIndex> {
+        let code = target.get_bytecode();
+        let mut taken = BTreeSet::from([source]);
+        let mut size = 0;
+        while size < taken.len() {
+            size = taken.len();
+            for bytecode in code {
+                if bytecode.srcs().any(|src| taken.contains(&src)) {
+                    taken.extend(
+                        bytecode
+                            .dests()
+                            .filter(|dest| target.get_local_type(*dest).is_mutable_reference()),
+                    );
+                }
+            }
+        }
+        code.iter()
+            .filter(|bytecode| matches!(bytecode, Bytecode::Assign(_, _, _, AssignKind::Store)))
+            .flat_map(|bytecode| bytecode.dests())
+            .filter(|dest| taken.contains(dest))
+            .collect()
     }
 
     /// Assigns the given references in front of the joins.

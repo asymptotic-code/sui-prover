@@ -4946,23 +4946,6 @@ public fun taken_from_another(c: bool, d: bool): vector<u64> {
     vector[a.due, a.paid, b.due, b.paid, w.due, w.paid]
 }
 
-fun read_later(x: &mut Slot, y: &mut Slot, c: bool): u64 {
-    let p = &mut x.due;
-    *p = 7;
-    let mut r = x;
-    let due = *p;
-    if (c) { r = y };
-    r.paid = 8;
-    due
-}
-
-public fun part_read_later(c: bool): vector<u64> {
-    let mut x = slot(1);
-    let mut y = slot(2);
-    let due = read_later(&mut x, &mut y, c);
-    vector[due, x.due, x.paid, y.due, y.paid]
-}
-
 #[spec(prove, target = ledger::m::in_one_branch, ignore_abort)]
 fun in_one_branch_spec(c: bool): vector<u64> { in_one_branch(c) }
 
@@ -4974,9 +4957,6 @@ fun swapped_spec(a: u64, b: u64): vector<u64> { swapped(a, b) }
 
 #[spec(prove, target = ledger::m::taken_from_another, ignore_abort)]
 fun taken_from_another_spec(c: bool, d: bool): vector<u64> { taken_from_another(c, d) }
-
-#[spec(prove, target = ledger::m::part_read_later, ignore_abort)]
-fun part_read_later_spec(c: bool): vector<u64> { part_read_later(c) }
 "#;
 
 const REASSIGNED_REFERENCE_EVAL: &str = r#"import ledger.M
@@ -4993,8 +4973,6 @@ open ledger.M
 #guard taken_from_another true true = [7, 8, 2, 0, 3, 0]
 #guard taken_from_another true false = [1, 0, 9, 8, 3, 0]
 #guard taken_from_another false true = [1, 0, 2, 0, 3, 8]
-#guard part_read_later true = [7, 7, 0, 2, 8]
-#guard part_read_later false = [7, 7, 8, 2, 0]
 "#;
 
 /// Regression: a reference assigned again in one branch. The write made

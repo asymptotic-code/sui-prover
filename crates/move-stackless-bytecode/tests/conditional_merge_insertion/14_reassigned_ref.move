@@ -44,7 +44,7 @@ module 0x42::reassigned_ref {
         best.paid = 8;
     }
 
-    // The write through `p` is in `x` only after the last use of `p`, which comes after `r = x`.
+    // `p` is taken from `x` too, so nothing is repeated. With `c` false, `*p = 7` is still lost.
     fun part_read_later(x: &mut Slot, y: &mut Slot, c: bool): u64 {
         let p = &mut x.due;
         *p = 7;

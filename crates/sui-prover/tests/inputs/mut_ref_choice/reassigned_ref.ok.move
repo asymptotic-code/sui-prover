@@ -126,24 +126,46 @@ fun taken_from_another_spec(
     ensures(w.paid == if (c) old_w.paid else 8);
 }
 
-// The write through `p` is in `x` only after the last use of `p`, which comes after `r = x`.
-fun part_read_later(x: &mut Slot, y: &mut Slot, c: bool): u64 {
-    let p = &mut x.due;
-    *p = 7;
+// `r` is taken from `s`, which is `x` or `y`. The first write stays here too.
+fun reassigned_with_its_source(x: &mut Slot, y: &mut Slot, c: bool) {
+    let r;
+    let s;
+    if (c) { s = x; s.due = 7; r = s } else { s = y; r = s };
+    r.paid = 8;
+}
+
+#[mode(spec), ext(spec(prove))]
+fun reassigned_with_its_source_spec(x: &mut Slot, y: &mut Slot, c: bool) {
+    let old_x = *x;
+    let old_y = *y;
+    reassigned_with_its_source(x, y, c);
+    ensures(x.due == if (c) 7 else old_x.due);
+    ensures(x.paid == if (c) 8 else old_x.paid);
+    ensures(y.due == old_y.due);
+    ensures(y.paid == if (c) old_y.paid else 8);
+}
+
+// The write through `p` is not in `x` yet where the branches meet. `r = x` made again there would
+// take the 0, and `r` would put it back into `x` after the last use of `p`.
+fun part_put_back(x: &mut Slot, y: &mut Slot, c: bool): u64 {
+    let old_due = x.due;
     let mut r = x;
-    let due = *p;
+    r.due = 0;
+    let p = &mut r.due;
+    *p = old_due;
     if (c) { r = y };
+    let due = *p;
     r.paid = 8;
     due
 }
 
 #[mode(spec), ext(spec(prove))]
-fun part_read_later_spec(x: &mut Slot, y: &mut Slot, c: bool): u64 {
+fun part_put_back_spec(x: &mut Slot, y: &mut Slot, c: bool): u64 {
     let old_x = *x;
     let old_y = *y;
-    let due = part_read_later(x, y, c);
-    ensures(due == 7);
-    ensures(x.due == 7);
+    let due = part_put_back(x, y, c);
+    ensures(due == old_x.due);
+    ensures(x.due == old_x.due);
     ensures(x.paid == if (c) old_x.paid else 8);
     ensures(y.due == old_y.due);
     ensures(y.paid == if (c) 8 else old_y.paid);

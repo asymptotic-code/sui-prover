@@ -617,32 +617,35 @@ fun reassigned_ref::assigned_again_later($t0|x: &mut reassigned_ref::Slot, $t1|y
   6: destroy($t0)
   7: $t7 := $t1
   8: label L2
-  9: if ($t5) goto 10 else goto 17
- 10: label L4
- 11: destroy($t3)
- 12: $t8 := 7
- 13: $t9 := borrow_field<reassigned_ref::Slot>.due($t7)
- 14: write_ref($t9, $t8)
- 15: $t6 := $t7
- 16: goto 20
- 17: label L3
- 18: destroy($t7)
- 19: $t6 := $t3
- 20: label L5
- 21: $t10 := 8
- 22: $t11 := borrow_field<reassigned_ref::Slot>.paid($t6)
- 23: write_ref($t11, $t10)
- 24: $t12 := 3
- 25: $t13 := borrow_field<reassigned_ref::Slot>.paid($t2)
- 26: write_ref($t13, $t12)
- 27: $t14 := 1
- 28: $t15 := borrow_field<reassigned_ref::Slot>.due($t2)
- 29: write_ref($t15, $t14)
- 30: trace_local[x]($t0)
- 31: trace_local[y]($t1)
- 32: trace_local[z]($t2)
- 33: trace_local[w]($t3)
- 34: return ()
+  9: $t6 := $t3
+ 10: if ($t5) goto 11 else goto 21
+ 11: label L6
+ 12: destroy($t6)
+ 13: goto 14
+ 14: label L4
+ 15: destroy($t3)
+ 16: $t8 := 7
+ 17: $t9 := borrow_field<reassigned_ref::Slot>.due($t7)
+ 18: write_ref($t9, $t8)
+ 19: $t6 := $t7
+ 20: goto 23
+ 21: label L3
+ 22: destroy($t7)
+ 23: label L5
+ 24: $t10 := 8
+ 25: $t11 := borrow_field<reassigned_ref::Slot>.paid($t6)
+ 26: write_ref($t11, $t10)
+ 27: $t12 := 3
+ 28: $t13 := borrow_field<reassigned_ref::Slot>.paid($t2)
+ 29: write_ref($t13, $t12)
+ 30: $t14 := 1
+ 31: $t15 := borrow_field<reassigned_ref::Slot>.due($t2)
+ 32: write_ref($t15, $t14)
+ 33: trace_local[x]($t0)
+ 34: trace_local[y]($t1)
+ 35: trace_local[z]($t2)
+ 36: trace_local[w]($t3)
+ 37: return ()
 }
 
 
@@ -729,51 +732,54 @@ fun reassigned_ref::not_taken_from_another($t0|x: &mut reassigned_ref::Slot, $t1
      var $t11: &mut u64
      var $t12: u64
      var $t13: &mut u64
-  0: if ($t5) goto 1 else goto 18
-  1: label L1
-  2: destroy($t2)
-  3: destroy($t0)
-  4: if ($t6) goto 5 else goto 10
-  5: label L3
-  6: destroy($t3)
-  7: $t8 := $t1
-  8: $t7 := $t1
-  9: goto 14
- 10: label L2
- 11: destroy($t1)
- 12: $t8 := $t3
- 13: $t7 := $t3
- 14: label L4
- 15: $t9 := 1
- 16: write_ref($t4, $t9)
- 17: goto 34
- 18: label L0
- 19: destroy($t1)
- 20: destroy($t4)
- 21: if ($t6) goto 22 else goto 26
- 22: label L7
- 23: destroy($t3)
- 24: $t7 := $t2
- 25: goto 29
- 26: label L6
- 27: destroy($t2)
- 28: $t7 := $t3
- 29: label L8
- 30: $t10 := 7
- 31: $t11 := borrow_field<reassigned_ref::Slot>.due($t7)
- 32: write_ref($t11, $t10)
- 33: $t8 := $t0
- 34: label L5
- 35: destroy($t7)
- 36: $t12 := 8
- 37: $t13 := borrow_field<reassigned_ref::Slot>.paid($t8)
- 38: write_ref($t13, $t12)
- 39: trace_local[x]($t0)
- 40: trace_local[y]($t1)
- 41: trace_local[z]($t2)
- 42: trace_local[w]($t3)
- 43: trace_local[n]($t4)
- 44: return ()
+  0: $t8 := $t0
+  1: if ($t5) goto 2 else goto 22
+  2: label L9
+  3: destroy($t8)
+  4: goto 5
+  5: label L1
+  6: destroy($t2)
+  7: destroy($t0)
+  8: if ($t6) goto 9 else goto 14
+  9: label L3
+ 10: destroy($t3)
+ 11: $t7 := $t1
+ 12: $t8 := $t1
+ 13: goto 18
+ 14: label L2
+ 15: destroy($t1)
+ 16: $t7 := $t3
+ 17: $t8 := $t3
+ 18: label L4
+ 19: $t9 := 1
+ 20: write_ref($t4, $t9)
+ 21: goto 37
+ 22: label L0
+ 23: destroy($t1)
+ 24: destroy($t4)
+ 25: if ($t6) goto 26 else goto 30
+ 26: label L7
+ 27: destroy($t3)
+ 28: $t7 := $t2
+ 29: goto 33
+ 30: label L6
+ 31: destroy($t2)
+ 32: $t7 := $t3
+ 33: label L8
+ 34: $t10 := 7
+ 35: $t11 := borrow_field<reassigned_ref::Slot>.due($t7)
+ 36: write_ref($t11, $t10)
+ 37: label L5
+ 38: destroy($t7)
+ 39: $t12 := 8
+ 40: $t13 := borrow_field<reassigned_ref::Slot>.paid($t8)
+ 41: write_ref($t13, $t12)
+ 42: trace_local[x]($t0)
+ 43: trace_local[y]($t1)
+ 44: trace_local[z]($t2)
+ 45: trace_local[w]($t3)
+ 46: trace_local[n]($t4)
+ 47: return ()
 }
 
 
@@ -790,22 +796,25 @@ fun reassigned_ref::part_read_later($t0|x: &mut reassigned_ref::Slot, $t1|y: &mu
   0: $t6 := borrow_field<reassigned_ref::Slot>.due($t0)
   1: $t7 := 7
   2: write_ref($t6, $t7)
-  3: $t8 := read_ref($t6)
-  4: if ($t2) goto 5 else goto 9
-  5: label L1
-  6: destroy($t0)
-  7: $t5 := $t1
-  8: goto 12
-  9: label L0
- 10: destroy($t1)
- 11: $t5 := $t0
- 12: label L2
- 13: $t9 := 8
- 14: $t10 := borrow_field<reassigned_ref::Slot>.paid($t5)
- 15: write_ref($t10, $t9)
- 16: trace_local[x]($t0)
- 17: trace_local[y]($t1)
- 18: return $t8
+  3: $t5 := $t0
+  4: $t8 := read_ref($t6)
+  5: if ($t2) goto 6 else goto 13
+  6: label L3
+  7: destroy($t5)
+  8: goto 9
+  9: label L1
+ 10: destroy($t0)
+ 11: $t5 := $t1
+ 12: goto 15
+ 13: label L0
+ 14: destroy($t1)
+ 15: label L2
+ 16: $t9 := 8
+ 17: $t10 := borrow_field<reassigned_ref::Slot>.paid($t5)
+ 18: write_ref($t10, $t9)
+ 19: trace_local[x]($t0)
+ 20: trace_local[y]($t1)
+ 21: return $t8
 }
 
 
@@ -850,51 +859,57 @@ fun reassigned_ref::source_not_taken_back($t0|x: &mut reassigned_ref::Slot, $t1|
      var $t16: &mut u64
      var $t17: u64
      var $t18: u64
-  0: if ($t7) goto 1 else goto 5
-  1: label L1
-  2: destroy($t0)
-  3: $t9 := $t1
-  4: goto 8
-  5: label L0
-  6: destroy($t1)
-  7: $t9 := $t0
-  8: label L2
-  9: if ($t5) goto 10 else goto 32
- 10: label L4
- 11: destroy($t2)
- 12: if ($t6) goto 13 else goto 22
- 13: label L6
- 14: $t11 := 7
- 15: $t12 := borrow_field<reassigned_ref::Slot>.due($t9)
- 16: write_ref($t12, $t11)
- 17: $t8 := $t9
- 18: $t13 := 5
- 19: $t14 := borrow_field<reassigned_ref::Slot>.paid($t3)
- 20: write_ref($t14, $t13)
- 21: goto 28
- 22: label L5
- 23: destroy($t9)
- 24: $t15 := 6
- 25: $t16 := borrow_field<reassigned_ref::Slot>.paid($t3)
- 26: write_ref($t16, $t15)
- 27: $t8 := $t3
- 28: label L7
- 29: $t17 := 1
- 30: write_ref($t4, $t17)
- 31: goto 37
- 32: label L3
- 33: destroy($t3)
- 34: destroy($t9)
- 35: destroy($t4)
- 36: $t8 := $t2
- 37: label L8
- 38: $t18 := get_field<reassigned_ref::Slot>.due($t8)
- 39: trace_local[x]($t0)
- 40: trace_local[y]($t1)
- 41: trace_local[z]($t2)
- 42: trace_local[w]($t3)
- 43: trace_local[n]($t4)
- 44: return $t18
+  0: $t9 := $t0
+  1: if ($t7) goto 2 else goto 9
+  2: label L9
+  3: destroy($t9)
+  4: goto 5
+  5: label L1
+  6: destroy($t0)
+  7: $t9 := $t1
+  8: goto 11
+  9: label L0
+ 10: destroy($t1)
+ 11: label L2
+ 12: $t8 := $t2
+ 13: if ($t5) goto 14 else goto 39
+ 14: label L10
+ 15: destroy($t8)
+ 16: goto 17
+ 17: label L4
+ 18: destroy($t2)
+ 19: if ($t6) goto 20 else goto 29
+ 20: label L6
+ 21: $t11 := 7
+ 22: $t12 := borrow_field<reassigned_ref::Slot>.due($t9)
+ 23: write_ref($t12, $t11)
+ 24: $t8 := $t9
+ 25: $t13 := 5
+ 26: $t14 := borrow_field<reassigned_ref::Slot>.paid($t3)
+ 27: write_ref($t14, $t13)
+ 28: goto 35
+ 29: label L5
+ 30: destroy($t9)
+ 31: $t15 := 6
+ 32: $t16 := borrow_field<reassigned_ref::Slot>.paid($t3)
+ 33: write_ref($t16, $t15)
+ 34: $t8 := $t3
+ 35: label L7
+ 36: $t17 := 1
+ 37: write_ref($t4, $t17)
+ 38: goto 43
+ 39: label L3
+ 40: destroy($t3)
+ 41: destroy($t9)
+ 42: destroy($t4)
+ 43: label L8
+ 44: $t18 := get_field<reassigned_ref::Slot>.due($t8)
+ 45: trace_local[x]($t0)
+ 46: trace_local[y]($t1)
+ 47: trace_local[z]($t2)
+ 48: trace_local[w]($t3)
+ 49: trace_local[n]($t4)
+ 50: return $t18
 }
 
 
@@ -909,41 +924,44 @@ fun reassigned_ref::taken_from_another($t0|a: &mut reassigned_ref::Slot, $t1|b: 
      var $t12: u64
      var $t13: u64
      var $t14: &mut u64
-  0: if ($t4) goto 1 else goto 21
-  1: label L1
-  2: destroy($t2)
-  3: if ($t5) goto 4 else goto 11
-  4: label L3
-  5: destroy($t1)
-  6: $t8 := 7
-  7: $t9 := borrow_field<reassigned_ref::Slot>.due($t0)
-  8: write_ref($t9, $t8)
-  9: $t6 := $t0
- 10: goto 17
- 11: label L2
- 12: destroy($t0)
- 13: $t10 := 9
- 14: $t11 := borrow_field<reassigned_ref::Slot>.due($t1)
- 15: write_ref($t11, $t10)
- 16: $t6 := $t1
- 17: label L4
- 18: $t12 := 1
- 19: write_ref($t3, $t12)
- 20: goto 26
- 21: label L0
- 22: destroy($t3)
- 23: destroy($t1)
- 24: destroy($t0)
- 25: $t6 := $t2
- 26: label L5
- 27: $t13 := 8
- 28: $t14 := borrow_field<reassigned_ref::Slot>.paid($t6)
- 29: write_ref($t14, $t13)
- 30: trace_local[a]($t0)
- 31: trace_local[b]($t1)
- 32: trace_local[w]($t2)
- 33: trace_local[n]($t3)
- 34: return ()
+  0: $t6 := $t2
+  1: if ($t4) goto 2 else goto 25
+  2: label L6
+  3: destroy($t6)
+  4: goto 5
+  5: label L1
+  6: destroy($t2)
+  7: if ($t5) goto 8 else goto 15
+  8: label L3
+  9: destroy($t1)
+ 10: $t8 := 7
+ 11: $t9 := borrow_field<reassigned_ref::Slot>.due($t0)
+ 12: write_ref($t9, $t8)
+ 13: $t6 := $t0
+ 14: goto 21
+ 15: label L2
+ 16: destroy($t0)
+ 17: $t10 := 9
+ 18: $t11 := borrow_field<reassigned_ref::Slot>.due($t1)
+ 19: write_ref($t11, $t10)
+ 20: $t6 := $t1
+ 21: label L4
+ 22: $t12 := 1
+ 23: write_ref($t3, $t12)
+ 24: goto 29
+ 25: label L0
+ 26: destroy($t3)
+ 27: destroy($t1)
+ 28: destroy($t0)
+ 29: label L5
+ 30: $t13 := 8
+ 31: $t14 := borrow_field<reassigned_ref::Slot>.paid($t6)
+ 32: write_ref($t14, $t13)
+ 33: trace_local[a]($t0)
+ 34: trace_local[b]($t1)
+ 35: trace_local[w]($t2)
+ 36: trace_local[n]($t3)
+ 37: return ()
 }
 
 

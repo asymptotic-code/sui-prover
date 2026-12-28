@@ -382,30 +382,35 @@ fun TestBorrow::test10($t0|b: bool): TestBorrow::R {
      var $t5: u64
      var $t6: &mut TestBorrow::R
      var $t7: &mut u64
-     var $t8: &mut u64
-     var $t9: u64
-     var $t10: TestBorrow::R
+     var $t8: u64
+     var $t9: TestBorrow::R
   0: $t4 := 3
   1: $t5 := 4
   2: $t1 := pack TestBorrow::R($t4, $t5)
   3: $t6 := borrow_local($t1)
   4: $t7 := borrow_field<TestBorrow::R>.x($t6)
-  5: if ($t0) goto 6 else goto 11
-  6: label L1
+  5: $t2 := $t7
+  6: if ($t0) goto 7 else goto 10
+  7: label L3
+     # [(Reference(2), [[WriteBackAction { src: 2, dst: Reference(7), edge: Direct }]])]
+  8: destroy($t2)
+  9: goto 13
+ 10: label L4
+ 11: destroy($t7)
+ 12: goto 17
+ 13: label L1
      # [(Reference(7), [[WriteBackAction { src: 7, dst: Reference(6), edge: Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 0) }]])]
-  7: destroy($t7)
-  8: $t8 := TestBorrow::test9($t0, $t6)
-  9: $t2 := $t8
- 10: goto 14
- 11: label L0
- 12: destroy($t6)
- 13: $t2 := $t7
- 14: label L2
- 15: $t9 := 0
-     # [(Reference(2), [[WriteBackAction { src: 2, dst: Reference(7), edge: Direct }, WriteBackAction { src: 7, dst: Reference(6), edge: Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 0) }, WriteBackAction { src: 6, dst: LocalRoot(1), edge: Direct }], [WriteBackAction { src: 2, dst: Reference(8), edge: Direct }, WriteBackAction { src: 8, dst: Reference(6), edge: Hyper([Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 0), Direct]) }, WriteBackAction { src: 6, dst: LocalRoot(1), edge: Direct }], [WriteBackAction { src: 2, dst: Reference(8), edge: Direct }, WriteBackAction { src: 8, dst: Reference(6), edge: Hyper([Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 1), Direct]) }, WriteBackAction { src: 6, dst: LocalRoot(1), edge: Direct }]])]
- 16: write_ref($t2, $t9)
- 17: $t10 := move($t1)
- 18: return $t10
+ 14: destroy($t7)
+ 15: $t2 := TestBorrow::test9($t0, $t6)
+ 16: goto 19
+ 17: label L0
+ 18: destroy($t6)
+ 19: label L2
+ 20: $t8 := 0
+     # [(Reference(2), [[WriteBackAction { src: 2, dst: Reference(6), edge: Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 1) }, WriteBackAction { src: 6, dst: LocalRoot(1), edge: Direct }], [WriteBackAction { src: 2, dst: Reference(6), edge: Hyper([Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 0), Direct]) }, WriteBackAction { src: 6, dst: LocalRoot(1), edge: Direct }], [WriteBackAction { src: 2, dst: Reference(7), edge: Direct }, WriteBackAction { src: 7, dst: Reference(6), edge: Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 0) }, WriteBackAction { src: 6, dst: LocalRoot(1), edge: Direct }]])]
+ 21: write_ref($t2, $t8)
+ 22: $t9 := move($t1)
+ 23: return $t9
 }
 
 
@@ -600,25 +605,30 @@ fun TestBorrow::test8($t0|b: bool, $t1|n: u64, $t2|r_ref: &mut TestBorrow::R) {
 fun TestBorrow::test9($t0|b: bool, $t1|r_ref: &mut TestBorrow::R): &mut u64 {
      var $t2|r_field#1#0: &mut u64
      var $t3: &mut u64
-     var $t4: &mut u64
-     var $t5: u64
+     var $t4: u64
   0: $t3 := borrow_field<TestBorrow::R>.x($t1)
-  1: if ($t0) goto 2 else goto 7
-  2: label L1
+  1: $t2 := $t3
+  2: if ($t0) goto 3 else goto 6
+  3: label L3
+     # [(Reference(2), [[WriteBackAction { src: 2, dst: Reference(3), edge: Direct }]])]
+  4: destroy($t2)
+  5: goto 9
+  6: label L4
+  7: destroy($t3)
+  8: goto 13
+  9: label L1
      # [(Reference(3), [[WriteBackAction { src: 3, dst: Reference(1), edge: Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 0) }]])]
-  3: destroy($t3)
-  4: $t4 := borrow_field<TestBorrow::R>.y($t1)
-  5: $t2 := $t4
-  6: goto 10
-  7: label L0
-  8: destroy($t1)
-  9: $t2 := $t3
- 10: label L2
- 11: $t5 := 0
- 12: write_ref($t2, $t5)
- 13: trace_local[r_ref]($t1)
-     # [(Reference(2), [[WriteBackAction { src: 2, dst: Reference(3), edge: Direct }, WriteBackAction { src: 3, dst: Reference(1), edge: Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 0) }], [WriteBackAction { src: 2, dst: Reference(4), edge: Direct }, WriteBackAction { src: 4, dst: Reference(1), edge: Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 1) }]])]
- 14: return $t2
+ 10: destroy($t3)
+ 11: $t2 := borrow_field<TestBorrow::R>.y($t1)
+ 12: goto 15
+ 13: label L0
+ 14: destroy($t1)
+ 15: label L2
+ 16: $t4 := 0
+ 17: write_ref($t2, $t4)
+ 18: trace_local[r_ref]($t1)
+     # [(Reference(2), [[WriteBackAction { src: 2, dst: Reference(1), edge: Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 1) }], [WriteBackAction { src: 2, dst: Reference(3), edge: Direct }, WriteBackAction { src: 3, dst: Reference(1), edge: Field(QualifiedInstId { module_id: ModuleId(0), inst: [], id: DatatypeId(Symbol(3)) }, 0) }]])]
+ 19: return $t2
 }
 
 
@@ -642,5 +652,5 @@ borrowed_by: Reference($t0) -> {(.x (u64), Return(0))}
 borrows_from: Return(0) -> {(.x (u64), Reference($t0))}
 
 fun TestBorrow::test9[baseline]
-borrowed_by: Reference($t1) -> {(.x (u64)/@, Return(0)), (.y (u64)/@, Return(0))}
-borrows_from: Return(0) -> {(.x (u64)/@, Reference($t1)), (.y (u64)/@, Reference($t1))}
+borrowed_by: Reference($t1) -> {(.y (u64), Return(0)), (.x (u64)/@, Return(0))}
+borrows_from: Return(0) -> {(.y (u64), Reference($t1)), (.x (u64)/@, Reference($t1))}
