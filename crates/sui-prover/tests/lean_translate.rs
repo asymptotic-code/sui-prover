@@ -4534,11 +4534,48 @@ public fun entry_mut<T>(self: &mut Store<T>): &mut u64 {
 public fun due_mut<T>(self: &mut Store<T>): &mut u64 {
     &mut self.slots[Key<T> {}].due
 }
+
+public fun new_key<T>(): Key<T> { Key {} }
+
+public fun row_mut<T>(t: &mut Table<Key<T>, vector<u64>>, key: Key<T>): &mut vector<u64> {
+    &mut t[key]
+}
 "#;
 
 const LEMMA_PACKAGE_MAP_KEY_CALLER: &str = r#"module playground::uses_store;
 
-use pyth::store::Store;
+use pyth::store::{Key, Store, new_key, row_mut};
+use sui::table::Table;
+use sui::token::{Self, TokenPolicy, TokenPolicyCap};
+
+public struct Rule has drop {}
+
+public fun bump_u64(s: &mut Store<u64>) {
+    let e = s.entry_mut();
+    *e = *e + 1;
+}
+
+public fun bump_part_u64(s: &mut Store<u64>) {
+    let due = s.due_mut();
+    *due = *due + 1;
+}
+
+public fun lent_or_in_place(t: &mut Table<Key<u64>, vector<u64>>, c: bool) {
+    let row = row_mut(t, new_key());
+    if (c) { *row = vector[7] } else { t.borrow_mut(new_key()).push_back(8) }
+}
+
+public fun in_place(t: &mut Table<Key<u64>, vector<u64>>) {
+    t.borrow_mut(new_key()).push_back(8)
+}
+
+public fun write_config<T>(p: &mut TokenPolicy<T>, cap: &TokenPolicyCap<T>) {
+    *token::rule_config_mut<T, Rule, u64>(Rule {}, p, cap) = 7;
+}
+
+public fun read_config<T>(p: &mut TokenPolicy<T>, cap: &TokenPolicyCap<T>): u64 {
+    *token::rule_config_mut<T, Rule, u64>(Rule {}, p, cap)
+}
 
 public fun bump<T>(s: &mut Store<T>) {
     let e = s.entry_mut();
@@ -4548,6 +4585,30 @@ public fun bump<T>(s: &mut Store<T>) {
 public fun bump_part<T>(s: &mut Store<T>) {
     let due = s.due_mut();
     *due = *due + 1;
+}
+
+#[spec(prove, target = playground::uses_store::bump_u64, ignore_abort)]
+public fun bump_u64_spec(s: &mut Store<u64>) { bump_u64(s) }
+
+#[spec(prove, target = playground::uses_store::bump_part_u64, ignore_abort)]
+public fun bump_part_u64_spec(s: &mut Store<u64>) { bump_part_u64(s) }
+
+#[spec(prove, target = playground::uses_store::lent_or_in_place, ignore_abort)]
+public fun lent_or_in_place_spec(t: &mut Table<Key<u64>, vector<u64>>, c: bool) {
+    lent_or_in_place(t, c)
+}
+
+#[spec(prove, target = playground::uses_store::in_place, ignore_abort)]
+public fun in_place_spec(t: &mut Table<Key<u64>, vector<u64>>) { in_place(t) }
+
+#[spec(prove, target = playground::uses_store::write_config, ignore_abort)]
+public fun write_config_spec<T>(p: &mut TokenPolicy<T>, cap: &TokenPolicyCap<T>) {
+    write_config(p, cap)
+}
+
+#[spec(prove, target = playground::uses_store::read_config, ignore_abort)]
+public fun read_config_spec<T>(p: &mut TokenPolicy<T>, cap: &TokenPolicyCap<T>): u64 {
+    read_config(p, cap)
 }
 
 #[spec(prove, target = playground::uses_store::bump, ignore_abort)]
@@ -4565,7 +4626,10 @@ public fun bump_part_spec<T>(s: &mut Store<T>) {
 /// must not be taken for a `&mut` a lemma-package helper returned: the key on
 /// that path is the `AnyKey.unit` placeholder, `toDyn?` answers `none`, and the
 /// write would be dropped without a trace (a spec saying the table is unchanged
-/// would prove). The caller keeps its render error instead.
+/// would prove). The caller keeps its render error instead, and so does one
+/// that knows the key's type: its own constructor is not on that path either.
+/// `sui::token` leaves the same placeholder. A borrow in place knows its key,
+/// and a read loses nothing: both are rendered.
 #[test]
 fn generic_struct_map_key_from_lemma_package_stays_unrendered() {
     let _cwd = lock_process_cwd();
@@ -4643,17 +4707,37 @@ fn generic_struct_map_key_from_lemma_package_stays_unrendered() {
     );
     let module = std::fs::read_to_string(out.join("playground/Uses_store.lean"))
         .expect("read rendered playground/Uses_store.lean");
-    for (name, reason) in [
-        ("bump", "MapKey writeback into a non-native-map parent"),
-        ("bump_part", "cannot be traced back to it"),
-    ] {
-        let body = module
+    let body_of = |name: &str| {
+        module
             .split_once(&format!("\ndef {name} "))
             .unwrap_or_else(|| panic!("{name} body"))
             .1
             .split_once("\n\n")
             .unwrap_or_else(|| panic!("end of {name}"))
-            .0;
+            .0
+    };
+    let in_place = body_of("in_place");
+    assert!(
+        in_place.contains("Table.set") && !in_place.contains("sorry"),
+        "the key is known where the borrow is:\n{in_place}"
+    );
+    let read = body_of("read_config");
+    assert!(
+        !read.contains("sorry"),
+        "a read is not a lost write:\n{read}"
+    );
+    for (name, reason) in [
+        ("bump", "MapKey writeback into a non-native-map parent"),
+        ("bump_part", "cannot be traced back to it"),
+        ("bump_u64", "MapKey writeback into a non-native-map parent"),
+        ("bump_part_u64", "cannot be traced back to it"),
+        (
+            "lent_or_in_place",
+            "MapKey writeback into a non-native-map parent",
+        ),
+        ("write_config", "df key type has no AnyKey encoding"),
+    ] {
+        let body = body_of(name);
         assert!(
             body.contains(reason) && !body.contains("toDyn?"),
             "a key the helper never wrapped with ofDyn must not be recovered with toDyn?:\n{body}"
