@@ -134,6 +134,17 @@ pub struct LeanConfig {
     )]
     pub clean_room_generation: bool,
 
+    /// With `--generate-only`: publish the project the generation cache keeps
+    /// for these inputs, or fail before the Move model is built. For a caller
+    /// that sets memory aside for a generation and wants to know first
+    /// whether one is needed.
+    #[clap(
+        name = "generation-cache-only",
+        long = "generation-cache-only",
+        global = true
+    )]
+    pub generation_cache_only: bool,
+
     /// Dump the post-pipeline IR
     /// (`lean_pipeline::ir::Program`) in a human-readable pseudocode
     /// format. If the path is an existing directory or ends in `/`,
@@ -299,6 +310,10 @@ pub async fn execute(
         &general_config.generation_mode,
     )?;
     anyhow::ensure!(
+        !general_config.generation_cache_only || general_config.generate_only,
+        "--generation-cache-only requires --generate-only"
+    );
+    anyhow::ensure!(
         test_config.results_toml.is_none() || build_config.test,
         "--test-results-toml requires --test"
     );
@@ -393,6 +408,10 @@ pub async fn execute(
         Some(crate::lean::generation_cache::Restored::Miss(session)) => Some(*session),
         Some(crate::lean::generation_cache::Restored::Unusable) | None => None,
     };
+    anyhow::ensure!(
+        !general_config.generation_cache_only,
+        "--generation-cache-only: no kept project was published, and none is generated"
+    );
     let model = build_resolved_model(resolved)?;
     if model.has_errors() {
         use codespan_reporting::diagnostic::Severity;
