@@ -123,9 +123,10 @@ pub struct LeanConfig {
     #[clap(name = "audit-clean-room", long = "audit-clean-room", global = true)]
     pub audit_clean_room: bool,
 
-    /// Generate under the clean-room rules without auditing: the overlay is
-    /// scanned first and no persistent query cache is read. For a step that
-    /// prepares the tree a clean-room audit then judges.
+    /// Generate under the clean-room rules without auditing: the overlay's
+    /// native models, all that generation elaborates of it, are scanned first
+    /// and no persistent query cache is read. For a step that prepares the tree
+    /// a clean-room audit then judges.
     #[clap(
         name = "clean-room-generation",
         long = "clean-room-generation",
@@ -319,13 +320,21 @@ pub async fn execute(
 
     // Generation elaborates the overlay's native models, so a file the scan
     // refuses must never get that far: the audit's own scan comes too late.
+    // It elaborates nothing else there, and an audit scans what it builds, so
+    // only an audit of the whole package needs every file clean by now.
     if general_config.audit_proofs || general_config.clean_room_generation {
         let package_dir = match path {
             Some(path) => std::fs::canonicalize(path)
                 .with_context(|| format!("resolving package directory {}", path.display()))?,
             None => std::env::current_dir()?,
         };
-        crate::lean::audit::scan_proof_overlay(&package_dir.join("lean"))?;
+        let whole_audit = general_config.audit_proofs && filter.functions.is_none();
+        crate::lean::audit::scan_proof_overlay(
+            &package_dir.join("lean"),
+            (!whole_audit)
+                .then(std::collections::BTreeSet::new)
+                .as_ref(),
+        )?;
     }
 
     if general_config.audit_existing {
@@ -2268,6 +2277,41 @@ mod tests {
         let mut filter = named();
         assert_eq!(take_audit_selection(false, &mut filter), None);
         assert_eq!(filter.functions, named().functions);
+    }
+
+    /// The scan before generation reads what generation elaborates, the native
+    /// models, and every proof only for an audit of every proof.
+    #[tokio::test]
+    async fn a_selected_audit_gets_past_a_proof_file_only_the_whole_audit_reads() {
+        let refusal = |file: &'static str, functions: Option<Vec<String>>| async move {
+            let temp = tempdir().unwrap();
+            let file = temp.path().join("lean").join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "#eval 1\n").unwrap();
+            let error = execute(
+                Some(temp.path()),
+                LeanConfig {
+                    audit_proofs: true,
+                    audit_existing: true,
+                    ..LeanConfig::default()
+                },
+                BuildConfig::default(),
+                TargetFilterOptions {
+                    modules: None,
+                    functions,
+                },
+                TestConfig::default(),
+                Some(&temp.path().join("output")),
+            )
+            .await
+            .unwrap_err();
+            error.to_string().contains("refusing to audit")
+        };
+        let selected = || Some(vec!["math::foo_spec".to_string()]);
+        let proof = "Pkg/Math_Proofs/baz_correct.lean";
+        assert!(refusal(proof, None).await);
+        assert!(!refusal(proof, selected()).await);
+        assert!(refusal("natives/Pkg/MathNatives.lean", selected()).await);
     }
 
     #[test]

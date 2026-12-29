@@ -868,8 +868,10 @@ field, which still generates with `--generation-mode module` and looks for an
   also catches TRANSITIVE sorries through helper lemmas and axioms smuggled outside
   the trusted base (lemma-lib roots + manifest `_holds` set + Lean core five).
 - **What a clean-room audit does and does not protect.** It reads no persistent
-  query cache and scans the overlay before generation, because generation
-  elaborates native models. A theorem is `suspicious` if a module it imports fails
+  query cache and scans the overlay's native models before generation, because
+  generation elaborates them. An audit scans the overlay files it can build
+  before it builds any: all of them, or under `--functions` the selected proofs'
+  import closure, so another spec's unfinished proof does not refuse it. A theorem is `suspicious` if a module it imports fails
   kernel replay, or if an overlay constant it uses compiles from anything but its
   definition. The source scan is a closed list of options plus a denylist of what
   runs code or chooses compiled code, and only `Lean.Order` of Lean's namespace.
