@@ -333,7 +333,7 @@ async fn run_prover_abort_check<W: WriteColor>(
         "exiting with condition generation errors",
     )?;
     let start_time = Instant::now();
-    verify_boogie(
+    let is_error = verify_boogie(
         env,
         &options,
         &targets,
@@ -347,7 +347,6 @@ async fn run_prover_abort_check<W: WriteColor>(
     )
     .await?;
     let elapsed = start_time.elapsed();
-    let is_error = env.has_errors();
     env.report_diag(error_writer, options.prover.report_severity);
 
     if is_error {
@@ -560,7 +559,7 @@ async fn verify_bpl<W: WriteColor>(
     println!("🔄 {}", file.file_name);
 
     let start_time = Instant::now();
-    verify_boogie(
+    let is_error = verify_boogie(
         env,
         &options,
         &file.targets,
@@ -575,11 +574,20 @@ async fn verify_bpl<W: WriteColor>(
     .await?;
     let elapsed = start_time.elapsed();
 
-    let is_error = env.has_errors();
+    let already_reported = is_error && !env.has_errors();
     env.report_diag(error_writer, options.prover.report_severity);
 
     if is_error {
-        println!("❌ {} ({:.1}s)", file.file_name, elapsed.as_secs_f64());
+        println!(
+            "❌ {} ({:.1}s){}",
+            file.file_name,
+            elapsed.as_secs_f64(),
+            if already_reported {
+                ", same error as reported above"
+            } else {
+                ""
+            }
+        );
     } else {
         if options.remote.is_none() && !options.backend.trace {
             print!("\x1B[1A\x1B[2K");
@@ -821,6 +829,7 @@ pub fn generate_boogie(
     Ok((writer, types.into_inner()))
 }
 
+/// Writes the Boogie file and verifies it. Returns whether the check failed.
 pub async fn verify_boogie(
     env: &GlobalEnv,
     options: &Options,
@@ -832,7 +841,7 @@ pub async fn verify_boogie(
     boogie_options: Option<String>,
     run_on: Option<String>,
     loc: Loc,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     // Qualified Move names contain `::`, which is not legal in Windows file
     // names. Keep the logical target name unchanged, but use a portable name
     // for the generated Boogie artifact and its adjacent `.log` file.
@@ -851,6 +860,8 @@ pub async fn verify_boogie(
             options: &options.backend,
             types: &types,
             spec_timeout: timeout,
+            target_name: &target_name,
+            loc: loc.clone(),
         };
         // Determine run location based on per-spec run_on attribute and global config
         let use_remote = match run_on.as_deref() {
@@ -865,7 +876,7 @@ pub async fn verify_boogie(
                         "spec has run_on=\"cloud\" but cloud is not configured. \
                          Use --cloud to enable cloud verification.",
                     );
-                    return Ok(());
+                    return Ok(true);
                 }
                 true
             }
@@ -878,7 +889,7 @@ pub async fn verify_boogie(
                         other, RUN_ON_LOCAL, RUN_ON_CLOUD
                     ),
                 );
-                return Ok(());
+                return Ok(true);
             }
             None => options.remote.is_some(),
         };
@@ -891,13 +902,13 @@ pub async fn verify_boogie(
                     timeout,
                     boogie_options,
                 )
-                .await?;
+                .await
         } else {
-            boogie.call_boogie_and_verify_output(&file_name, timeout, boogie_options)?;
+            boogie.call_boogie_and_verify_output(&file_name, timeout, boogie_options)
         }
+    } else {
+        Ok(false)
     }
-
-    Ok(())
 }
 
 fn portable_artifact_name(name: &str) -> String {

@@ -4587,7 +4587,7 @@ impl<'env> FunctionTranslator<'env> {
 
                         // regular path
                         if !processed {
-                            let targeted = self.fun_target.module_env().is_target();
+                            let targeted = self.fun_target.func_env.is_target();
                             // If the callee has been generated from a native interface, return an error
                             if callee_env.is_native() && targeted {
                                 for attr in callee_env.get_attributes() {

@@ -623,6 +623,13 @@ impl GlobalEnv {
         source: &str,
         is_dep: bool,
     ) -> FileId {
+        // A target and a dependency can hold the same file. It has one hash, so one file id
+        // decides for both: the target's.
+        if let Some(file_id) = self.get_file_id(file_hash) {
+            if is_dep && !self.file_id_is_dep.contains(&file_id) {
+                return file_id;
+            }
+        }
         let file_id = self.source_files.add(file_name, source.to_string());
         self.stdlib_address =
             self.resolve_std_address_alias(self.stdlib_address.clone(), "std", &address_aliases);
@@ -6698,6 +6705,17 @@ impl<'env> FunctionEnv<'env> {
             .iter()
             .map(|x| self.module_env.get_struct_id(*x))
             .collect()
+    }
+
+    /// Returns true if this function is target of compilation. An `extend module` puts functions
+    /// into a module of a dependency; they belong to the package that wrote the extension, so
+    /// the file of the function decides.
+    pub fn is_target(&self) -> bool {
+        !self
+            .module_env
+            .env
+            .file_id_is_dep
+            .contains(&self.data.loc.file_id)
     }
 
     /// Determine whether the function is target of verification.
