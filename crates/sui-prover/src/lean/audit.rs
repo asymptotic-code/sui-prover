@@ -655,9 +655,12 @@ fn find_lean_token(input: &str, token: &str) -> Option<usize> {
     input.match_indices(token).find_map(|(index, _)| {
         let bytes = input.as_bytes();
         let before = index.checked_sub(1).map(|offset| bytes[offset]);
-        let after = bytes.get(index + token.len()).copied();
-        (!before.is_some_and(is_lean_identifier_byte)
-            && !after.is_some_and(is_lean_identifier_byte))
+        let after = &bytes[index + token.len()..];
+        // A word can follow a symbol or a character literal directly, and a
+        // quoted name can follow a word.
+        (!before.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && (after.starts_with("«".as_bytes())
+                || !after.first().copied().is_some_and(is_lean_identifier_byte)))
         .then_some(index)
     })
 }
@@ -693,42 +696,26 @@ fn find_lean_name_sequence(input: &str, components: &[&str]) -> Option<usize> {
         .min()
 }
 
-fn lean_attribute_end(input: &str) -> Option<usize> {
-    let bytes = input.as_bytes();
+/// Where the attributes that `input` starts inside end. A `]` after a quote or
+/// a comment opener may be text, so then the rest of the file counts.
+fn lean_attribute_end(input: &str) -> usize {
     let mut depth = 1usize;
-    let mut index = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-        } else if byte == b'"' {
-            in_string = true;
-        } else if byte == b'[' {
-            depth += 1;
-        } else if byte == b']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(index);
-            }
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '"' | '\'' | '«' | '-' => break,
+            '[' => depth += 1,
+            ']' if depth == 1 => return index,
+            ']' => depth -= 1,
+            _ => {}
         }
-        index += 1;
     }
-    None
+    input.len()
 }
 
-fn find_initializer_attribute(input: &str) -> Option<(usize, &'static str)> {
-    input.match_indices("@[").find_map(|(attribute_start, _)| {
-        let body = &input[attribute_start + 2..];
-        let attribute_end = lean_attribute_end(body)?;
-        let body = &body[..attribute_end];
+fn find_initializer_attribute(input: &str, code: &str) -> Option<(usize, &'static str)> {
+    code.match_indices("@[").find_map(|(attribute_start, _)| {
+        let body = attribute_start + 2;
+        let body = &code[body..][..lean_attribute_end(&input[body..])];
         [
             find_lean_token(body, "init").map(|_| "@[init]"),
             find_lean_token(body, "builtin_init").map(|_| "@[builtin_init]"),
@@ -744,8 +731,8 @@ fn find_initializer_attribute(input: &str) -> Option<(usize, &'static str)> {
 }
 
 fn forbidden_import_time_construct(input: &str) -> Option<(usize, &'static str)> {
-    // A comment or a string runs nothing: a proof about a Move function named
-    // `initialize` says so in its comments.
+    // A comment runs nothing: a proof about a Move function named `initialize`
+    // says so in its comments.
     let code = lean_code_without_comments_and_strings(input);
     [
         code.match_indices("#eval")
@@ -753,7 +740,7 @@ fn forbidden_import_time_construct(input: &str) -> Option<(usize, &'static str)>
             .map(|(index, _)| (index, "#eval")),
         find_lean_token(&code, "initialize").map(|index| (index, "initialize")),
         find_lean_token(&code, "builtin_initialize").map(|index| (index, "builtin_initialize")),
-        find_initializer_attribute(&code),
+        find_initializer_attribute(input, &code),
     ]
     .into_iter()
     .flatten()
@@ -775,166 +762,60 @@ fn forbidden_z3_trust_construct(input: &str) -> Option<(usize, &'static str)> {
     .min_by_key(|(index, _)| *index)
 }
 
+/// `input` with blanks for the text that is a comment however Lean reads the
+/// file. Everything else stays, strings and the tail of a nested comment too, so
+/// a misread here can refuse a file but never hide code.
+///
+/// After a blank Lean always reads `--` and `/-` as a comment, unless it is in a
+/// string, a quoted name or a comment already. Code returns from those only past
+/// a `"`, `{` or `\`, a `»`, a `-/` or the end of a line comment, so the blanks
+/// stop there.
 fn lean_code_without_comments_and_strings(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut output = bytes.to_vec();
+    let mut after_quote = false;
+    let mut after_dashes = false;
     let mut index = 0usize;
-    let mut block_depth = 0usize;
-    let mut line_comment = false;
-    let mut string = false;
-    let mut escaped = false;
     while index < bytes.len() {
-        if line_comment {
-            if bytes[index] == b'\n' {
-                line_comment = false;
-            } else {
-                output[index] = b' ';
-            }
-            index += 1;
-            continue;
-        }
-        if block_depth > 0 {
-            if bytes[index..].starts_with(b"/-") {
-                output[index] = b' ';
-                output[index + 1] = b' ';
-                block_depth += 1;
-                index += 2;
-            } else if bytes[index..].starts_with(b"-/") {
-                output[index] = b' ';
-                output[index + 1] = b' ';
-                block_depth -= 1;
-                index += 2;
-            } else {
-                if bytes[index] != b'\n' {
-                    output[index] = b' ';
+        let line = bytes[index..].starts_with(b"--");
+        let block = bytes[index..].starts_with(b"/-") && !after_dashes;
+        after_quote |= bytes[index] == b'"';
+        after_dashes = (after_dashes || line) && bytes[index] != b'\n';
+        let mut end = index + 1;
+        let before = &bytes[..index];
+        // In `' --` the blank may belong to a character literal.
+        let after_blank = (before.is_empty() || before.ends_with(b" ") || before.ends_with(b"\n"))
+            && !before.ends_with(b"' ")
+            && !before.ends_with(b"'\n");
+        if after_blank && (line || block) {
+            while end < bytes.len() {
+                let rest = &bytes[end..];
+                if block && end > index + 2 && rest.starts_with(b"-/") {
+                    end += 2;
+                    break;
                 }
-                index += 1;
-            }
-            continue;
-        }
-        if string {
-            if bytes[index] != b'\n' {
-                output[index] = b' ';
-            }
-            if escaped {
-                escaped = false;
-            } else if bytes[index] == b'\\' {
-                escaped = true;
-            } else if bytes[index] == b'"' {
-                string = false;
-            }
-            index += 1;
-            continue;
-        }
-        if bytes[index..].starts_with("«".as_bytes()) {
-            // A quoted name is one identifier: a quote, a bracket or a comment
-            // opener inside it is a name character.
-            index += "«".len();
-            while index < bytes.len() && !bytes[index..].starts_with("»".as_bytes()) {
-                if matches!(bytes[index], b'"' | b'[' | b']') {
-                    output[index] = b' ';
+                // At a tab or a lone carriage return Lean gives a doc comment up
+                // and reads on from there.
+                if line && (rest[0] == b'\n' || rest.starts_with(b"-/"))
+                    || after_quote && matches!(rest[0], b'"' | b'{' | b'\\')
+                    || rest.starts_with("»".as_bytes())
+                    || block
+                        && matches!(rest, [b'\t', ..] | [b'\r', ..])
+                        && !rest.starts_with(b"\r\n")
+                {
+                    break;
                 }
-                index += 1;
+                end += 1;
             }
-            index = (index + "»".len()).min(bytes.len());
-        } else if let Some(end) =
-            lean_raw_string_end(bytes, index).or_else(|| lean_char_literal_end(bytes, index))
-        {
             for byte in &mut output[index..end] {
                 if *byte != b'\n' {
                     *byte = b' ';
                 }
             }
-            index = end;
-        } else if bytes[index..].starts_with(b"--") {
-            output[index] = b' ';
-            output[index + 1] = b' ';
-            line_comment = true;
-            index += 2;
-        } else if bytes[index..].starts_with(b"/-") {
-            // Lean reads the character after `/-` with the opener, so in `/-/-`
-            // it opens no second comment and in `/--/` it closes none.
-            let end = (index + 3).min(bytes.len());
-            for byte in &mut output[index..end] {
-                if *byte != b'\n' {
-                    *byte = b' ';
-                }
-            }
-            block_depth = 1;
-            index = end;
-        } else if bytes[index] == b'"' {
-            output[index] = b' ';
-            string = true;
-            index += 1;
-        } else {
-            index += 1;
         }
+        index = end;
     }
-    String::from_utf8(output).expect("masking preserves the input's UTF-8 bytes")
-}
-
-/// The end of a raw string literal at `start` (`r"..."`, `r#"..."#`): a
-/// backslash in it escapes nothing, so `r"\"` is closed.
-fn lean_raw_string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'r')
-        || start
-            .checked_sub(1)
-            .is_some_and(|previous| is_lean_identifier_byte(bytes[previous]))
-    {
-        return None;
-    }
-    let hashes = bytes[start + 1..]
-        .iter()
-        .take_while(|byte| **byte == b'#')
-        .count();
-    let open = start + 1 + hashes;
-    if bytes.get(open) != Some(&b'"') {
-        return None;
-    }
-    let mut closing = vec![b'"'];
-    closing.extend(std::iter::repeat_n(b'#', hashes));
-    let body = open + 1;
-    Some(
-        bytes[body..]
-            .windows(closing.len())
-            .position(|window| window == closing.as_slice())
-            .map_or(bytes.len(), |found| body + found + closing.len()),
-    )
-}
-
-/// The end of a character literal at `start` (`'a'`, `'"'`, `'\''`, `'\x41'`,
-/// `'\u{2200}'`), so a quote or comment opener inside one opens nothing. A
-/// quote after an identifier character belongs to the name (`h'`).
-fn lean_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'\'')
-        || start
-            .checked_sub(1)
-            .is_some_and(|previous| is_lean_identifier_byte(bytes[previous]))
-    {
-        return None;
-    }
-    let body = start + 1;
-    let first = *bytes.get(body)?;
-    let close = match first {
-        b'\\' => match *bytes.get(body + 1)? {
-            b'x' => body + 4,
-            b'u' if bytes.get(body + 2) == Some(&b'{') => {
-                let digits = bytes[body + 3..]
-                    .iter()
-                    .take(9)
-                    .position(|byte| *byte == b'}')?;
-                body + 3 + digits + 1
-            }
-            _ => body + 2,
-        },
-        b'\'' | b'\n' => return None,
-        0x00..=0x7f => body + 1,
-        0xc0..=0xdf => body + 2,
-        0xe0..=0xef => body + 3,
-        0xf0..=0xf7 => body + 4,
-        _ => return None,
-    };
-    (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
+    String::from_utf8(output).expect("blanking whole characters keeps valid UTF-8")
 }
 
 fn forbidden_proof_metaprogram_construct(input: &str) -> Option<(usize, &'static str)> {
@@ -993,25 +874,22 @@ fn forbidden_proof_metaprogram_construct(input: &str) -> Option<(usize, &'static
 /// fixpoint theory behind termination arguments, is on the list. An `import` is
 /// not a use: without the name it adds nothing a file can call.
 fn forbidden_lean_namespace_use(input: &str) -> Option<usize> {
-    let code = lean_code_without_comments_and_strings(input).replace(['«', '»'], "");
-    let mut offset = 0;
-    for line in code.split_inclusive('\n') {
-        let first = line.split_whitespace().next();
-        if !matches!(first, Some("import" | "public" | "meta")) {
-            let mut from = 0;
-            while let Some(found) = find_lean_name_reference(&line[from..], "Lean") {
-                let at = from + found;
-                let rest = &line[at + "Lean".len()..];
-                let on_list = rest.strip_prefix(".Order").is_some_and(|after| {
-                    !after.bytes().next().is_some_and(is_lean_identifier_byte)
-                });
-                if !on_list {
-                    return Some(offset + at);
-                }
-                from = at + "Lean".len();
-            }
+    let code = lean_code_without_comments_and_strings(input).replace(['«', '»'], "  ");
+    let mut from = 0;
+    while let Some(found) = find_lean_token(&code[from..], "Lean") {
+        let at = from + found;
+        from = at + "Lean".len();
+        let on_list = code[from..]
+            .strip_prefix(".Order")
+            .is_some_and(|after| !after.bytes().next().is_some_and(is_lean_identifier_byte));
+        let line = &input[input[..at].rfind('\n').map_or(0, |end| end + 1)..at];
+        let imported = line.contains("import")
+            && line
+                .split_whitespace()
+                .all(|word| matches!(word, "public" | "meta" | "import" | "all"));
+        if !on_list && !imported {
+            return Some(at);
         }
-        offset += line.len();
     }
     None
 }
@@ -1042,13 +920,14 @@ fn overlay_option_allowed(option: &str) -> bool {
 }
 
 /// The first `set_option` whose name is not on the list, as (offset, name).
-/// Quoted components spell the same option, so `«` and `»` are dropped.
+/// Quoted components spell the same option, so `«` and `»` are dropped. The name
+/// is read from `input`: a comment before it is no name on the list.
 fn forbidden_overlay_option(input: &str) -> Option<(usize, String)> {
     let code = lean_code_without_comments_and_strings(input);
     let mut from = 0;
     while let Some(found) = find_lean_token(&code[from..], "set_option") {
         let start = from + found + "set_option".len();
-        let name = code[start..]
+        let name = input[start..]
             .trim_start()
             .chars()
             .take_while(|ch| !ch.is_whitespace())
@@ -4747,6 +4626,25 @@ source = "Pkg::math::bar_spec"
             "def «a/-» := 0\ninitialize do IO.println 1\n-- -/\n",
             "/-/- -/ initialize do IO.println 1\n",
             "/-/ -/ initialize do IO.println 1\n",
+            "/--/-/- a -/ b -/ def x := 0\n#eval 1\n",
+            "/-- -- -/\n\" -/ def x := 0\n#eval 1\n-- \"\n",
+            "/--\t#eval 1 -/ def x := 0\n",
+            "/- \" -- -/ #eval 1\n",
+            "-- \" /- a\n#eval 1\n-- -/\n",
+            "def s := { x : Nat //--/\n x = x }\n#eval 1\n",
+            "def s := { x : Int //-1 < x }\n#eval 1\n",
+            "example : True \\/--/\n True := .inl trivial\n#eval 1\n",
+            "def s := s!\"{\"/--/\"}\"\n#eval 1\n",
+            "def s := s!\"{'\"'}\"\n#eval 1\n",
+            "def s := \" -- \" #eval 1\n",
+            "def s := \" -- \\q #eval 1\n",
+            "def c := ' -- #eval 1\n",
+            "def c := fun _ ↦'\"'\n#eval 1\n",
+            "def c := 'a'initialize do IO.println 1\n",
+            "initialize«state» : Unit ← pure ()\n",
+            "def «a -- b» := 0 #eval 1\n",
+            "@[deprecated r\"\\\", init] def runAtImport : IO Unit := pure ()\n",
+            "@[simp /- /- -/ ] -/, init] def runAtImport : IO Unit := pure ()\n",
             "/-\"-/ initialize do IO.println 1\n",
             "/--/ \" -/ def a := 0\ninitialize do IO.println 1\n-- \"\n",
         ] {
@@ -4764,10 +4662,8 @@ source = "Pkg::math::bar_spec"
              @[simp] def init := 0\n\
              -- operations::initialize takes the config; #eval is not used\n\
              /- builtin_initialize and @[init] /- nested -/ are prose here -/\n\
+             /--/ initialize and #eval -/\n\
              /-/- initialize -/\n\
-             /--/ initialize /- nested -/ #eval -/\n\
-             def note := \"initialize #eval @[init]\"\n\
-             def raw := r#\"@[init] \"initialize\" #eval\"#\n\
              def h' := 'a'\n",
         )
         .unwrap();
@@ -4794,6 +4690,7 @@ source = "Pkg::math::bar_spec"
             "def f : IO Unit := pure ()\n",
             "@[implemented_by g] def f : Bool := true\n",
             "@[extern \"c_f\"] opaque f : Bool\n",
+            "def s := s!\" -- {include_str f}\"\n",
         ] {
             std::fs::write(&proof, source).unwrap();
             let error = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
@@ -4821,6 +4718,8 @@ source = "Pkg::math::bar_spec"
             "def x := «Lean».Name\n",
             "def x := Lean.OrderOther\n",
             "namespace Lean\ndef x := 0\nend Lean\n",
+            "public def x := Lean.versionString\n",
+            "def x := \"\nimport \" ++ Lean.versionString\n",
         ] {
             std::fs::write(&proof, source).unwrap();
             let error = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
@@ -4855,6 +4754,7 @@ source = "Pkg::math::bar_spec"
             "auto.smt",
             "compiler.any",
             "unknownOption",
+            "/- /- -/ linter.any -/ debug.any",
         ] {
             std::fs::write(&proof, format!("set_option {option} true in\ndef x := 0\n")).unwrap();
             let error = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
