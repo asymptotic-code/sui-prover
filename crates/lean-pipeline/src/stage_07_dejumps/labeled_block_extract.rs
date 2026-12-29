@@ -13,7 +13,8 @@
 //! A `return` inside such a helper leaves the helper, not the function. Only
 //! the block the function's result is ([`tail_block`]) may hold one; any other
 //! function that does is rendered as unmodelled, and the rest of the package
-//! translates as usual.
+//! translates as usual. So is one whose `return` would leave a loop's helper
+//! only ([`returns_into_a_branch`]).
 //!
 //! Runs BEFORE `loop_extract` so any `Expr::While` inside a
 //! LabeledBlock body lands inside the helper, where `loop_extract`
@@ -26,7 +27,6 @@ use super::option_aborts::{ensure_aborts_types, AbortsTypeIds, OPTION_SOME_TAG};
 use super::Stage7Error;
 use crate::ir::analysis::free_vars::free_vars;
 use crate::ir::analysis::type_of::type_of;
-use crate::ir::builder::tuple_or_single;
 use crate::ir::expr::{Block, BlockTail, Expr, Stmt};
 use crate::ir::function::{
     AbortBit, DetBit, Effects, Function, FunctionKind, MutLevel, Param, Signature, SpecKind,
@@ -114,7 +114,7 @@ pub fn run(program: &mut Program) -> Result<(), Stage7Error> {
 /// helper only, with the body of a stub (`lift_function_stub`), and its
 /// `.aborts` companion with the verdict that body has.
 fn leave_unmodelled_what_returns_through_a_helper(program: &mut Program) {
-    let stray: Vec<FunId> = program
+    let stray: Vec<(FunId, &str)> = program
         .functions
         .iter()
         .filter(|(_, f)| {
@@ -126,9 +126,17 @@ fn leave_unmodelled_what_returns_through_a_helper(program: &mut Program) {
                         kind: SpecKind::Aborts,
                         ..
                     }
-            ) && returns_through_a_helper(&f.body)
+            )
         })
-        .map(|(fid, _)| *fid)
+        .filter_map(|(fid, f)| {
+            if returns_through_a_helper(&f.body) {
+                Some((*fid, "inside a labeled block"))
+            } else if returns_into_a_branch(&f.body) {
+                Some((*fid, "in or after a loop in a branch"))
+            } else {
+                None
+            }
+        })
         .collect();
     let code = || {
         Expr::Const(Const::UInt {
@@ -136,9 +144,9 @@ fn leave_unmodelled_what_returns_through_a_helper(program: &mut Program) {
             value: ethnum::U256::ZERO,
         })
     };
-    for fid in stray {
+    for (fid, place) in stray {
         eprintln!(
-            "lean: `{}` returns from inside a labeled block -- rendered as unmodelled",
+            "lean: `{}` returns from {place} -- rendered as unmodelled",
             program.functions[&fid].name
         );
         program.functions.get_mut(&fid).unwrap().body = Block {
@@ -192,34 +200,224 @@ fn returns_through_a_helper(body: &Block) -> bool {
     find.found
 }
 
-/// The labeled block that is the function's last statement, when the function
-/// returns exactly what the block hands on. Its helper's `return` is the
-/// function's.
+/// The labeled block the function returns exactly the value of. Its helper's
+/// `return` is the function's.
 fn tail_block(body: &Block) -> Option<&Block> {
-    let (handed_on, block) = match body.stmts.last()? {
-        Stmt::Let {
-            pattern,
-            value: Expr::LabeledBlock { body, .. },
-        } => (
-            pattern
-                .iter()
-                .map(|v| v.clone().map(Expr::Var))
-                .collect::<Option<Vec<_>>>()?,
-            body,
-        ),
-        Stmt::Eval(Expr::LabeledBlock { body, .. }) => (Vec::new(), body),
-        _ => return None,
+    match handed_on(body)? {
+        (_, Expr::LabeledBlock { body, .. }) => Some(body.as_ref()),
+        _ => None,
+    }
+}
+
+/// The statement whose value `body` ends in, and that value. Only plain copies
+/// may follow it: the join of an inner branch copies its result once more.
+///
+/// A tuple of one does not count as its element. The loop's helper would return
+/// the element and its `return` the tuple, which renders as a bare `sorry`.
+fn handed_on(body: &Block) -> Option<(usize, &Expr)> {
+    let var = |e: &Expr| match e {
+        Expr::Var(v) => Some(v.clone()),
+        _ => None,
     };
     let result = match &body.tail {
         BlockTail::Value(result) => result,
         BlockTail::Return(result) => result.as_ref(),
         _ => return None,
     };
-    let handed_on = match handed_on.len() {
-        0 => Expr::Unit,
-        _ => tuple_or_single(handed_on),
+    let mut names: Vec<VarId> = match result {
+        Expr::Unit => Vec::new(),
+        Expr::Tuple(items) if items.len() > 1 => {
+            items.iter().map(var).collect::<Option<Vec<_>>>()?
+        }
+        single => vec![var(single)?],
     };
-    (*result == handed_on).then_some(block.as_ref())
+    for (at, s) in body.stmts.iter().enumerate().rev() {
+        let (pattern, value): (&[Option<VarId>], &Expr) = match s {
+            Stmt::Let { pattern, value } => (pattern.as_slice(), value),
+            Stmt::Eval(value) => (&[], value),
+        };
+        if let ([Some(copy)], Expr::Var(original)) = (pattern, value) {
+            for name in names.iter_mut().filter(|name| **name == *copy) {
+                *name = original.clone();
+            }
+            continue;
+        }
+        let binds_them = pattern
+            .iter()
+            .map(Option::as_ref)
+            .eq(names.iter().map(Some));
+        return binds_them.then_some((at, value));
+    }
+    None
+}
+
+/// Whether a `return` sits in a loop, or after one in the same block, where the
+/// block's value is not the function's result.
+///
+/// `loop_extract` makes a call to the loop's helper the value of the block, and
+/// what follows the loop in the block part of that helper. A `return` there
+/// ends the block with the returned value, and the code after the block runs:
+///
+/// ```text
+/// let p1 = if c { while (..) { .. }; if d { return 7 }; p2 } else { p };
+/// p1 + 100
+/// ```
+///
+/// A labeled block that becomes a helper has its own result, and an exit from
+/// it is a `return` of that helper.
+fn returns_into_a_branch(body: &Block) -> bool {
+    let mut find = LoopReturns {
+        is_result: true,
+        in_loop: false,
+        found: false,
+    };
+    find.visit_block(body);
+    find.found
+}
+
+struct LoopReturns {
+    /// The value visited is the result of the function or labeled helper.
+    is_result: bool,
+    in_loop: bool,
+    found: bool,
+}
+
+impl LoopReturns {
+    fn visit_as(&mut self, is_result: bool, in_loop: bool, visit: impl FnOnce(&mut Self)) {
+        let outer = (self.is_result, self.in_loop);
+        (self.is_result, self.in_loop) = (is_result, in_loop);
+        visit(self);
+        (self.is_result, self.in_loop) = outer;
+    }
+
+    /// The statements of `b`, whose value is the result if `ends_in_result`. A
+    /// labeled block that is no helper leaves its own in the block around it.
+    fn visit_statements(&mut self, b: &Block, ends_in_result: bool) {
+        let in_loop = self.in_loop;
+        let returns = ends_in_result || matches!(b.tail, BlockTail::Return(_));
+        // A loop's body ends in the next iteration, which only an arm that is
+        // the tail itself goes on to.
+        let result_at = handed_on(b)
+            .filter(|_| returns && !in_loop)
+            .map(|(at, _)| at);
+        for (i, s) in b.stmts.iter().enumerate() {
+            let (Stmt::Let { value, .. } | Stmt::Eval(value)) = s;
+            let handed_on = result_at == Some(i);
+            match value {
+                Expr::While { .. } => self.visit_expr(value),
+                Expr::LabeledBlock { body, .. } if !stays_a_helper(body) => {
+                    self.visit_statements(body, handed_on)
+                }
+                _ => self.visit_as(handed_on, in_loop, |v| v.visit_expr(value)),
+            }
+        }
+        let tail_is_result = ends_in_result && matches!(b.tail, BlockTail::Value(_));
+        self.visit_as(tail_is_result, in_loop, |v| v.visit_tail(&b.tail));
+    }
+}
+
+impl Visitor for LoopReturns {
+    fn visit_block(&mut self, b: &Block) {
+        if !self.is_result {
+            if let Some(at) = b.stmts.iter().position(runs_a_loop) {
+                let mut exits = Exits::default();
+                for s in &b.stmts[at..] {
+                    exits.visit_stmt(s);
+                }
+                exits.visit_tail(&b.tail);
+                self.found |= exits.function || exits.label;
+            }
+        }
+        self.visit_statements(b, self.is_result);
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        let (is_result, in_loop) = (self.is_result, self.in_loop);
+        match e {
+            Expr::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.visit_as(false, in_loop, |v| v.visit_expr(cond));
+                self.visit_block(then_branch);
+                self.visit_block(else_branch);
+            }
+            Expr::Match {
+                selector, cases, ..
+            } => {
+                self.visit_as(false, in_loop, |v| v.visit_expr(selector));
+                for arm in cases {
+                    self.visit_match_arm(arm);
+                }
+            }
+            Expr::While { header, body, .. } => {
+                self.visit_as(false, true, |v| v.visit_block(header));
+                self.visit_as(is_result, true, |v| v.visit_block(body));
+            }
+            Expr::LabeledBlock { body, .. } => {
+                self.visit_as(true, false, |v| v.visit_block(body));
+            }
+            _ => self.visit_as(false, in_loop, |v| walk_expr_default(v, e)),
+        }
+    }
+}
+
+/// Whether `loop_extract` finds a loop at `s`, itself or among the statements a
+/// labeled block leaves in its place.
+fn runs_a_loop(s: &Stmt) -> bool {
+    let (Stmt::Let { value, .. } | Stmt::Eval(value)) = s;
+    match value {
+        Expr::While { .. } => true,
+        Expr::LabeledBlock { body, .. } => {
+            !stays_a_helper(body) && body.stmts.iter().any(runs_a_loop)
+        }
+        _ => false,
+    }
+}
+
+/// [`becomes_a_helper`], read before the blocks inside are lowered: an exit
+/// from one of those does not count.
+fn stays_a_helper(body: &Block) -> bool {
+    let mut exits = Exits::default();
+    for s in &body.stmts {
+        exits.visit_stmt(s);
+    }
+    walk_tail_default(&mut exits, &body.tail);
+    exits.label
+        || !matches!(
+            body.tail,
+            BlockTail::Value(_) | BlockTail::ReturnFromBlock { level: 0, .. }
+        )
+}
+
+/// The ways out of what is visited, other than to its end.
+#[derive(Default)]
+struct Exits {
+    /// Labeled blocks entered on the way.
+    depth: u32,
+    /// A `return`.
+    function: bool,
+    /// An exit from a labeled block around what is visited.
+    label: bool,
+}
+
+impl Visitor for Exits {
+    fn visit_tail(&mut self, t: &BlockTail) {
+        match t {
+            BlockTail::Return(_) => self.function = true,
+            BlockTail::ReturnFromBlock { level, .. } => self.label |= *level >= self.depth,
+            _ => {}
+        }
+        walk_tail_default(self, t);
+    }
+
+    fn visit_expr(&mut self, e: &Expr) {
+        let entered = u32::from(matches!(e, Expr::LabeledBlock { .. }));
+        self.depth += entered;
+        walk_expr_default(self, e);
+        self.depth -= entered;
+    }
 }
 
 /// Extend `scope` with a `Stmt::Let`'s binding(s). `len()==1` binds the
