@@ -7,6 +7,9 @@ use std::io::{BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
+/// What `boogie -version` and `z3 --version` print, written when the image is built.
+const TOOL_VERSIONS_FILE: &str = "/opt/tool-versions";
+
 #[derive(Serialize, Debug)]
 pub struct ProverResponse {
     pub out: String,
@@ -18,19 +21,31 @@ pub struct ProverResponse {
 pub struct ProverHandler {
     redis_client: Option<redis::Client>,
     cache_lifetime_seconds: u64,
+    tool_versions: String,
 }
 
 impl ProverHandler {
     pub fn new() -> Result<Self> {
+        Self::with_tool_versions(std::fs::read_to_string(TOOL_VERSIONS_FILE).unwrap_or_default())
+    }
+
+    /// With no versions the cache is off: a stored answer could come from other tools.
+    fn with_tool_versions(tool_versions: String) -> Result<Self> {
         let cache_lifetime_seconds = std::env::var("CACHE_LIFETIME_SECONDS")
             .unwrap_or_else(|_| "172800".to_string())
             .parse::<u64>()
             .context("Invalid CACHE_LIFETIME_SECONDS value")?;
 
-        if std::env::var("REDIS_HOST").is_err() {
+        let tools_unknown = tool_versions.trim().is_empty();
+        if tools_unknown {
+            println!("Cache is off: {TOOL_VERSIONS_FILE} is missing or empty");
+        }
+
+        if tools_unknown || std::env::var("REDIS_HOST").is_err() {
             return Ok(Self {
                 redis_client: None,
                 cache_lifetime_seconds,
+                tool_versions,
             });
         }
 
@@ -57,6 +72,7 @@ impl ProverHandler {
         Ok(Self {
             redis_client,
             cache_lifetime_seconds,
+            tool_versions,
         })
     }
 
@@ -64,6 +80,26 @@ impl ProverHandler {
         let mut hasher = Sha256::new();
         hasher.update(file_text.as_bytes());
         format!("{:x}", hasher.finalize())
+    }
+
+    /// The options are sorted because sui-prover sends them in a random order.
+    fn cache_key(tool_versions: &str, file_text: &str, options: &[String]) -> Result<String> {
+        let mut options = options.to_vec();
+        options.sort();
+        Ok(Self::generate_hash(&serde_json::to_string(&(
+            tool_versions,
+            file_text,
+            options,
+        ))?))
+    }
+
+    /// A run that stopped early, or whose solver died, says nothing about the file: the next
+    /// request runs it again. Boogie can exit 0 without its summary line.
+    fn is_answer(out: &str, status: i32) -> bool {
+        status == 0
+            && out.contains("Boogie program verifier finished with")
+            && !out.contains("solver exception")
+            && !out.contains("out of memory")
     }
 
     async fn check_cache(&self, hash: &str) -> Result<Option<(String, String, i32)>> {
@@ -194,7 +230,7 @@ impl ProverHandler {
         file_text: String,
         remote_args: Vec<String>,
     ) -> Result<ProverResponse> {
-        let hash = Self::generate_hash(&file_text);
+        let hash = Self::cache_key(&self.tool_versions, &file_text, &remote_args)?;
 
         if let Some((out, err, status)) = self.check_cache(&hash).await? {
             return Ok(ProverResponse {
@@ -226,7 +262,9 @@ impl ProverHandler {
             ),
         };
 
-        if let Err(e) = self.cache_result(&hash, &out, &err, status).await {
+        if !Self::is_answer(&out, status) {
+            println!("Not cached, Boogie did not finish (status {})", status);
+        } else if let Err(e) = self.cache_result(&hash, &out, &err, status).await {
             println!("Failed to cache result: {}", e);
         } else {
             println!("Result cached successfully for hash: {}", hash);
@@ -240,5 +278,92 @@ impl ProverHandler {
             status: status,
             cached: false,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOOLS: &str = "Boogie program verifier version 3.5.5.0\nZ3 version 4.15.3\n";
+
+    fn key(file_text: &str, options: &[&str]) -> String {
+        let options: Vec<String> = options.iter().map(|o| o.to_string()).collect();
+        ProverHandler::cache_key(TOOLS, file_text, &options).unwrap()
+    }
+
+    #[test]
+    fn the_same_file_and_options_share_a_key() {
+        let one = key("procedure p();", &["-infer:j", "-vcsCores:4"]);
+        assert_eq!(one, key("procedure p();", &["-infer:j", "-vcsCores:4"]));
+        assert_eq!(one, key("procedure p();", &["-vcsCores:4", "-infer:j"]));
+    }
+
+    #[test]
+    fn a_generate_only_answer_is_not_found_by_a_real_check() {
+        assert_ne!(
+            key("procedure p();", &["-infer:j", "-noVerify"]),
+            key("procedure p();", &["-infer:j"])
+        );
+    }
+
+    #[test]
+    fn a_changed_option_or_file_changes_the_key() {
+        let one = key("procedure p();", &["-loopUnroll:2"]);
+        assert_ne!(one, key("procedure p();", &["-loopUnroll:3"]));
+        assert_ne!(one, key("procedure q();", &["-loopUnroll:2"]));
+    }
+
+    #[test]
+    fn another_tool_version_changes_the_key() {
+        for other in [("3.5.5.0", "3.5.6.0"), ("4.15.3", "4.15.4")] {
+            let tools = TOOLS.replace(other.0, other.1);
+            assert_ne!(
+                ProverHandler::cache_key(&tools, "procedure p();", &[]).unwrap(),
+                key("procedure p();", &[])
+            );
+        }
+    }
+
+    #[test]
+    fn without_tool_versions_the_cache_is_off() {
+        std::env::set_var("REDIS_HOST", "localhost");
+        for (tool_versions, cached) in [(TOOLS, true), ("", false), ("\n", false)] {
+            let handler = ProverHandler::with_tool_versions(tool_versions.to_string()).unwrap();
+            assert_eq!(handler.redis_client.is_some(), cached, "{tool_versions:?}");
+        }
+    }
+
+    #[test]
+    fn text_moved_across_a_boundary_changes_the_key() {
+        assert_ne!(key("ab", &["c"]), key("a", &["bc"]));
+        assert_ne!(key("a", &["bc"]), key("a", &["b", "c"]));
+        assert_ne!(key("a", &["b", ""]), key("a", &["b"]));
+        assert_ne!(key("a\",[\"b", &[]), key("a", &["b"]));
+    }
+
+    #[test]
+    fn only_a_finished_check_is_cached() {
+        let summary = "Boogie program verifier finished with";
+        for (out, status, cached) in [
+            (format!("{summary} 2 verified, 0 errors"), 0, true),
+            (format!("\n{summary} 0 errors\n"), 0, true), // -noVerify
+            (format!("{summary} 1 verified, 1 error"), 0, true),
+            (format!("{summary} 0 errors, 1 time out"), 0, true),
+            (format!("{summary} 0 errors, 1 solver exceptions"), 0, false),
+            (format!("{summary} 0 errors, 1 out of memory"), 0, false),
+            (String::new(), 0, false),
+            (String::new(), -1, false),
+        ] {
+            assert_eq!(ProverHandler::is_answer(&out, status), cached, "{out}");
+        }
+    }
+
+    #[test]
+    fn generate_hash_is_plain_sha256() {
+        assert_eq!(
+            ProverHandler::generate_hash("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 }

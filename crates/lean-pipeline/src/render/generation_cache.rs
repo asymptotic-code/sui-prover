@@ -9,9 +9,17 @@
 //! Nothing here removes a sound entry.
 //!
 //! A hit goes through the renderer's own publication (`RenderPlan`) and its
-//! own proof-source writer, so the owned-file manifest, the stale files that
-//! get removed, the preserved roots and the never-replace rule for proof
+//! own proof-source application, so the owned-file manifest, the stale files
+//! that get removed, the preserved roots and the never-replace rule for proof
 //! sources are the ones a render applies, not a copy of them.
+//!
+//! An entry does not depend on what the proof shards say. The outputs that
+//! do (`lakefile.lean` with its `SourceProofs` roots, `obligations.toml` with
+//! its `proof_drift` rows, the shards a render seeds) are not kept: the entry
+//! keeps what the program decided for them, and a hit applies that to the
+//! overlay as it is then, through the renderer's own steps. So a proof edit
+//! keeps the key, and the restored project is the one a render of the edited
+//! overlay writes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -22,14 +30,33 @@ use sha2::{Digest, Sha256};
 
 use super::materialize::{BootstrapPolicy, RenderPlan};
 use super::{
-    add_unowned_generated_removals, commit_source_proof_write, locked_render_output,
-    path_relative_to, prepare_proof_parent, proof_automation_dependencies,
-    remove_empty_retired_scaffold_directories, require_source_proof_state, resolved_location,
-    rollback_source_proof_writes, PlannedSourceProofWrite, RenderError, RenderOutputLock,
-    RenderResult, RenderedProject, PROOF_DIRECTORY_LOCK,
+    add_unowned_generated_removals, apply_source_proof_updates_locked, locked_render_output,
+    path_relative_to, proof_automation_dependencies, remove_empty_retired_scaffold_directories,
+    resolved_location, write_proof_dependent_outputs, ProofDependentInputs, RenderError,
+    RenderOutputLock, RenderResult, RenderedProject, PROOF_DIRECTORY_LOCK,
 };
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
+
+/// The outputs `write_proof_dependent_outputs` writes. An entry does not keep
+/// them: a hit writes them again against the overlay it finds.
+const PROOF_DEPENDENT_FILES: [&str; 2] = ["lakefile.lean", "obligations.toml"];
+
+/// The overlay files whose content a render reads: the native models under
+/// `natives/` and the package's policy file. Every other file in the overlay
+/// is a proof shard or helper, read only by the proof application, which a
+/// hit runs again; for those only the name is keyed.
+fn content_is_read(relative: &Path) -> bool {
+    relative.starts_with("natives") || relative == Path::new(super::native_models::POLICY_FILE)
+}
+
+fn file_state(relative: &Path, contents: &[u8]) -> String {
+    if content_is_read(relative) {
+        format!("F{}", sha256_hex(contents))
+    } else {
+        "F".to_string()
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct Entry {
@@ -43,8 +70,9 @@ struct Entry {
     listing: String,
     #[serde(default)]
     files: Vec<EntryFile>,
-    #[serde(default)]
-    proofs: Vec<EntryFile>,
+    /// `ProofDependentInputs`, as JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proof_inputs: Option<EntryFile>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -64,7 +92,7 @@ impl Entry {
                 feed(&mut digest, b'N', name.as_bytes());
             }
         }
-        for files in [&self.files, &self.proofs] {
+        for files in [self.files.as_slice(), self.proof_inputs.as_slice()] {
             digest.update((files.len() as u64).to_be_bytes());
             for file in files {
                 feed(&mut digest, b'F', file.path.as_bytes());
@@ -189,19 +217,23 @@ pub fn identity(metadata: &std::fs::Metadata) -> String {
     )
 }
 
-/// What a render reads from the package besides its Move sources: the whole
-/// proof overlay (shards, shared helpers, native models, the policy file),
-/// the loop-termination registry, and where the overlay lies relative to the
-/// output, which the generated lakefile spells out. A missing overlay and an
-/// empty one are the same input: the render creates it before reading it.
+/// What a render reads from the package besides its Move sources: the proof
+/// overlay's layout (every entry by name and kind, which decides the shards
+/// that are seeded and the `SourceProofs` roots) and the content of the files
+/// it reads (`content_is_read`), the loop-termination registry, and where the
+/// overlay lies relative to the output, which the generated lakefile spells
+/// out. A missing overlay and an empty one are the same input: the render
+/// creates it before reading it. What a proof shard or helper says is not an
+/// input: a hit applies the proof sources to the overlay it finds.
 ///
 /// The overlay is kept entry by entry rather than as one hash, because a
 /// render adds to it: after one, the overlay must be what was keyed plus
 /// exactly the proof sources that render created (`follows`).
 ///
 /// `identities` is not part of the digest. It holds the `identity` of the
-/// overlay (under the empty path), of each entry in it and of the registry,
-/// for `follows` to tell an input that stayed from one that came back.
+/// overlay (under the empty path), of each directory, link and read file in
+/// it and of the registry, for `follows` to tell an input that stayed from one
+/// that came back.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct PackageInputs {
     layout: String,
@@ -227,7 +259,9 @@ fn snapshot_tree(
             .to_path_buf();
         let metadata = std::fs::symlink_metadata(&path)
             .map_err(|error| cache_error(format!("inspect {}: {error}", path.display())))?;
-        identities.insert(relative.clone(), identity(&metadata));
+        if !metadata.is_file() || content_is_read(&relative) {
+            identities.insert(relative.clone(), identity(&metadata));
+        }
         let state = if metadata.file_type().is_symlink() {
             let target = std::fs::read_link(&path)
                 .map_err(|error| cache_error(format!("read link {}: {error}", path.display())))?;
@@ -236,9 +270,13 @@ fn snapshot_tree(
             snapshot_tree(overlay, identities, root, &path)?;
             "D".to_string()
         } else if metadata.is_file() {
-            let contents = std::fs::read(&path)
-                .map_err(|error| cache_error(format!("read {}: {error}", path.display())))?;
-            format!("F{}", sha256_hex(&contents))
+            if content_is_read(&relative) {
+                let contents = std::fs::read(&path)
+                    .map_err(|error| cache_error(format!("read {}: {error}", path.display())))?;
+                file_state(&relative, &contents)
+            } else {
+                file_state(&relative, &[])
+            }
         } else {
             return Err(cache_error(format!("unsupported entry {}", path.display())));
         };
@@ -365,7 +403,7 @@ impl PackageInputs {
             .all(|(path, state)| {
                 project.seeded_proofs.iter().any(|(seeded, contents)| {
                     if seeded == path {
-                        return state == &format!("F{}", sha256_hex(contents));
+                        return state == &file_state(path, contents);
                     }
                     let Some(parent) = seeded.parent() else {
                         return false;
@@ -478,17 +516,33 @@ pub fn store(
     if !valid_key(key) {
         return Err(cache_error(format!("invalid generation key `{key}`")));
     }
-    if project.rewrote_proof {
-        return Ok(Store::Skipped(
-            "it changed an existing proof source".to_string(),
-        ));
-    }
-    for (path, file) in &project.files {
+    let proof_inputs = project
+        .proof_dependent
+        .as_ref()
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(|error| cache_error(format!("serialize proof-dependent inputs: {error}")))?;
+    let kept = |path: &Path| {
+        project.proof_dependent.is_none()
+            || !PROOF_DEPENDENT_FILES
+                .iter()
+                .any(|file| path == Path::new(file))
+    };
+    let named = project
+        .files
+        .iter()
+        .filter(|(path, _)| kept(path))
+        .map(|(path, file)| (path.display().to_string(), file.contents()))
+        .chain(
+            proof_inputs
+                .as_deref()
+                .map(|contents| ("its proof-dependent inputs".to_string(), contents)),
+        );
+    for (what, contents) in named {
         for private in private_paths {
-            if contains(file.contents(), private.as_os_str().as_encoded_bytes()) {
+            if contains(contents, private.as_os_str().as_encoded_bytes()) {
                 return Ok(Store::Skipped(format!(
-                    "{} names the checkout path {}",
-                    path.display(),
+                    "{what} names the checkout path {}",
                     private.display()
                 )));
             }
@@ -510,18 +564,18 @@ pub fn store(
             .collect::<RenderResult<_>>()?,
         listing: String::new(),
         files: Vec::new(),
-        proofs: Vec::new(),
+        proof_inputs: None,
     };
-    for (path, file) in &project.files {
+    for (path, file) in project.files.iter().filter(|(path, _)| kept(path)) {
         entry.files.push(EntryFile {
             path: portable(path)?,
             sha256: write_blob(root, file.contents())?,
             mode: file.mode(),
         });
     }
-    for (path, contents) in &project.seeded_proofs {
-        entry.proofs.push(EntryFile {
-            path: portable(path)?,
+    if let Some(contents) = &proof_inputs {
+        entry.proof_inputs = Some(EntryFile {
+            path: "proof-dependent-inputs.json".to_string(),
             sha256: write_blob(root, contents)?,
             mode: None,
         });
@@ -553,7 +607,7 @@ pub fn store(
 
 struct Loaded {
     plan: RenderPlan,
-    proofs: Vec<(PathBuf, Vec<u8>)>,
+    proof_inputs: Option<ProofDependentInputs>,
     user_packages: BTreeSet<String>,
     lemma_libs: Vec<String>,
 }
@@ -611,13 +665,16 @@ fn load(root: &Path, key: &str) -> Result<Option<Loaded>, Unsound> {
         plan.remove(relative(removal)?)
             .map_err(|error| format!("entry removal `{removal}`: {error:?}"))?;
     }
-    let mut proofs = Vec::new();
-    for proof in &entry.proofs {
-        proofs.push((relative(&proof.path)?, read_blob(root, proof)?));
-    }
+    let proof_inputs = match &entry.proof_inputs {
+        Some(file) => Some(
+            serde_json::from_slice(&read_blob(root, file)?)
+                .map_err(|error| format!("proof-dependent inputs do not parse: {error}"))?,
+        ),
+        None => None,
+    };
     Ok(Some(Loaded {
         plan,
-        proofs,
+        proof_inputs,
         user_packages: entry.user_packages.into_iter().collect(),
         lemma_libs: entry.lemma_libs,
     }))
@@ -630,12 +687,12 @@ pub enum Restore {
     Discarded(String),
 }
 
-/// Publish the project kept under `key` into `output_dir`, and create the
-/// proof sources its generation created. An `Err` means the entry is sound
-/// but this tree did not take it (a proof source appeared where the
-/// generation had none, the output refused the publication); whatever was
-/// written is rolled back the way a failed render rolls back, and the caller
-/// generates.
+/// Publish the project kept under `key` into `output_dir`, after applying
+/// its proof sources to the overlay as it is now and writing the outputs that
+/// depend on them, the way a render does. An `Err` means the entry is sound
+/// but this tree did not take it (the proof application refused the overlay,
+/// the output refused the publication); whatever was written is rolled back
+/// the way a failed render rolls back, and the caller generates.
 pub fn restore(
     root: &Path,
     key: &str,
@@ -648,7 +705,7 @@ pub fn restore(
     }
     let Loaded {
         mut plan,
-        proofs,
+        proof_inputs,
         user_packages,
         lemma_libs,
     } = match load(root, key) {
@@ -668,41 +725,54 @@ pub fn restore(
             return Ok(Restore::Discarded(unsound.reason));
         }
     };
-    locked_render_output(output_dir, proof_sources_dir, output_lock)?;
+    let canonical_output = locked_render_output(output_dir, proof_sources_dir, output_lock)?;
+    let proof_inputs = proof_inputs
+        .map(|inputs| inputs.beneath(proof_sources_dir))
+        .transpose()?;
 
-    let mut writes = Vec::new();
-    if !proofs.is_empty() {
-        let source_dir = proof_sources_dir.ok_or_else(|| {
-            cache_error("generation entry seeds proof sources, but no proof overlay was given")
-        })?;
-        for (path, contents) in proofs {
-            writes.push(PlannedSourceProofWrite {
-                path: source_dir.join(path),
-                original: None,
-                permissions: None,
-                contents: Some(contents),
+    let applied = match (&proof_inputs, proof_sources_dir) {
+        (Some(inputs), Some(source_dir)) => Some(apply_source_proof_updates_locked(
+            source_dir,
+            &inputs.source_proof_updates,
+        )?),
+        _ => None,
+    };
+    let published = (|| {
+        if let Some(inputs) = &proof_inputs {
+            let staging_parent = canonical_output
+                .parent()
+                .ok_or_else(|| cache_error("render output has no parent for staging"))?;
+            let staging = tempfile::Builder::new()
+                .prefix(".sui-lean-render-")
+                .tempdir_in(staging_parent)
+                .map_err(|error| {
+                    cache_error(format!(
+                        "create staging directory under {}: {error}",
+                        staging_parent.display()
+                    ))
+                })?;
+            write_proof_dependent_outputs(
+                staging.path(),
+                proof_sources_dir,
+                inputs,
+                applied.as_ref(),
+            )?;
+            for (path, file) in RenderPlan::from_staging_tree(staging.path())?.into_files() {
+                plan.insert_with_mode(&path, file.contents().to_vec(), file.mode())?;
+            }
+        }
+        add_unowned_generated_removals(&mut plan, output_dir, &user_packages, &lemma_libs)?;
+        plan.publish_with_bootstrap(output_dir, BootstrapPolicy::AdoptExistingPlannedPaths)
+    })();
+    let publication = match published {
+        Ok(publication) => publication,
+        Err(error) => {
+            return Err(match applied {
+                Some(applied) => applied.rollback(error),
+                None => error,
             });
         }
-        for write in &writes {
-            require_source_proof_state(&write.path, None, "generation cache")?;
-        }
-        for write in &writes {
-            prepare_proof_parent(source_dir, &write.path)?;
-        }
-    }
-    let mut committed = Vec::new();
-    for (index, write) in writes.iter().enumerate() {
-        match commit_source_proof_write(write) {
-            Ok(_) => committed.push(index),
-            Err(error) => return Err(rollback_source_proof_writes(&writes, &committed, error)),
-        }
-    }
-    let publication =
-        add_unowned_generated_removals(&mut plan, output_dir, &user_packages, &lemma_libs)
-            .and_then(|()| {
-                plan.publish_with_bootstrap(output_dir, BootstrapPolicy::AdoptExistingPlannedPaths)
-            })
-            .map_err(|error| rollback_source_proof_writes(&writes, &committed, error))?;
+    };
     publication.commit()?;
     remove_empty_retired_scaffold_directories(output_dir);
     Ok(Restore::Hit)
@@ -730,14 +800,17 @@ mod tests {
                 .iter()
                 .map(|(path, contents)| (PathBuf::from(path), contents.as_bytes().to_vec()))
                 .collect(),
-            rewrote_proof: false,
+            proof_dependent: None,
         }
     }
 
+    /// A rendered project whose generation seeded one proof shard: the shard
+    /// and the proof-dependent outputs come from its proof-dependent inputs.
     fn sample() -> RenderedProject {
-        project(
+        let mut sample = project(
             &[
                 ("lakefile.lean", "lakefile"),
+                ("obligations.toml", "obligations"),
                 ("pkg/A.lean", "def a := 1"),
                 ("Prelude/P.lean", "def p := 1"),
             ],
@@ -745,7 +818,22 @@ mod tests {
                 "pkg/A_Proofs/a_correct.lean",
                 "theorem a_correct := by sorry",
             )],
-        )
+        );
+        sample.proof_dependent = Some(ProofDependentInputs {
+            source_proof_updates: vec![super::super::SourceProofUpdate {
+                path: PathBuf::from("pkg/A_Proofs/a_correct.lean"),
+                root: "pkg.A_Proofs.a_correct".to_string(),
+                module_namespace: "pkg.A".to_string(),
+                plan: super::super::ProofFilePlan {
+                    body: "theorem a_correct := by sorry".to_string(),
+                    required_import: "pkg.A".to_string(),
+                    stubs: Vec::new(),
+                },
+            }],
+            lakefile: "lakefile\n".to_string(),
+            obligations: super::super::ObligationsManifest::default(),
+        });
+        sample
     }
 
     struct Tree {
@@ -798,20 +886,10 @@ mod tests {
         std::fs::write(path, contents).unwrap();
     }
 
-    /// What a render of `project` leaves: its plan through the same
-    /// publication, and its proof sources through the same writer.
+    /// What a render of `project`, which seeds no proof source, leaves: its
+    /// plan through the same publication.
     fn render_into(project: &RenderedProject, tree: &Tree) {
         let _lock = acquire_render_output_lock(&tree.output, Some(&tree.overlay), None).unwrap();
-        for (path, contents) in &project.seeded_proofs {
-            let write = PlannedSourceProofWrite {
-                path: tree.overlay.join(path),
-                original: None,
-                permissions: None,
-                contents: Some(contents.clone()),
-            };
-            prepare_proof_parent(&tree.overlay, &write.path).unwrap();
-            commit_source_proof_write(&write).unwrap();
-        }
         let mut plan = RenderPlan::new();
         for (path, file) in &project.files {
             plan.insert_with_mode(path, file.contents().to_vec(), file.mode())
@@ -880,13 +958,20 @@ mod tests {
             assert!(owned.contains(&format!("\"{path}\"")), "{path}: {owned}");
         }
         assert!(!owned.contains("Stale") && !owned.contains("Helper"));
+        let lakefile = output
+            .iter()
+            .position(|(path, _)| path == "lakefile.lean")
+            .map(|index| output.remove(index).1)
+            .expect("a hit writes the lakefile");
+        assert!(lakefile.starts_with("lakefile\n"), "{lakefile}");
+        assert!(lakefile.contains("pkg.A_Proofs.a_correct"), "{lakefile}");
         assert_eq!(
             output,
             pairs(&[
                 (".lake/build/keep.olean", "built"),
                 ("Prelude/P.lean", "def p := 1"),
                 ("Proofs/Helper.lean", "helper"),
-                ("lakefile.lean", "lakefile"),
+                ("obligations.toml", ""),
                 ("pkg/A.lean", "def a := 1"),
             ])
         );
@@ -957,9 +1042,9 @@ mod tests {
             Store::Stored
         ));
 
-        let blob = blob_path(cache.path(), &sha256_hex(b"lakefile"));
+        let blob = blob_path(cache.path(), &sha256_hex(b"def a := 1"));
         std::fs::remove_file(&blob).unwrap();
-        std::fs::write(&blob, "lakefile, damaged").unwrap();
+        std::fs::write(&blob, "def a := 1, damaged").unwrap();
         make_files_read_only(cache.path());
         assert!(matches!(
             restore_into(cache.path(), &tree()).unwrap(),
@@ -983,6 +1068,7 @@ mod tests {
         let registry = temp.join("pkg/loop_termination.txt");
         std::fs::create_dir_all(temp.join("pkg/output")).unwrap();
         write(&overlay.join("pkg/B_Proofs/b.lean"), "kept");
+        write(&overlay.join("natives/BNatives.lean"), "model");
         let keyed = package_inputs(&temp.join("pkg/output"), &overlay, &registry).unwrap();
         (overlay, registry, keyed)
     }
@@ -1025,15 +1111,19 @@ mod tests {
         assert_ne!(seeded.digest(), keyed.digest());
 
         assert!(
-            !follows_after(|overlay, _| {
+            follows_after(|overlay, _| {
                 seed(overlay);
                 write(&overlay.join("pkg/A_Proofs/a_correct.lean"), "edited since");
             }),
-            "a seeded proof was edited"
+            "what a seeded proof says is not an input"
         );
         assert!(
-            !follows_after(|overlay, _| write(&overlay.join("pkg/B_Proofs/b.lean"), "changed")),
-            "a keyed file changed"
+            follows_after(|overlay, _| write(&overlay.join("pkg/B_Proofs/b.lean"), "changed")),
+            "what a proof says is not an input"
+        );
+        assert!(
+            !follows_after(|overlay, _| write(&overlay.join("natives/BNatives.lean"), "changed")),
+            "a native model changed"
         );
         assert!(
             !follows_after(|overlay, _| write(&overlay.join("Proofs/Helper.lean"), "new helper")),
@@ -1056,19 +1146,19 @@ mod tests {
         assert!(
             !follows_after(|overlay, _| {
                 next_tick();
-                write(&overlay.join("pkg/B_Proofs/b.lean"), "changed");
-                write(&overlay.join("pkg/B_Proofs/b.lean"), "kept");
+                write(&overlay.join("natives/BNatives.lean"), "changed");
+                write(&overlay.join("natives/BNatives.lean"), "model");
             }),
-            "a keyed file was changed and put back"
+            "a native model was changed and put back"
         );
         assert!(
             !follows_after(|overlay, _| {
                 seed(overlay);
                 next_tick();
-                write(&overlay.join("pkg/B_Proofs/b.lean"), "changed");
-                write(&overlay.join("pkg/B_Proofs/b.lean"), "kept");
+                write(&overlay.join("natives/BNatives.lean"), "changed");
+                write(&overlay.join("natives/BNatives.lean"), "model");
             }),
-            "a keyed file was changed and put back beside a seeded proof"
+            "a native model was changed and put back beside a seeded proof"
         );
         assert!(
             !follows_after(|overlay, _| {
@@ -1145,17 +1235,18 @@ mod tests {
         write(&proof, "theorem a_correct := by simp");
         write(&tree.output.join("pkg/A.lean"), "before");
 
-        assert!(restore_into(cache.path(), &tree).is_err());
+        assert!(matches!(
+            restore_into(cache.path(), &tree).unwrap(),
+            Restore::Hit
+        ));
         assert_eq!(
             std::fs::read_to_string(&proof).unwrap(),
             "theorem a_correct := by simp"
         );
         assert_eq!(
             std::fs::read_to_string(tree.output.join("pkg/A.lean")).unwrap(),
-            "before"
+            "def a := 1"
         );
-        assert!(!tree.output.join("lakefile.lean").exists());
-        assert!(entry_path(cache.path(), KEY).is_file());
     }
 
     #[test]
@@ -1206,10 +1297,10 @@ mod tests {
         for damage in ["missing blob", "truncated blob", "truncated manifest"] {
             let cache = tempfile::tempdir().unwrap();
             store(cache.path(), KEY, &sample(), &[]).unwrap();
-            let blob = blob_path(cache.path(), &sha256_hex(b"lakefile"));
+            let blob = blob_path(cache.path(), &sha256_hex(b"def a := 1"));
             match damage {
                 "missing blob" => std::fs::remove_file(&blob).unwrap(),
-                "truncated blob" => std::fs::write(&blob, "lake").unwrap(),
+                "truncated blob" => std::fs::write(&blob, "def").unwrap(),
                 _ => {
                     let entry = entry_path(cache.path(), KEY);
                     let whole = std::fs::read_to_string(&entry).unwrap();
@@ -1239,12 +1330,6 @@ mod tests {
     #[test]
     fn a_generation_that_cannot_be_replayed_elsewhere_is_not_kept() {
         let cache = tempfile::tempdir().unwrap();
-        let mut rewrote = sample();
-        rewrote.rewrote_proof = true;
-        assert!(matches!(
-            store(cache.path(), KEY, &rewrote, &[]).unwrap(),
-            Store::Skipped(_)
-        ));
         let private = PathBuf::from("/worktrees/one/pkg");
         let named = project(
             &[("lakefile.lean", "srcDir := \"/worktrees/one/pkg/lean\"")],
@@ -1300,7 +1385,7 @@ mod tests {
     }
 
     #[test]
-    fn the_package_digest_follows_every_overlay_entry_and_the_layout() {
+    fn the_package_digest_follows_the_overlay_layout_and_the_files_a_render_reads() {
         let temp = tempfile::tempdir().unwrap();
         let package = temp.path().join("pkg");
         let overlay = package.join("lean");
@@ -1323,8 +1408,17 @@ mod tests {
         write(&overlay.join("pkg/A_Proofs/a.lean"), "one");
         assert!(seen.insert(digest(&output)));
         write(&overlay.join("pkg/A_Proofs/a.lean"), "two");
+        assert!(!seen.insert(digest(&output)), "what a proof says");
+        write(&overlay.join("natives/ANatives.lean"), "one");
+        assert!(seen.insert(digest(&output)));
+        write(&overlay.join("natives/ANatives.lean"), "two");
         assert!(seen.insert(digest(&output)));
         write(&overlay.join("native_model_policy.toml"), "");
+        assert!(seen.insert(digest(&output)));
+        write(
+            &overlay.join("native_model_policy.toml"),
+            "[datatype_invariants]",
+        );
         assert!(seen.insert(digest(&output)));
         write(&registry, "loop");
         assert!(seen.insert(digest(&output)));

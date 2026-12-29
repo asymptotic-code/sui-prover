@@ -48,7 +48,8 @@ fn manifest(prog: &crate::ir::Program) -> String {
             fingerprints.insert(("p.M".to_string(), f.name.clone()), "0".repeat(64));
         }
     }
-    super::super::write_obligations_manifest(prog, temp.path(), &fingerprints, &BTreeMap::new())
+    let manifest = super::super::obligations_manifest(prog, &fingerprints).expect("manifest");
+    super::super::write_obligations_manifest(&manifest, temp.path(), &BTreeMap::new())
         .expect("manifest");
     std::fs::read_to_string(temp.path().join("obligations.toml")).unwrap()
 }
