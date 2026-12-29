@@ -849,10 +849,16 @@ fn lean_code_without_comments_and_strings(input: &str) -> String {
             line_comment = true;
             index += 2;
         } else if bytes[index..].starts_with(b"/-") {
-            output[index] = b' ';
-            output[index + 1] = b' ';
+            // Lean reads the character after `/-` with the opener, so in `/-/-`
+            // it opens no second comment and in `/--/` it closes none.
+            let end = (index + 3).min(bytes.len());
+            for byte in &mut output[index..end] {
+                if *byte != b'\n' {
+                    *byte = b' ';
+                }
+            }
             block_depth = 1;
-            index += 2;
+            index = end;
         } else if bytes[index] == b'"' {
             output[index] = b' ';
             string = true;
@@ -4663,6 +4669,10 @@ source = "Pkg::math::bar_spec"
             "def «a--b» := 0 #eval IO.println 1\n",
             "def «a\"» := 0\ninitialize do IO.println 1\n-- \"\n",
             "def «a/-» := 0\ninitialize do IO.println 1\n-- -/\n",
+            "/-/- -/ initialize do IO.println 1\n",
+            "/-/ -/ initialize do IO.println 1\n",
+            "/-\"-/ initialize do IO.println 1\n",
+            "/--/ \" -/ def a := 0\ninitialize do IO.println 1\n-- \"\n",
         ] {
             std::fs::write(&evil, source).unwrap();
             let err = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
@@ -4678,12 +4688,17 @@ source = "Pkg::math::bar_spec"
              @[simp] def init := 0\n\
              -- operations::initialize takes the config; #eval is not used\n\
              /- builtin_initialize and @[init] /- nested -/ are prose here -/\n\
+             /-/- initialize -/\n\
+             /--/ initialize /- nested -/ #eval -/\n\
              def note := \"initialize #eval @[init]\"\n\
              def raw := r#\"@[init] \"initialize\" #eval\"#\n\
              def h' := 'a'\n",
         )
         .unwrap();
         scan_overlay_for_import_time_execution(&overlay).expect("clean overlay passes");
+        for (source, code) in [("/-", "  "), ("/-\n-/x", "  \n  x"), ("/-«-/x", "      x")] {
+            assert_eq!(lean_code_without_comments_and_strings(source), code);
+        }
     }
 
     #[test]
