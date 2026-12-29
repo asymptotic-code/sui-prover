@@ -178,7 +178,7 @@ jobs:
         working-directory: crates/sui-prover
         run: |
           cargo test --lib -- --skip lean::
-          cargo test --bins --test integration --test backend_selection --test check_only
+          cargo test --no-fail-fast --bins --test integration --test backend_selection --test check_only --test extend_module
 
   lean-tests:
     runs-on: macos-latest
@@ -253,6 +253,7 @@ jobs:
           STACKLESS_TEST_IGNORE_DEPS: 1
         run: |
           cargo test -p move-stackless-bytecode --test testsuite -- 'test_runner::conditional_merge_insertion'
+          cargo test --locked -p lambda-boogie-handler handler::tests
 
   token-distribution-specs:
     needs: build-prover

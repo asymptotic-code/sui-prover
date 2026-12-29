@@ -44,7 +44,7 @@ impl PureFunctionAnalysisProcessor {
         Some(format!(
             "Function '{}' can't be used in pure functions.{}",
             func_env.get_full_name_str(),
-            if func_env.module_env.is_target() {
+            if func_env.is_target() {
                 " Try marking it with #[ext(pure)] attribute."
             } else {
                 ""

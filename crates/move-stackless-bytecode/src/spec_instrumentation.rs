@@ -871,12 +871,10 @@ impl<'a> Instrumenter<'a> {
 /// invoked here from the initialize trait function of this processor.
 fn check_modifies(env: &GlobalEnv, targets: &FunctionTargetsHolder) {
     for module_env in env.get_modules() {
-        if module_env.is_target() {
-            for fun_env in module_env.get_functions() {
-                if targets.has_target(&fun_env, &FunctionVariant::Baseline) {
-                    check_caller_callee_modifies_relation(env, targets, &fun_env);
-                    check_opaque_modifies_completeness(env, targets, &fun_env);
-                }
+        for fun_env in module_env.get_functions() {
+            if fun_env.is_target() && targets.has_target(&fun_env, &FunctionVariant::Baseline) {
+                check_caller_callee_modifies_relation(env, targets, &fun_env);
+                check_opaque_modifies_completeness(env, targets, &fun_env);
             }
         }
     }
