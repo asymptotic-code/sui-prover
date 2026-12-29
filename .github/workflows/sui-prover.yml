@@ -178,7 +178,7 @@ jobs:
         working-directory: crates/sui-prover
         run: |
           cargo test --lib -- --skip lean::
-          cargo test --bins --test integration --test backend_selection --test check_only
+          cargo test --no-fail-fast --bins --test integration --test backend_selection --test check_only --test extend_module
 
   lean-tests:
     runs-on: macos-latest
