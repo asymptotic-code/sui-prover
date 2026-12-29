@@ -3448,89 +3448,56 @@ async fn run_proof_audit_with_statement_budget(
     Ok(summary)
 }
 
-/// The modules `source` imports, read from the top of the file as the pinned
-/// Lake and Lean read a header, to where neither reads on. Lake elaborates what
-/// it reads here, and it wants no space after a keyword (`importFoo` imports
-/// `Foo`, `import allFoo` too), so both readings count. `None` when the header
-/// holds a comment or a name this does not read exactly as they do: the file
-/// may then import anything.
-fn lean_source_imports(source: &str) -> Option<Vec<String>> {
-    let mut imports = Vec::new();
-    let mut importing = false;
-    let mut rest = source;
-    loop {
-        rest = rest.trim_start();
-        if rest.starts_with("--") {
-            rest = rest.find('\n').map_or("", |end| &rest[end..]);
-        } else if rest.starts_with("/-") && !rest.starts_with("/--") && !rest.starts_with("/-!") {
-            // Lake and Lean disagree on `--/`, and neither reads the character
-            // after an opener: only a comment with no such edge is followed.
-            let (comment, after) = rest[2..].split_once("-/")?;
-            if comment.contains("/-") || comment.ends_with(['-', '/']) {
+/// The modules `source` can import. The pinned Lake and Lean read a module's
+/// name only after the letters `import`, past blanks, comments and at most one
+/// `all`, and Lake wants no space after either word. So the name after those
+/// letters counts wherever they stand, and no header has to be parsed: one in a
+/// comment or a string only makes the audit read more. `None` when a block
+/// comment or a name that is not plain ASCII follows: the file may then import
+/// anything.
+fn lean_source_imports(source: &str) -> Option<BTreeSet<String>> {
+    let mut imports = BTreeSet::new();
+    for (at, keyword) in source.match_indices("import") {
+        let named = past_line_comments(&source[at + keyword.len()..])?;
+        // `all` is a modifier, or the start of a name.
+        for text in [Some(named), named.strip_prefix("all")]
+            .into_iter()
+            .flatten()
+        {
+            let text = past_line_comments(text)?;
+            let end = text
+                .find(|c: char| !c.is_ascii_alphanumeric() && !"_'!?.".contains(c))
+                .unwrap_or(text.len());
+            let (name, after) = text.split_at(end);
+            if after.starts_with(|c: char| !c.is_ascii()) {
                 return None;
             }
-            rest = after;
-        } else if importing {
-            let (module, after) = leading_module_name(rest)?;
-            if module.is_empty() {
-                return Some(imports);
+            let module = name
+                .split('.')
+                .take_while(|part| part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+                .collect::<Vec<_>>()
+                .join(".");
+            if !module.is_empty() {
+                imports.insert(module);
             }
-            if let Some(modified) = rest.strip_prefix("all") {
-                if module == "all" {
-                    rest = modified;
-                    continue;
-                }
-                let (unmodified, _) = leading_module_name(modified)?;
-                imports.extend((!unmodified.is_empty()).then_some(unmodified));
-            }
-            imports.push(module);
-            importing = false;
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix("import") {
-            importing = true;
-            rest = after;
-        } else if let Some(after) = ["module", "prelude", "public", "meta"]
-            .iter()
-            .find_map(|keyword| rest.strip_prefix(keyword))
-        {
-            rest = after;
-        } else {
-            return Some(imports);
         }
     }
+    Some(imports)
 }
 
-/// The module name `input` starts with, empty when it starts with none, and
-/// what follows it. `None` for a name that is not plain ASCII, quoted or not.
-fn leading_module_name(input: &str) -> Option<(String, &str)> {
-    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '!' | '?');
-    let opens_name = |c: char| c.is_ascii_alphabetic() || c == '_' || !c.is_ascii();
-    let mut name = String::new();
-    let mut rest = input;
-    while rest.starts_with(opens_name) {
-        let component;
-        if let Some(quoted) = rest.strip_prefix('«') {
-            (component, rest) = quoted.split_once('»')?;
-        } else {
-            let end = rest.find(|c| !in_name(c)).unwrap_or(rest.len());
-            (component, rest) = rest.split_at(end);
-            if rest.starts_with(|c: char| !c.is_ascii()) {
-                return None;
-            }
-        }
-        if component.is_empty() || !component.chars().all(in_name) {
+/// `text` past the blanks and line comments it starts with, `None` at a block
+/// comment. A doc comment is a token to Lake and Lean, not a comment.
+fn past_line_comments(mut text: &str) -> Option<&str> {
+    loop {
+        text = text.trim_start();
+        if let Some(comment) = text.strip_prefix("--") {
+            text = comment.find('\n').map_or("", |end| &comment[end..]);
+        } else if text.starts_with("/-") && !text.starts_with("/--") && !text.starts_with("/-!") {
             return None;
-        }
-        if !name.is_empty() {
-            name.push('.');
-        }
-        name.push_str(component);
-        match rest.strip_prefix('.') {
-            Some(next) if next.starts_with(opens_name) => rest = next,
-            _ => break,
+        } else {
+            return Some(text);
         }
     }
-    Some((name, rest))
 }
 
 /// The kernel-rejected modules a theorem's shard reaches through its imports.
@@ -6977,8 +6944,8 @@ obligations = ["bar_correct"]
     const RUNS_AT_IMPORT: &str = "theorem helper : True := trivial\n#eval 1\n";
 
     /// The scan comes before anything is built, and reads every overlay file
-    /// the selected proof can make Lean read, whichever way it gets there. A
-    /// header it cannot follow may lead anywhere, so then it reads them all.
+    /// the selected proof can make Lean read, whichever way it gets there. An
+    /// import it cannot follow may lead anywhere, so then it reads them all.
     #[tokio::test]
     async fn a_selected_audit_refuses_a_forbidden_construct_it_can_reach() {
         let foo = "package/lean/Pkg/Math_Proofs/foo_correct.lean";
@@ -6993,6 +6960,13 @@ obligations = ["bar_correct"]
                 vec![
                     (foo, "import Pkg.Math\nimport Proofs.Mid\n"),
                     ("package/lean/Proofs/Mid.lean", "import Proofs.Helper\n"),
+                    helper,
+                ],
+            ),
+            (
+                "imported after a module named like the modifier before it",
+                vec![
+                    (foo, "module\nimport all all\nimport Proofs.Helper\n"),
                     helper,
                 ],
             ),
@@ -7014,7 +6988,7 @@ obligations = ["bar_correct"]
                 vec![("package/lean/natives/Pkg/MathNatives.lean", RUNS_AT_IMPORT)],
             ),
             (
-                "behind a header the audit cannot follow",
+                "behind an import the audit cannot follow",
                 vec![(foo, "import Pkg.Math\nimport Proofs.«a b»\n"), helper],
             ),
         ] {
@@ -7088,38 +7062,39 @@ obligations = ["bar_correct"]
     }
 
     /// The scan of a selected audit rests on this: an import the pinned Lake or
-    /// Lean reads and this does not is a file nobody scanned.
+    /// Lean reads and this does not is a file nobody scanned. It may name more.
     #[test]
-    fn every_import_of_a_header_is_read() {
-        for (header, imports) in [
+    fn every_import_of_a_file_is_read() {
+        for (source, imports) in [
             (
                 "/- c -/ import Pkg.A import Pkg.B\npublic import all Pkg.C\n\
-                 meta import «Pkg».D -- import Pkg.No\ndef x := \"import Pkg.Str\"\n",
-                vec!["Pkg.A", "Pkg.B", "Pkg.C", "Pkg.D"],
+                 meta import Pkg.D -- import Pkg.E\ndef x := \"import Pkg.F\"\n",
+                vec!["Pkg.A", "Pkg.B", "Pkg.C", "Pkg.D", "Pkg.E", "Pkg.F", "all"],
             ),
-            ("", vec![]),
-            ("/-! import Pkg.No -/\nimport Pkg.No\n", vec![]),
-            ("-- c\n\nprelude\nimport\n  Pkg.A\n", vec!["Pkg.A"]),
-            // The character after an opener is part of no other delimiter.
-            ("/-/ -/ import Pkg.A -/", vec!["Pkg.A"]),
-            // Lake ends a keyword where its letters end.
-            ("importPkg.A\nimport Pkg.B", vec!["Pkg.A", "Pkg.B"]),
-            ("modulepublicimport Pkg.A", vec!["Pkg.A"]),
-            ("import«Pkg».A import Pkg.B#eval 1", vec!["Pkg.A", "Pkg.B"]),
-            // `all` is a modifier to Lake and the start of a name to Lean.
-            ("import allPkg.A import B", vec!["Pkg.A", "allPkg.A", "B"]),
-            ("import all.A import B", vec!["all.A", "B"]),
-            ("import «all» import B", vec!["all", "B"]),
+            ("def important := 0 -- of no import\n/-- c -/", vec!["ant"]),
+            ("import -- c\n\n  Pkg.A", vec!["Pkg.A"]),
+            // Lake ends a word where its letters end, and a name before a dot
+            // no name follows.
+            ("importPkg.A", vec!["Pkg.A"]),
+            ("modulepublicimportallPkg.A", vec!["Pkg.A", "allPkg.A"]),
+            ("import Pkg.A.1 import Pkg.B#eval 1", vec!["Pkg.A", "Pkg.B"]),
+            // The second `all` is a module's name, whatever comes after it.
+            (
+                "module\nimport all all\nimport Proofs.Helper\n",
+                vec!["Proofs.Helper", "all"],
+            ),
         ] {
-            assert_eq!(lean_source_imports(header).unwrap(), imports, "{header:?}");
+            assert_eq!(
+                lean_source_imports(source),
+                Some(imports.into_iter().map(str::to_string).collect()),
+                "{source:?}"
+            );
         }
         for unreadable in [
-            "/-/- -/ import Pkg.A",
-            "/- /- -/ -/ import Pkg.A",
-            "/- --/ import Pkg.A -/",
-            "/- import Pkg.A",
+            "import /- c -/ Pkg.A",
+            "import all /- c -/ Pkg.A",
+            "import «Pkg».A",
             "import Pkg.«a b»",
-            "import Pkg.«A",
             "import Pkgé.A",
         ] {
             assert_eq!(lean_source_imports(unreadable), None, "{unreadable:?}");
