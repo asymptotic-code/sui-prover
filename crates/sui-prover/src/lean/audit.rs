@@ -759,21 +759,42 @@ fn forbidden_z3_trust_construct(input: &str) -> Option<(usize, &'static str)> {
     .min_by_key(|(index, _)| *index)
 }
 
+/// Where Lean cannot read a declaration's name or universes it skips raw text, a
+/// comment opener too, and reads the comment as code.
+fn may_skip_comment_opener(text: &str) -> bool {
+    if let Some(universes) = text.strip_prefix(".{") {
+        let end = universes.find(['}', '{', '-', '\'', '"', '«']);
+        return !end.is_some_and(|end| universes[end..].starts_with('}'));
+    }
+    ["def", "theorem", "opaque", "axiom", "inductive"]
+        .iter()
+        .filter_map(|keyword| text.strip_prefix(keyword))
+        .any(|name| !name.starts_with('\'') && name.trim_start().starts_with(['-', '/', '\'']))
+}
+
 /// `input` with blanks for the text that is a comment however Lean reads the
-/// file. Everything else stays, strings and the tail of a nested comment too, so
-/// a misread here can refuse a file but never hide code.
+/// file. Everything else stays, strings and the tail of a nested comment too: in
+/// doubt a text counts as code, which can refuse a file.
 ///
-/// After a blank Lean always reads `--` and `/-` as a comment, unless it is in a
-/// string, a quoted name or a comment already. Code returns from those only past
-/// a `"`, `{` or `\`, a `»`, a `-/` or the end of a line comment, so the blanks
-/// stop there.
+/// After a blank Lean's own grammar reads `--` and `/-` as a comment, unless it
+/// is in a string, a quoted name or a comment already, or skipped as in
+/// `may_skip_comment_opener`. Code returns from the first three only past a `"`,
+/// `{` or `\`, a `»`, a `-/` or the end of a line comment, so the blanks stop
+/// there; after the last one, or a tab, nothing is blanked any more.
 fn lean_code_without_comments_and_strings(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut output = bytes.to_vec();
+    // At a tab or a lone carriage return Lean gives up what it reads, a doc
+    // comment too, and reads on from there.
+    let bad_blank =
+        |rest: &[u8]| matches!(rest, [b'\t', ..] | [b'\r', ..]) && !rest.starts_with(b"\r\n");
     let mut after_quote = false;
     let mut after_dashes = false;
     let mut index = 0usize;
     while index < bytes.len() {
+        if input.get(index..).is_some_and(may_skip_comment_opener) || bad_blank(&bytes[index..]) {
+            break;
+        }
         let line = bytes[index..].starts_with(b"--");
         let block = bytes[index..].starts_with(b"/-") && !after_dashes;
         after_quote |= bytes[index] == b'"';
@@ -792,14 +813,10 @@ fn lean_code_without_comments_and_strings(input: &str) -> String {
                     end += 2;
                     break;
                 }
-                // At a tab or a lone carriage return Lean gives a doc comment up
-                // and reads on from there.
                 if line && (rest[0] == b'\n' || rest.starts_with(b"-/"))
                     || after_quote && matches!(rest[0], b'"' | b'{' | b'\\')
                     || rest.starts_with("»".as_bytes())
-                    || block
-                        && matches!(rest, [b'\t', ..] | [b'\r', ..])
-                        && !rest.starts_with(b"\r\n")
+                    || block && bad_blank(rest)
                 {
                     break;
                 }
@@ -4572,6 +4589,14 @@ source = "Pkg::math::bar_spec"
             "@[simp /- /- -/ ] -/, init] def runAtImport : IO Unit := pure ()\n",
             "/-\"-/ initialize do IO.println 1\n",
             "/--/ \" -/ def a := 0\ninitialize do IO.println 1\n-- \"\n",
+            "def /--/ : Nat := 0\n#eval IO.println 1\ndef b := 0 -/\n",
+            "def /-- : Nat := 0\n#eval 1\n-/\n",
+            "theorem /-! : True := trivial\n#eval 1\n-/\n",
+            "def f.{u /-- : Nat := 0\n#eval 1\n-/\n",
+            "def/- -/ /-- : Nat := 0\n#eval 1\n-/\n",
+            "def 'a /- : Nat := 0\n#eval 1\n-/\n",
+            "def f.{1 /- : Nat := 0\n#eval 1\n-/\n",
+            "def f.{}\t /- : Nat := 0\n#eval 1\n-/\n",
         ] {
             std::fs::write(&evil, source).unwrap();
             let err = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
@@ -4589,7 +4614,8 @@ source = "Pkg::math::bar_spec"
              /- builtin_initialize and @[init] /- nested -/ are prose here -/\n\
              /--/ initialize and #eval -/\n\
              /-/- initialize -/\n\
-             def h' := 'a'\n",
+             def h' := 'a'\n\
+             theorem h_def' : True := trivial -- initialize\n",
         )
         .unwrap();
         scan_overlay_for_import_time_execution(&overlay).expect("clean overlay passes");
