@@ -133,6 +133,7 @@ impl ReachingDefProcessor {
                 ) if srcs.iter().any(|src| Self::get_propagated_local(*src, state) == source))
             })
         };
+        let no_aliases = BTreeMap::new();
         for (pc, before) in &defs.0 {
             let bytecode = &code[*pc as usize];
             let mut after = before.clone();
@@ -141,7 +142,11 @@ impl ReachingDefProcessor {
                 if !matches!(code[succ as usize], Bytecode::Label(..)) {
                     continue;
                 }
-                let joined = &defs.0[&succ].map;
+                // The code for a loop invariant can stand between a branch and the loop's label. The
+                // branch jumps over it, but the control flow graph does not end the block at the
+                // branch, so the analysis may never visit its other target. Nothing is propagated
+                // there, see `copy_propagation`.
+                let joined = defs.0.get(&succ).map_or(&no_aliases, |state| &state.map);
                 for (local, aliases) in &after.map {
                     // Propagation uses `local` in place of these after the join.
                     let replaced = |other: &TempIndex| {
