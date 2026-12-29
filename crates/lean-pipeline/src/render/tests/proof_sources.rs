@@ -490,8 +490,10 @@ fn a_drift_in_a_multi_obligation_file_still_fails() {
 /// then failed with `ProofStatementDrift`. It is set aside like any other
 /// drift: untouched, out of the `SourceProofs` roots, recorded in
 /// `obligations.toml`.
-#[test]
-fn a_shard_restored_to_an_earlier_statement_during_the_render_is_set_aside() {
+/// A module `Playground.math` with one function and the two theorem
+/// obligations `pow_correct` (its statement decided by `pow_correct`) and
+/// `pow_asserts_correct`.
+fn playground_program(pow_correct: bool) -> crate::ir::Program {
     use crate::ir::{Block, BlockTail, Const, Effects, Expr, Function, FunctionKind, Module};
 
     let mut program = crate::ir::Program::default();
@@ -537,11 +539,19 @@ fn a_shard_restored_to_an_earlier_statement_during_the_render_is_set_aside() {
             value,
         )
     };
-    program.functions.insert(2, theorem("pow_correct", true));
+    program
+        .functions
+        .insert(2, theorem("pow_correct", pow_correct));
     program
         .functions
         .insert(3, theorem("pow_asserts_correct", true));
 
+    program
+}
+
+#[test]
+fn a_shard_restored_to_an_earlier_statement_during_the_render_is_set_aside() {
+    let mut program = playground_program(true);
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("output");
     let source_dir = temp.path().join("lean");
@@ -560,7 +570,7 @@ fn a_shard_restored_to_an_earlier_statement_during_the_render_is_set_aside() {
     .expect("initial render");
     let earlier = std::fs::read(&shard).unwrap();
 
-    program.functions.insert(2, theorem("pow_correct", false));
+    program = playground_program(false);
     std::fs::remove_file(&shard).unwrap();
     let staging = temp.path().join("staging");
     std::fs::create_dir_all(&staging).unwrap();
@@ -577,35 +587,27 @@ fn a_shard_restored_to_an_earlier_statement_during_the_render_is_set_aside() {
     )
     .expect("staging");
     std::fs::write(&shard, &earlier).unwrap();
-    let applied = apply_source_proof_updates(&source_dir, &staged.source_proof_updates)
-        .expect("a drift first seen after staging is set aside, not fatal");
+    let applied =
+        apply_source_proof_updates(&source_dir, &staged.proof_dependent.source_proof_updates)
+            .expect("a drift first seen after staging is set aside, not fatal");
     crate::render::write_proof_dependent_outputs(
-        &program,
         &staging,
         Some(&source_dir),
-        &staged,
+        &staged.proof_dependent,
         Some(&applied),
     )
     .unwrap();
 
     assert_eq!(std::fs::read(&shard).unwrap(), earlier);
     let lakefile = std::fs::read_to_string(staging.join("lakefile.lean")).unwrap();
-    let roots = lakefile
-        .split("lean_lib SourceProofs where")
-        .nth(1)
-        .and_then(|block| {
-            block
-                .lines()
-                .find(|line| line.trim_start().starts_with("roots :="))
-        })
-        .unwrap();
+    let roots = source_proof_roots(&lakefile);
     assert!(
-        !roots.contains("`Playground.Math_Proofs.pow_correct"),
-        "{roots}"
+        !roots.contains(&"Playground.Math_Proofs.pow_correct".to_string()),
+        "{roots:?}"
     );
     assert!(
-        roots.contains("`Playground.Math_Proofs.pow_asserts_correct"),
-        "{roots}"
+        roots.contains(&"Playground.Math_Proofs.pow_asserts_correct".to_string()),
+        "{roots:?}"
     );
     let manifest: toml::Table =
         toml::from_str(&std::fs::read_to_string(staging.join("obligations.toml")).unwrap())
@@ -1429,7 +1431,7 @@ fn a_source_proofs_library_without_a_helpers_directory_still_builds() {
     )
     .unwrap();
     assert!(
-        library.contains("  globs := #[.one `Playground.Math_Proofs.pow_correct]\n"),
+        library.contains("  globs := (sourceProofRoots.map .one)\n"),
         "{library}"
     );
     std::fs::write(
@@ -1448,6 +1450,48 @@ fn a_source_proofs_library_without_a_helpers_directory_still_builds() {
         .current_dir(&output)
         .output()
         .expect("run lake build");
+
+    assert!(
+        output.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A `#[...]` literal of about 1530 roots stopped the lakefile loading
+/// ("maximum recursion depth has been reached"); the roots string does not.
+#[test]
+fn a_source_proofs_library_with_thousands_of_roots_still_loads() {
+    let temp = tempfile::tempdir().unwrap();
+    let overlay = temp.path().join("lean");
+    let output = temp.path().join("output");
+    std::fs::create_dir_all(&output).unwrap();
+    write_proof(
+        &overlay.join("Proofs/Helper.lean"),
+        "theorem helper : True := trivial\n",
+    );
+    let roots = (0..5000)
+        .map(|index| format!("Playground.M{index}_Proofs.foo_correct"))
+        .collect::<Vec<_>>();
+    let library = crate::render::source_proofs_library(&output, &overlay, &roots).unwrap();
+    assert_eq!(source_proof_roots(&library), roots);
+    std::fs::write(
+        output.join("lakefile.lean"),
+        format!("import Lake\nopen Lake DSL\npackage helpers where\n\n{library}"),
+    )
+    .unwrap();
+    std::fs::write(
+        output.join("lean-toolchain"),
+        crate::render::GENERATED_LEAN_TOOLCHAIN,
+    )
+    .unwrap();
+
+    let output = std::process::Command::new("lake")
+        .args(["env", "true"])
+        .current_dir(&output)
+        .output()
+        .expect("run lake env");
 
     assert!(
         output.status.success(),
@@ -1517,5 +1561,203 @@ fn a_seeded_shard_is_the_fixture_foxy_recognises() {
         checked_in,
         "a seeded shard's text changed: update {} and proof_stubs.py",
         fixture.display()
+    );
+}
+
+/// The module names of the `SourceProofs` roots string in a rendered lakefile.
+fn source_proof_roots(lakefile: &str) -> Vec<String> {
+    let line = lakefile
+        .split("def sourceProofRoots")
+        .nth(1)
+        .and_then(|rest| rest.lines().nth(1))
+        .unwrap_or_default();
+    let start = line.find('"').map_or(0, |at| at + 1);
+    let end = line.find("\".splitOn").unwrap_or(start);
+    line[start..end]
+        .split("\\n")
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// A render of `program` into `<package>/output` over the proof overlay
+/// `<package>/lean`, as `sui-prover` renders a package.
+fn render_package(program: &crate::ir::Program, package: &Path) -> crate::render::RenderedProject {
+    let (output, overlay) = (package.join("output"), package.join("lean"));
+    let lemmas = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("lemmas");
+    let lock =
+        crate::render::acquire_render_output_lock(&output, Some(&overlay), Some(&overlay)).unwrap();
+    crate::render::render_program_to_dir_with_policy_locked_and_sidecars(
+        program,
+        &output,
+        Some(&lemmas),
+        None,
+        Some(&overlay),
+        Some(&overlay),
+        crate::render::loop_termination::LoopMode::Proof,
+        None,
+        None,
+        &lock,
+        &[],
+    )
+    .expect("render")
+}
+
+/// The package's part of a generation key, as `sui-prover` reads it.
+fn package_key(package: &Path) -> String {
+    std::fs::create_dir_all(package.join("output")).unwrap();
+    crate::render::generation_cache::package_inputs(
+        &package.join("output"),
+        &package.join("lean"),
+        &package.join("loop_termination.txt"),
+    )
+    .unwrap()
+    .digest()
+}
+
+fn restore_package(
+    cache: &Path,
+    key: &str,
+    package: &Path,
+) -> crate::render::generation_cache::Restore {
+    let (output, overlay) = (package.join("output"), package.join("lean"));
+    let lock =
+        crate::render::acquire_render_output_lock(&output, Some(&overlay), Some(&overlay)).unwrap();
+    crate::render::generation_cache::restore(cache, key, &output, Some(&overlay), &lock)
+        .expect("restore")
+}
+
+fn tree_files(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fn walk(root: &Path, directory: &Path, out: &mut Vec<(PathBuf, Vec<u8>)>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let relative = path.strip_prefix(root).unwrap().to_path_buf();
+                out.push((relative, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    for (relative, contents) in tree_files(from) {
+        std::fs::create_dir_all(to.join(&relative).parent().unwrap()).unwrap();
+        std::fs::write(to.join(&relative), contents).unwrap();
+    }
+}
+
+/// What a proof shard says is not part of the generation key. A hit after a
+/// proof edit applies the proof sources to the overlay as it now is, so it
+/// writes what a fresh render of the edited overlay writes: here one shard was
+/// proved and the other was written for an earlier statement, which a render
+/// sets aside (out of the `SourceProofs` roots, a `proof_drift` row in
+/// `obligations.toml`).
+#[test]
+fn a_hit_after_a_proof_edit_writes_what_a_render_of_the_edit_writes() {
+    use crate::render::generation_cache::{store, Restore, Store};
+
+    let program = playground_program(true);
+    let cache = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (hit, fresh) = (temp.path().join("hit/pkg"), temp.path().join("fresh/pkg"));
+    render_package(&program, &hit);
+    let key = package_key(&hit);
+    let rendered = render_package(&program, &hit);
+    assert!(matches!(
+        store(cache.path(), &key, &rendered, &[]).unwrap(),
+        Store::Stored
+    ));
+
+    let shards = hit.join("lean/Playground/Math_Proofs");
+    let proved = shards.join("pow_asserts_correct.lean");
+    let stub = std::fs::read_to_string(&proved).unwrap();
+    assert!(stub.contains("sorry"), "{stub}");
+    write_proof(&proved, &stub.replace("sorry", "trivial"));
+    let drifted = shards.join("pow_correct.lean");
+    let stub = std::fs::read_to_string(&drifted).unwrap();
+    let recorded = stub
+        .split("sha256=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap()
+        .to_string();
+    write_proof(&drifted, &stub.replace(&recorded, &fingerprint('0')));
+    assert_eq!(package_key(&hit), key, "a proof edit keeps the key");
+
+    copy_tree(&hit.join("lean"), &fresh.join("lean"));
+    render_package(&program, &fresh);
+    assert!(matches!(
+        restore_package(cache.path(), &key, &hit),
+        Restore::Hit
+    ));
+
+    assert_eq!(
+        tree_files(&hit.join("output")),
+        tree_files(&fresh.join("output"))
+    );
+    assert_eq!(
+        tree_files(&hit.join("lean")),
+        tree_files(&fresh.join("lean"))
+    );
+    let lakefile = std::fs::read_to_string(hit.join("output/lakefile.lean")).unwrap();
+    assert!(
+        lakefile.contains("Playground.Math_Proofs.pow_asserts_correct"),
+        "{lakefile}"
+    );
+    assert!(
+        !lakefile.contains("Playground.Math_Proofs.pow_correct"),
+        "{lakefile}"
+    );
+    let obligations = std::fs::read_to_string(hit.join("output/obligations.toml")).unwrap();
+    assert_eq!(
+        obligations.matches("proof_drift = ").count(),
+        1,
+        "{obligations}"
+    );
+}
+
+/// A hit on a package whose shards were never seeded seeds them, as the
+/// render that kept the entry did.
+#[test]
+fn a_hit_seeds_the_proof_shards_a_render_seeds() {
+    use crate::render::generation_cache::{store, Restore, Store};
+
+    let program = playground_program(true);
+    let cache = tempfile::tempdir().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (rendered, hit) = (
+        temp.path().join("rendered/pkg"),
+        temp.path().join("hit/pkg"),
+    );
+    let key = package_key(&rendered);
+    let project = render_package(&program, &rendered);
+    assert!(matches!(
+        store(cache.path(), &key, &project, &[]).unwrap(),
+        Store::Stored
+    ));
+    assert_eq!(package_key(&hit), key);
+
+    assert!(matches!(
+        restore_package(cache.path(), &key, &hit),
+        Restore::Hit
+    ));
+
+    let seeded = tree_files(&hit.join("lean"));
+    assert!(
+        seeded
+            .iter()
+            .any(|(path, _)| path.ends_with("Math_Proofs/pow_correct.lean")),
+        "{seeded:?}"
+    );
+    assert_eq!(seeded, tree_files(&rendered.join("lean")));
+    assert_eq!(
+        tree_files(&hit.join("output")),
+        tree_files(&rendered.join("output"))
     );
 }

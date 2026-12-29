@@ -13,7 +13,7 @@ use super::environment::{
 use super::loop_termination::LoopMode;
 use super::{RenderError, RenderResult};
 
-const POLICY_FILE: &str = "native_model_policy.toml";
+pub(super) const POLICY_FILE: &str = "native_model_policy.toml";
 pub(super) const MANIFEST_FILE: &str = "native_models.toml";
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]

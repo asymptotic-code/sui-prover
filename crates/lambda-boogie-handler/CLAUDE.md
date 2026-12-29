@@ -58,6 +58,7 @@ fn cleanup_processes()
 pub struct ProverHandler {
     redis_client: Option<redis::Client>,
     cache_lifetime_seconds: u64,  // Default: 172800 (2 days)
+    tool_versions: String,        // From /opt/tool-versions
 }
 
 impl ProverHandler {
@@ -67,7 +68,8 @@ impl ProverHandler {
 
 **Key methods**:
 - `new()` - Initialize with optional Redis connection
-- `generate_hash()` - SHA256 of Boogie file (cache key)
+- `generate_hash()` - SHA256 of a string (API key check, cache key)
+- `cache_key()` - SHA256 of the tool versions, the Boogie file and its options
 - `check_cache()` / `cache_result()` - Redis operations
 - `execute_boogie()` - Spawns Boogie process with timeout
 
@@ -169,9 +171,11 @@ concurrency = 4
 ## Caching
 
 - Optional Redis-based caching (graceful degradation if unavailable)
-- Cache key: SHA256 of Boogie file content
+- Cache key: SHA256 of the Boogie and Z3 versions, the Boogie file content and the options, in any order
+- The versions are read from `/opt/tool-versions`, which `Dockerfile.aws` writes at build time; without that file the cache is off
 - Default TTL: 2 days
 - Stores: (stdout, stderr, exit_code) tuple
+- Not stored: a run without Boogie's summary line, one that was killed, or one whose solver died or ran out of memory
 
 ## HTTP Status Codes
 
