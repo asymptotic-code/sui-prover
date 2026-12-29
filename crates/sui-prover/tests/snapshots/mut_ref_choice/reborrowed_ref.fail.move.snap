@@ -1,0 +1,12 @@
+---
+source: crates/sui-prover/tests/integration.rs
+expression: output
+---
+exiting with verification errors
+error: prover::ensures does not hold
+   ┌─ tests/inputs/mut_ref_choice/reborrowed_ref.fail.move:25:5
+   │
+25 │     ensures(x == if (c) 7 else 1);
+   │     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   │
+   =     at tests/inputs/mut_ref_choice/reborrowed_ref.fail.move:23: reborrowed_spec

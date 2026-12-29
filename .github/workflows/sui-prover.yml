@@ -234,6 +234,9 @@ jobs:
       - name: Evaluate writes to container entries against Move
         run: cargo test --locked -p sui-prover --test lean_translate container_entry -- --nocapture
 
+      - name: Evaluate writes through a chosen reference against Move
+        run: cargo test --locked -p sui-prover --test lean_translate chosen_reference -- --nocapture
+
   internal-tests-stackless-bytecode:
     needs: build-prover
     runs-on: macos-latest

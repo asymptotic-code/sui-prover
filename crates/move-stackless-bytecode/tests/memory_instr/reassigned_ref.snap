@@ -1,0 +1,1891 @@
+---
+source: crates/move-stackless-bytecode/tests/testsuite.rs
+---
+============ initial translation from Move ================
+
+[variant baseline]
+fun reassigned_ref::assigned_again_later($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|w: &mut reassigned_ref::Slot, $t4|c: bool, $t5|d: bool) {
+     var $t6|best#1#0: &mut reassigned_ref::Slot
+     var $t7|cur#1#0: &mut reassigned_ref::Slot
+     var $t8: bool
+     var $t9: &mut reassigned_ref::Slot
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: &mut reassigned_ref::Slot
+     var $t12: &mut reassigned_ref::Slot
+     var $t13: &mut reassigned_ref::Slot
+     var $t14: bool
+     var $t15: &mut reassigned_ref::Slot
+     var $t16: &mut reassigned_ref::Slot
+     var $t17: u64
+     var $t18: &mut reassigned_ref::Slot
+     var $t19: &mut u64
+     var $t20: &mut reassigned_ref::Slot
+     var $t21: u64
+     var $t22: &mut reassigned_ref::Slot
+     var $t23: &mut u64
+     var $t24: &mut reassigned_ref::Slot
+     var $t25: u64
+     var $t26: &mut reassigned_ref::Slot
+     var $t27: &mut u64
+     var $t28: &mut reassigned_ref::Slot
+     var $t29: u64
+     var $t30: &mut reassigned_ref::Slot
+     var $t31: &mut u64
+  0: $t8 := move($t4)
+  1: if ($t8) goto 2 else goto 8
+  2: label L1
+  3: $t9 := move($t1)
+  4: destroy($t9)
+  5: $t10 := move($t0)
+  6: $t7 := $t10
+  7: goto 14
+  8: label L0
+  9: $t11 := move($t0)
+ 10: destroy($t11)
+ 11: $t12 := move($t1)
+ 12: $t7 := $t12
+ 13: goto 14
+ 14: label L2
+ 15: $t13 := move($t3)
+ 16: $t6 := $t13
+ 17: $t14 := move($t5)
+ 18: if ($t14) goto 19 else goto 29
+ 19: label L4
+ 20: $t15 := move($t6)
+ 21: destroy($t15)
+ 22: $t16 := move($t7)
+ 23: $t6 := $t16
+ 24: $t17 := 7
+ 25: $t18 := copy($t6)
+ 26: $t19 := borrow_field<reassigned_ref::Slot>.due($t18)
+ 27: write_ref($t19, $t17)
+ 28: goto 33
+ 29: label L3
+ 30: $t20 := move($t7)
+ 31: destroy($t20)
+ 32: goto 33
+ 33: label L5
+ 34: $t21 := 8
+ 35: $t22 := move($t6)
+ 36: $t23 := borrow_field<reassigned_ref::Slot>.paid($t22)
+ 37: write_ref($t23, $t21)
+ 38: $t24 := move($t2)
+ 39: $t7 := $t24
+ 40: $t25 := 3
+ 41: $t26 := copy($t7)
+ 42: $t27 := borrow_field<reassigned_ref::Slot>.paid($t26)
+ 43: write_ref($t27, $t25)
+ 44: $t28 := move($t7)
+ 45: $t6 := $t28
+ 46: $t29 := 1
+ 47: $t30 := move($t6)
+ 48: $t31 := borrow_field<reassigned_ref::Slot>.due($t30)
+ 49: write_ref($t31, $t29)
+ 50: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::borrowed_before($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|c: bool) {
+     var $t4|p#1#0: &mut u64
+     var $t5|r#1#0: &mut reassigned_ref::Slot
+     var $t6: &mut reassigned_ref::Slot
+     var $t7: u64
+     var $t8: &mut reassigned_ref::Slot
+     var $t9: &mut u64
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: &mut u64
+     var $t12: bool
+     var $t13: &mut reassigned_ref::Slot
+     var $t14: &mut reassigned_ref::Slot
+     var $t15: &mut reassigned_ref::Slot
+     var $t16: &mut reassigned_ref::Slot
+     var $t17: u64
+     var $t18: &mut u64
+     var $t19: u64
+     var $t20: &mut reassigned_ref::Slot
+     var $t21: &mut u64
+  0: $t6 := move($t0)
+  1: $t5 := $t6
+  2: $t7 := 1
+  3: $t8 := copy($t5)
+  4: $t9 := borrow_field<reassigned_ref::Slot>.paid($t8)
+  5: write_ref($t9, $t7)
+  6: $t10 := move($t5)
+  7: $t11 := borrow_field<reassigned_ref::Slot>.due($t10)
+  8: $t4 := $t11
+  9: $t12 := move($t3)
+ 10: if ($t12) goto 11 else goto 17
+ 11: label L1
+ 12: $t13 := move($t2)
+ 13: destroy($t13)
+ 14: $t14 := move($t1)
+ 15: $t5 := $t14
+ 16: goto 23
+ 17: label L0
+ 18: $t15 := move($t1)
+ 19: destroy($t15)
+ 20: $t16 := move($t2)
+ 21: $t5 := $t16
+ 22: goto 23
+ 23: label L2
+ 24: $t17 := 7
+ 25: $t18 := move($t4)
+ 26: write_ref($t18, $t17)
+ 27: $t19 := 8
+ 28: $t20 := move($t5)
+ 29: $t21 := borrow_field<reassigned_ref::Slot>.paid($t20)
+ 30: write_ref($t21, $t19)
+ 31: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::copied_before($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|c: bool) {
+     var $t4|r#1#0: &mut reassigned_ref::Slot
+     var $t5|s#1#0: &mut reassigned_ref::Slot
+     var $t6: &mut reassigned_ref::Slot
+     var $t7: u64
+     var $t8: &mut reassigned_ref::Slot
+     var $t9: &mut u64
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: u64
+     var $t12: &mut reassigned_ref::Slot
+     var $t13: &mut u64
+     var $t14: bool
+     var $t15: &mut reassigned_ref::Slot
+     var $t16: &mut reassigned_ref::Slot
+     var $t17: &mut reassigned_ref::Slot
+     var $t18: &mut reassigned_ref::Slot
+     var $t19: u64
+     var $t20: &mut reassigned_ref::Slot
+     var $t21: &mut u64
+     var $t22: u64
+     var $t23: &mut reassigned_ref::Slot
+     var $t24: &mut u64
+  0: $t6 := move($t0)
+  1: $t4 := $t6
+  2: $t7 := 1
+  3: $t8 := copy($t4)
+  4: $t9 := borrow_field<reassigned_ref::Slot>.due($t8)
+  5: write_ref($t9, $t7)
+  6: $t10 := move($t4)
+  7: $t5 := $t10
+  8: $t11 := 2
+  9: $t12 := copy($t5)
+ 10: $t13 := borrow_field<reassigned_ref::Slot>.due($t12)
+ 11: write_ref($t13, $t11)
+ 12: $t14 := move($t3)
+ 13: if ($t14) goto 14 else goto 20
+ 14: label L1
+ 15: $t15 := move($t2)
+ 16: destroy($t15)
+ 17: $t16 := move($t1)
+ 18: $t4 := $t16
+ 19: goto 26
+ 20: label L0
+ 21: $t17 := move($t1)
+ 22: destroy($t17)
+ 23: $t18 := move($t2)
+ 24: $t4 := $t18
+ 25: goto 26
+ 26: label L2
+ 27: $t19 := 3
+ 28: $t20 := move($t4)
+ 29: $t21 := borrow_field<reassigned_ref::Slot>.due($t20)
+ 30: write_ref($t21, $t19)
+ 31: $t22 := 4
+ 32: $t23 := move($t5)
+ 33: $t24 := borrow_field<reassigned_ref::Slot>.paid($t23)
+ 34: write_ref($t24, $t22)
+ 35: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::in_a_loop($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|n: u64) {
+     var $t3|i#1#0: u64
+     var $t4|r#1#0: &mut reassigned_ref::Slot
+     var $t5: &mut reassigned_ref::Slot
+     var $t6: u64
+     var $t7: &mut reassigned_ref::Slot
+     var $t8: &mut u64
+     var $t9: u64
+     var $t10: u64
+     var $t11: u64
+     var $t12: bool
+     var $t13: u64
+     var $t14: &mut reassigned_ref::Slot
+     var $t15: &mut u64
+     var $t16: u64
+     var $t17: u64
+     var $t18: bool
+     var $t19: &mut reassigned_ref::Slot
+     var $t20: &mut reassigned_ref::Slot
+     var $t21: u64
+     var $t22: u64
+     var $t23: u64
+     var $t24: &mut reassigned_ref::Slot
+     var $t25: u64
+     var $t26: &mut reassigned_ref::Slot
+     var $t27: &mut u64
+  0: $t5 := move($t0)
+  1: $t4 := $t5
+  2: $t6 := 7
+  3: $t7 := copy($t4)
+  4: $t8 := borrow_field<reassigned_ref::Slot>.due($t7)
+  5: write_ref($t8, $t6)
+  6: $t9 := 0
+  7: $t3 := $t9
+  8: goto 9
+  9: label L5
+ 10: $t10 := copy($t3)
+ 11: $t11 := copy($t2)
+ 12: $t12 := <($t10, $t11)
+ 13: if ($t12) goto 14 else goto 37
+ 14: label L1
+ 15: goto 16
+ 16: label L2
+ 17: $t13 := copy($t3)
+ 18: $t14 := copy($t4)
+ 19: $t15 := borrow_field<reassigned_ref::Slot>.paid($t14)
+ 20: write_ref($t15, $t13)
+ 21: $t16 := copy($t3)
+ 22: $t17 := 1
+ 23: $t18 := ==($t16, $t17)
+ 24: if ($t18) goto 25 else goto 31
+ 25: label L4
+ 26: $t19 := move($t4)
+ 27: destroy($t19)
+ 28: $t20 := copy($t1)
+ 29: $t4 := $t20
+ 30: goto 31
+ 31: label L3
+ 32: $t21 := move($t3)
+ 33: $t22 := 1
+ 34: $t23 := +($t21, $t22)
+ 35: $t3 := $t23
+ 36: goto 9
+ 37: label L0
+ 38: $t24 := move($t1)
+ 39: destroy($t24)
+ 40: $t25 := 8
+ 41: $t26 := move($t4)
+ 42: $t27 := borrow_field<reassigned_ref::Slot>.paid($t26)
+ 43: write_ref($t27, $t25)
+ 44: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::not_taken_from_another($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|w: &mut reassigned_ref::Slot, $t4|n: &mut u64, $t5|c: bool, $t6|d: bool) {
+     var $t7|s#1#0: &mut reassigned_ref::Slot
+     var $t8|u#1#0: &mut reassigned_ref::Slot
+     var $t9: &mut reassigned_ref::Slot
+     var $t10: bool
+     var $t11: &mut reassigned_ref::Slot
+     var $t12: &mut reassigned_ref::Slot
+     var $t13: bool
+     var $t14: &mut reassigned_ref::Slot
+     var $t15: &mut reassigned_ref::Slot
+     var $t16: &mut reassigned_ref::Slot
+     var $t17: &mut reassigned_ref::Slot
+     var $t18: &mut reassigned_ref::Slot
+     var $t19: &mut reassigned_ref::Slot
+     var $t20: u64
+     var $t21: &mut u64
+     var $t22: &mut reassigned_ref::Slot
+     var $t23: &mut u64
+     var $t24: bool
+     var $t25: &mut reassigned_ref::Slot
+     var $t26: &mut reassigned_ref::Slot
+     var $t27: &mut reassigned_ref::Slot
+     var $t28: &mut reassigned_ref::Slot
+     var $t29: u64
+     var $t30: &mut reassigned_ref::Slot
+     var $t31: &mut u64
+     var $t32: &mut reassigned_ref::Slot
+     var $t33: u64
+     var $t34: &mut reassigned_ref::Slot
+     var $t35: &mut u64
+  0: $t9 := move($t0)
+  1: $t8 := $t9
+  2: $t10 := move($t5)
+  3: if ($t10) goto 4 else goto 32
+  4: label L1
+  5: $t11 := move($t2)
+  6: destroy($t11)
+  7: $t12 := move($t8)
+  8: destroy($t12)
+  9: $t13 := move($t6)
+ 10: if ($t13) goto 11 else goto 19
+ 11: label L3
+ 12: $t14 := move($t3)
+ 13: destroy($t14)
+ 14: $t15 := move($t1)
+ 15: $t7 := $t15
+ 16: $t16 := copy($t7)
+ 17: $t8 := $t16
+ 18: goto 27
+ 19: label L2
+ 20: $t17 := move($t1)
+ 21: destroy($t17)
+ 22: $t18 := move($t3)
+ 23: $t7 := $t18
+ 24: $t19 := copy($t7)
+ 25: $t8 := $t19
+ 26: goto 27
+ 27: label L4
+ 28: $t20 := 1
+ 29: $t21 := move($t4)
+ 30: write_ref($t21, $t20)
+ 31: goto 57
+ 32: label L0
+ 33: $t22 := move($t1)
+ 34: destroy($t22)
+ 35: $t23 := move($t4)
+ 36: destroy($t23)
+ 37: $t24 := move($t6)
+ 38: if ($t24) goto 39 else goto 45
+ 39: label L7
+ 40: $t25 := move($t3)
+ 41: destroy($t25)
+ 42: $t26 := move($t2)
+ 43: $t7 := $t26
+ 44: goto 51
+ 45: label L6
+ 46: $t27 := move($t2)
+ 47: destroy($t27)
+ 48: $t28 := move($t3)
+ 49: $t7 := $t28
+ 50: goto 51
+ 51: label L8
+ 52: $t29 := 7
+ 53: $t30 := copy($t7)
+ 54: $t31 := borrow_field<reassigned_ref::Slot>.due($t30)
+ 55: write_ref($t31, $t29)
+ 56: goto 57
+ 57: label L5
+ 58: $t32 := move($t7)
+ 59: destroy($t32)
+ 60: $t33 := 8
+ 61: $t34 := move($t8)
+ 62: $t35 := borrow_field<reassigned_ref::Slot>.paid($t34)
+ 63: write_ref($t35, $t33)
+ 64: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::part_read_later($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|c: bool): u64 {
+     var $t3|due#1#0: u64
+     var $t4|p#1#0: &mut u64
+     var $t5|r#1#0: &mut reassigned_ref::Slot
+     var $t6: &mut reassigned_ref::Slot
+     var $t7: &mut u64
+     var $t8: u64
+     var $t9: &mut u64
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: &mut u64
+     var $t12: u64
+     var $t13: bool
+     var $t14: &mut reassigned_ref::Slot
+     var $t15: &mut reassigned_ref::Slot
+     var $t16: &mut reassigned_ref::Slot
+     var $t17: u64
+     var $t18: &mut reassigned_ref::Slot
+     var $t19: &mut u64
+     var $t20: u64
+  0: $t6 := copy($t0)
+  1: $t7 := borrow_field<reassigned_ref::Slot>.due($t6)
+  2: $t4 := $t7
+  3: $t8 := 7
+  4: $t9 := copy($t4)
+  5: write_ref($t9, $t8)
+  6: $t10 := move($t0)
+  7: $t5 := $t10
+  8: $t11 := move($t4)
+  9: $t12 := read_ref($t11)
+ 10: $t3 := $t12
+ 11: $t13 := move($t2)
+ 12: if ($t13) goto 13 else goto 19
+ 13: label L1
+ 14: $t14 := move($t5)
+ 15: destroy($t14)
+ 16: $t15 := move($t1)
+ 17: $t5 := $t15
+ 18: goto 23
+ 19: label L0
+ 20: $t16 := move($t1)
+ 21: destroy($t16)
+ 22: goto 23
+ 23: label L2
+ 24: $t17 := 8
+ 25: $t18 := move($t5)
+ 26: $t19 := borrow_field<reassigned_ref::Slot>.paid($t18)
+ 27: write_ref($t19, $t17)
+ 28: $t20 := move($t3)
+ 29: return $t20
+}
+
+
+[variant baseline]
+fun reassigned_ref::reassigned($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|c: bool) {
+     var $t3|r#1#0: &mut reassigned_ref::Slot
+     var $t4: &mut reassigned_ref::Slot
+     var $t5: u64
+     var $t6: &mut reassigned_ref::Slot
+     var $t7: &mut u64
+     var $t8: bool
+     var $t9: &mut reassigned_ref::Slot
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: &mut reassigned_ref::Slot
+     var $t12: u64
+     var $t13: &mut reassigned_ref::Slot
+     var $t14: &mut u64
+  0: $t4 := move($t0)
+  1: $t3 := $t4
+  2: $t5 := 7
+  3: $t6 := copy($t3)
+  4: $t7 := borrow_field<reassigned_ref::Slot>.due($t6)
+  5: write_ref($t7, $t5)
+  6: $t8 := move($t2)
+  7: if ($t8) goto 8 else goto 14
+  8: label L1
+  9: $t9 := move($t3)
+ 10: destroy($t9)
+ 11: $t10 := move($t1)
+ 12: $t3 := $t10
+ 13: goto 18
+ 14: label L0
+ 15: $t11 := move($t1)
+ 16: destroy($t11)
+ 17: goto 18
+ 18: label L2
+ 19: $t12 := 8
+ 20: $t13 := move($t3)
+ 21: $t14 := borrow_field<reassigned_ref::Slot>.paid($t13)
+ 22: write_ref($t14, $t12)
+ 23: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::reassigned_local($t0|c: bool): (reassigned_ref::Slot, reassigned_ref::Slot) {
+     var $t1|r#1#0: &mut reassigned_ref::Slot
+     var $t2|x#1#0: reassigned_ref::Slot
+     var $t3|y#1#0: reassigned_ref::Slot
+     var $t4: u64
+     var $t5: u64
+     var $t6: reassigned_ref::Slot
+     var $t7: u64
+     var $t8: u64
+     var $t9: reassigned_ref::Slot
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: u64
+     var $t12: &mut reassigned_ref::Slot
+     var $t13: &mut u64
+     var $t14: bool
+     var $t15: &mut reassigned_ref::Slot
+     var $t16: &mut reassigned_ref::Slot
+     var $t17: u64
+     var $t18: &mut reassigned_ref::Slot
+     var $t19: &mut u64
+     var $t20: reassigned_ref::Slot
+     var $t21: reassigned_ref::Slot
+  0: $t4 := 1
+  1: $t5 := 0
+  2: $t6 := pack reassigned_ref::Slot($t4, $t5)
+  3: $t2 := $t6
+  4: $t7 := 2
+  5: $t8 := 0
+  6: $t9 := pack reassigned_ref::Slot($t7, $t8)
+  7: $t3 := $t9
+  8: $t10 := borrow_local($t2)
+  9: $t1 := $t10
+ 10: $t11 := 7
+ 11: $t12 := copy($t1)
+ 12: $t13 := borrow_field<reassigned_ref::Slot>.due($t12)
+ 13: write_ref($t13, $t11)
+ 14: $t14 := move($t0)
+ 15: if ($t14) goto 16 else goto 22
+ 16: label L1
+ 17: $t15 := move($t1)
+ 18: destroy($t15)
+ 19: $t16 := borrow_local($t3)
+ 20: $t1 := $t16
+ 21: goto 22
+ 22: label L0
+ 23: $t17 := 8
+ 24: $t18 := move($t1)
+ 25: $t19 := borrow_field<reassigned_ref::Slot>.paid($t18)
+ 26: write_ref($t19, $t17)
+ 27: $t20 := move($t2)
+ 28: $t21 := move($t3)
+ 29: return ($t20, $t21)
+}
+
+
+[variant baseline]
+fun reassigned_ref::source_not_taken_back($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|w: &mut reassigned_ref::Slot, $t4|n: &mut u64, $t5|c: bool, $t6|d: bool, $t7|e: bool): u64 {
+     var $t8|q#1#0: &mut reassigned_ref::Slot
+     var $t9|r#1#0: &mut reassigned_ref::Slot
+     var $t10|s#1#0: &mut reassigned_ref::Slot
+     var $t11: &mut reassigned_ref::Slot
+     var $t12: bool
+     var $t13: &mut reassigned_ref::Slot
+     var $t14: &mut reassigned_ref::Slot
+     var $t15: &mut reassigned_ref::Slot
+     var $t16: &mut reassigned_ref::Slot
+     var $t17: bool
+     var $t18: &mut reassigned_ref::Slot
+     var $t19: bool
+     var $t20: &mut reassigned_ref::Slot
+     var $t21: u64
+     var $t22: &mut reassigned_ref::Slot
+     var $t23: &mut u64
+     var $t24: &mut reassigned_ref::Slot
+     var $t25: &mut reassigned_ref::Slot
+     var $t26: u64
+     var $t27: &mut reassigned_ref::Slot
+     var $t28: &mut u64
+     var $t29: &mut reassigned_ref::Slot
+     var $t30: &mut reassigned_ref::Slot
+     var $t31: u64
+     var $t32: &mut reassigned_ref::Slot
+     var $t33: &mut u64
+     var $t34: &mut reassigned_ref::Slot
+     var $t35: u64
+     var $t36: &mut u64
+     var $t37: &mut reassigned_ref::Slot
+     var $t38: &mut reassigned_ref::Slot
+     var $t39: &mut u64
+     var $t40: &mut reassigned_ref::Slot
+     var $t41: &u64
+     var $t42: u64
+  0: $t11 := move($t0)
+  1: $t9 := $t11
+  2: $t12 := move($t7)
+  3: if ($t12) goto 4 else goto 10
+  4: label L1
+  5: $t13 := move($t9)
+  6: destroy($t13)
+  7: $t14 := move($t1)
+  8: $t9 := $t14
+  9: goto 14
+ 10: label L0
+ 11: $t15 := move($t1)
+ 12: destroy($t15)
+ 13: goto 14
+ 14: label L2
+ 15: $t16 := move($t2)
+ 16: $t8 := $t16
+ 17: $t17 := move($t5)
+ 18: if ($t17) goto 19 else goto 57
+ 19: label L4
+ 20: $t18 := move($t8)
+ 21: destroy($t18)
+ 22: $t19 := move($t6)
+ 23: if ($t19) goto 24 else goto 40
+ 24: label L6
+ 25: $t20 := move($t9)
+ 26: $t10 := $t20
+ 27: $t21 := 7
+ 28: $t22 := copy($t10)
+ 29: $t23 := borrow_field<reassigned_ref::Slot>.due($t22)
+ 30: write_ref($t23, $t21)
+ 31: $t24 := move($t10)
+ 32: $t8 := $t24
+ 33: $t25 := move($t3)
+ 34: $t9 := $t25
+ 35: $t26 := 5
+ 36: $t27 := move($t9)
+ 37: $t28 := borrow_field<reassigned_ref::Slot>.paid($t27)
+ 38: write_ref($t28, $t26)
+ 39: goto 52
+ 40: label L5
+ 41: $t29 := move($t9)
+ 42: destroy($t29)
+ 43: $t30 := move($t3)
+ 44: $t10 := $t30
+ 45: $t31 := 6
+ 46: $t32 := copy($t10)
+ 47: $t33 := borrow_field<reassigned_ref::Slot>.paid($t32)
+ 48: write_ref($t33, $t31)
+ 49: $t34 := move($t10)
+ 50: $t8 := $t34
+ 51: goto 52
+ 52: label L7
+ 53: $t35 := 1
+ 54: $t36 := move($t4)
+ 55: write_ref($t36, $t35)
+ 56: goto 65
+ 57: label L3
+ 58: $t37 := move($t3)
+ 59: destroy($t37)
+ 60: $t38 := move($t9)
+ 61: destroy($t38)
+ 62: $t39 := move($t4)
+ 63: destroy($t39)
+ 64: goto 65
+ 65: label L8
+ 66: $t40 := move($t8)
+ 67: $t41 := borrow_field<reassigned_ref::Slot>.due($t40)
+ 68: $t42 := read_ref($t41)
+ 69: return $t42
+}
+
+
+[variant baseline]
+fun reassigned_ref::source_reassigned($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|w: &mut reassigned_ref::Slot, $t4|c: bool, $t5|d: bool): u64 {
+     var $t6|r#1#0: &mut reassigned_ref::Slot
+     var $t7|s#1#0: &mut reassigned_ref::Slot
+     var $t8: &mut reassigned_ref::Slot
+     var $t9: bool
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: &mut reassigned_ref::Slot
+     var $t12: &mut reassigned_ref::Slot
+     var $t13: &mut reassigned_ref::Slot
+     var $t14: bool
+     var $t15: &mut reassigned_ref::Slot
+     var $t16: &mut reassigned_ref::Slot
+     var $t17: &mut reassigned_ref::Slot
+     var $t18: &mut reassigned_ref::Slot
+     var $t19: &mut reassigned_ref::Slot
+     var $t20: &u64
+     var $t21: u64
+     var $t22: &mut reassigned_ref::Slot
+     var $t23: &u64
+     var $t24: u64
+     var $t25: u64
+  0: $t8 := move($t0)
+  1: $t6 := $t8
+  2: $t9 := move($t4)
+  3: if ($t9) goto 4 else goto 10
+  4: label L1
+  5: $t10 := move($t6)
+  6: destroy($t10)
+  7: $t11 := move($t1)
+  8: $t6 := $t11
+  9: goto 14
+ 10: label L0
+ 11: $t12 := move($t1)
+ 12: destroy($t12)
+ 13: goto 14
+ 14: label L2
+ 15: $t13 := move($t2)
+ 16: $t7 := $t13
+ 17: $t14 := move($t5)
+ 18: if ($t14) goto 19 else goto 27
+ 19: label L4
+ 20: $t15 := move($t7)
+ 21: destroy($t15)
+ 22: $t16 := move($t6)
+ 23: $t7 := $t16
+ 24: $t17 := move($t3)
+ 25: $t6 := $t17
+ 26: goto 31
+ 27: label L3
+ 28: $t18 := move($t3)
+ 29: destroy($t18)
+ 30: goto 31
+ 31: label L5
+ 32: $t19 := move($t6)
+ 33: $t20 := borrow_field<reassigned_ref::Slot>.due($t19)
+ 34: $t21 := read_ref($t20)
+ 35: $t22 := move($t7)
+ 36: $t23 := borrow_field<reassigned_ref::Slot>.due($t22)
+ 37: $t24 := read_ref($t23)
+ 38: $t25 := +($t21, $t24)
+ 39: return $t25
+}
+
+
+[variant baseline]
+fun reassigned_ref::swapped($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot) {
+     var $t2|hi#1#0: &mut reassigned_ref::Slot
+     var $t3|lo#1#0: &mut reassigned_ref::Slot
+     var $t4|t#1#0: &mut reassigned_ref::Slot
+     var $t5: &mut reassigned_ref::Slot
+     var $t6: &mut reassigned_ref::Slot
+     var $t7: u64
+     var $t8: &mut reassigned_ref::Slot
+     var $t9: &mut u64
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: &u64
+     var $t12: u64
+     var $t13: &mut reassigned_ref::Slot
+     var $t14: &u64
+     var $t15: u64
+     var $t16: bool
+     var $t17: &mut reassigned_ref::Slot
+     var $t18: &mut reassigned_ref::Slot
+     var $t19: &mut reassigned_ref::Slot
+     var $t20: u64
+     var $t21: &mut reassigned_ref::Slot
+     var $t22: &mut u64
+     var $t23: u64
+     var $t24: &mut reassigned_ref::Slot
+     var $t25: &mut u64
+  0: $t5 := move($t0)
+  1: $t3 := $t5
+  2: $t6 := move($t1)
+  3: $t2 := $t6
+  4: $t7 := 0
+  5: $t8 := copy($t3)
+  6: $t9 := borrow_field<reassigned_ref::Slot>.paid($t8)
+  7: write_ref($t9, $t7)
+  8: $t10 := copy($t3)
+  9: $t11 := borrow_field<reassigned_ref::Slot>.due($t10)
+ 10: $t12 := read_ref($t11)
+ 11: $t13 := copy($t2)
+ 12: $t14 := borrow_field<reassigned_ref::Slot>.due($t13)
+ 13: $t15 := read_ref($t14)
+ 14: $t16 := >($t12, $t15)
+ 15: if ($t16) goto 16 else goto 24
+ 16: label L1
+ 17: $t17 := move($t3)
+ 18: $t4 := $t17
+ 19: $t18 := move($t2)
+ 20: $t3 := $t18
+ 21: $t19 := move($t4)
+ 22: $t2 := $t19
+ 23: goto 24
+ 24: label L0
+ 25: $t20 := 1
+ 26: $t21 := move($t3)
+ 27: $t22 := borrow_field<reassigned_ref::Slot>.paid($t21)
+ 28: write_ref($t22, $t20)
+ 29: $t23 := 2
+ 30: $t24 := move($t2)
+ 31: $t25 := borrow_field<reassigned_ref::Slot>.paid($t24)
+ 32: write_ref($t25, $t23)
+ 33: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::taken_from_another($t0|a: &mut reassigned_ref::Slot, $t1|b: &mut reassigned_ref::Slot, $t2|w: &mut reassigned_ref::Slot, $t3|n: &mut u64, $t4|c: bool, $t5|d: bool) {
+     var $t6|best#1#0: &mut reassigned_ref::Slot
+     var $t7|cur#1#0: &mut reassigned_ref::Slot
+     var $t8: &mut reassigned_ref::Slot
+     var $t9: bool
+     var $t10: &mut reassigned_ref::Slot
+     var $t11: bool
+     var $t12: &mut reassigned_ref::Slot
+     var $t13: &mut reassigned_ref::Slot
+     var $t14: u64
+     var $t15: &mut reassigned_ref::Slot
+     var $t16: &mut u64
+     var $t17: &mut reassigned_ref::Slot
+     var $t18: &mut reassigned_ref::Slot
+     var $t19: &mut reassigned_ref::Slot
+     var $t20: u64
+     var $t21: &mut reassigned_ref::Slot
+     var $t22: &mut u64
+     var $t23: &mut reassigned_ref::Slot
+     var $t24: u64
+     var $t25: &mut u64
+     var $t26: &mut u64
+     var $t27: &mut reassigned_ref::Slot
+     var $t28: &mut reassigned_ref::Slot
+     var $t29: u64
+     var $t30: &mut reassigned_ref::Slot
+     var $t31: &mut u64
+  0: $t8 := move($t2)
+  1: $t6 := $t8
+  2: $t9 := move($t4)
+  3: if ($t9) goto 4 else goto 38
+  4: label L1
+  5: $t10 := move($t6)
+  6: destroy($t10)
+  7: $t11 := move($t5)
+  8: if ($t11) goto 9 else goto 21
+  9: label L3
+ 10: $t12 := move($t1)
+ 11: destroy($t12)
+ 12: $t13 := move($t0)
+ 13: $t7 := $t13
+ 14: $t14 := 7
+ 15: $t15 := copy($t7)
+ 16: $t16 := borrow_field<reassigned_ref::Slot>.due($t15)
+ 17: write_ref($t16, $t14)
+ 18: $t17 := move($t7)
+ 19: $t6 := $t17
+ 20: goto 33
+ 21: label L2
+ 22: $t18 := move($t0)
+ 23: destroy($t18)
+ 24: $t19 := move($t1)
+ 25: $t7 := $t19
+ 26: $t20 := 9
+ 27: $t21 := copy($t7)
+ 28: $t22 := borrow_field<reassigned_ref::Slot>.due($t21)
+ 29: write_ref($t22, $t20)
+ 30: $t23 := move($t7)
+ 31: $t6 := $t23
+ 32: goto 33
+ 33: label L4
+ 34: $t24 := 1
+ 35: $t25 := move($t3)
+ 36: write_ref($t25, $t24)
+ 37: goto 46
+ 38: label L0
+ 39: $t26 := move($t3)
+ 40: destroy($t26)
+ 41: $t27 := move($t1)
+ 42: destroy($t27)
+ 43: $t28 := move($t0)
+ 44: destroy($t28)
+ 45: goto 46
+ 46: label L5
+ 47: $t29 := 8
+ 48: $t30 := move($t6)
+ 49: $t31 := borrow_field<reassigned_ref::Slot>.paid($t30)
+ 50: write_ref($t31, $t29)
+ 51: return ()
+}
+
+
+[variant baseline]
+native fun prover::__stub_placeholder();
+
+
+[variant baseline]
+native fun ghost::__stub_placeholder();
+
+
+[variant baseline]
+native fun log::__stub_placeholder();
+
+============ after pipeline `memory_instr` ================
+
+[variant baseline]
+fun reassigned_ref::assigned_again_later($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|w: &mut reassigned_ref::Slot, $t4|c: bool, $t5|d: bool) {
+     var $t6|best#1#0: &mut reassigned_ref::Slot
+     var $t7|cur#1#0: &mut reassigned_ref::Slot
+     var $t8: u64
+     var $t9: &mut u64
+     var $t10: u64
+     var $t11: &mut u64
+     var $t12: u64
+     var $t13: &mut u64
+     var $t14: u64
+     var $t15: &mut u64
+     var $t16: bool
+     var $t17: bool
+     var $t18: bool
+     var $t19: bool
+     var $t20: bool
+     var $t21: bool
+     var $t22: bool
+     var $t23: bool
+     var $t24: bool
+  0: if ($t4) goto 1 else goto 5
+  1: label L1
+  2: destroy($t1)
+  3: $t7 := $t0
+  4: goto 8
+  5: label L0
+  6: destroy($t0)
+  7: $t7 := $t1
+  8: label L2
+  9: $t6 := $t3
+ 10: if ($t5) goto 11 else goto 24
+ 11: label L6
+ 12: write_back[Reference($t3)@]($t6)
+ 13: trace_local[w]($t3)
+ 14: destroy($t6)
+ 15: label L4
+ 16: destroy($t3)
+ 17: $t8 := 7
+ 18: $t9 := borrow_field<reassigned_ref::Slot>.due($t7)
+ 19: write_ref($t9, $t8)
+ 20: write_back[Reference($t7).due (u64)]($t9)
+ 21: trace_local[cur#1#0]($t7)
+ 22: $t6 := $t7
+ 23: goto 38
+ 24: label L3
+ 25: $t16 := is_parent[Reference($t0)@]($t7)
+ 26: if ($t16) goto 27 else goto 30
+ 27: label L7
+ 28: write_back[Reference($t0)@]($t7)
+ 29: trace_local[x]($t0)
+ 30: label L8
+ 31: $t17 := is_parent[Reference($t1)@]($t7)
+ 32: if ($t17) goto 33 else goto 36
+ 33: label L9
+ 34: write_back[Reference($t1)@]($t7)
+ 35: trace_local[y]($t1)
+ 36: label L10
+ 37: destroy($t7)
+ 38: label L5
+ 39: $t10 := 8
+ 40: $t11 := borrow_field<reassigned_ref::Slot>.paid($t6)
+ 41: write_ref($t11, $t10)
+ 42: $t18 := is_parent[Reference($t3)@]($t6)
+ 43: if ($t18) goto 44 else goto 49
+ 44: label L11
+ 45: write_back[Reference($t6).paid (u64)]($t11)
+ 46: trace_local[best#1#0]($t6)
+ 47: write_back[Reference($t3)@]($t6)
+ 48: trace_local[w]($t3)
+ 49: label L12
+ 50: $t19 := is_parent[Reference($t7)@]($t6)
+ 51: $t20 := is_parent[Reference($t0)@]($t7)
+ 52: $t21 := &&($t19, $t20)
+ 53: if ($t21) goto 54 else goto 61
+ 54: label L13
+ 55: write_back[Reference($t6).paid (u64)]($t11)
+ 56: trace_local[best#1#0]($t6)
+ 57: write_back[Reference($t7)@]($t6)
+ 58: trace_local[cur#1#0]($t7)
+ 59: write_back[Reference($t0)@]($t7)
+ 60: trace_local[x]($t0)
+ 61: label L14
+ 62: $t22 := is_parent[Reference($t7)@]($t6)
+ 63: $t23 := is_parent[Reference($t1)@]($t7)
+ 64: $t24 := &&($t22, $t23)
+ 65: if ($t24) goto 66 else goto 73
+ 66: label L15
+ 67: write_back[Reference($t6).paid (u64)]($t11)
+ 68: trace_local[best#1#0]($t6)
+ 69: write_back[Reference($t7)@]($t6)
+ 70: trace_local[cur#1#0]($t7)
+ 71: write_back[Reference($t1)@]($t7)
+ 72: trace_local[y]($t1)
+ 73: label L16
+ 74: $t12 := 3
+ 75: $t13 := borrow_field<reassigned_ref::Slot>.paid($t2)
+ 76: write_ref($t13, $t12)
+ 77: write_back[Reference($t2).paid (u64)]($t13)
+ 78: trace_local[z]($t2)
+ 79: $t14 := 1
+ 80: $t15 := borrow_field<reassigned_ref::Slot>.due($t2)
+ 81: write_ref($t15, $t14)
+ 82: write_back[Reference($t2).due (u64)]($t15)
+ 83: trace_local[z]($t2)
+ 84: trace_local[x]($t0)
+ 85: trace_local[y]($t1)
+ 86: trace_local[z]($t2)
+ 87: trace_local[w]($t3)
+ 88: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::borrowed_before($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|c: bool) {
+     var $t4|p#1#0: &mut u64
+     var $t5|r#1#0: &mut reassigned_ref::Slot
+     var $t6: u64
+     var $t7: &mut u64
+     var $t8: &mut u64
+     var $t9: u64
+     var $t10: u64
+     var $t11: &mut u64
+     var $t12: bool
+     var $t13: bool
+  0: $t6 := 1
+  1: $t7 := borrow_field<reassigned_ref::Slot>.paid($t0)
+  2: write_ref($t7, $t6)
+  3: write_back[Reference($t0).paid (u64)]($t7)
+  4: trace_local[x]($t0)
+  5: $t8 := borrow_field<reassigned_ref::Slot>.due($t0)
+  6: if ($t3) goto 7 else goto 11
+  7: label L1
+  8: destroy($t2)
+  9: $t5 := $t1
+ 10: goto 14
+ 11: label L0
+ 12: destroy($t1)
+ 13: $t5 := $t2
+ 14: label L2
+ 15: $t9 := 7
+ 16: write_ref($t8, $t9)
+ 17: write_back[Reference($t0).due (u64)]($t8)
+ 18: trace_local[x]($t0)
+ 19: $t10 := 8
+ 20: $t11 := borrow_field<reassigned_ref::Slot>.paid($t5)
+ 21: write_ref($t11, $t10)
+ 22: $t12 := is_parent[Reference($t1)@]($t5)
+ 23: if ($t12) goto 24 else goto 29
+ 24: label L3
+ 25: write_back[Reference($t5).paid (u64)]($t11)
+ 26: trace_local[r#1#0]($t5)
+ 27: write_back[Reference($t1)@]($t5)
+ 28: trace_local[y]($t1)
+ 29: label L4
+ 30: $t13 := is_parent[Reference($t2)@]($t5)
+ 31: if ($t13) goto 32 else goto 37
+ 32: label L5
+ 33: write_back[Reference($t5).paid (u64)]($t11)
+ 34: trace_local[r#1#0]($t5)
+ 35: write_back[Reference($t2)@]($t5)
+ 36: trace_local[z]($t2)
+ 37: label L6
+ 38: trace_local[x]($t0)
+ 39: trace_local[y]($t1)
+ 40: trace_local[z]($t2)
+ 41: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::copied_before($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|c: bool) {
+     var $t4|r#1#0: &mut reassigned_ref::Slot
+     var $t5|s#1#0: &mut reassigned_ref::Slot
+     var $t6: u64
+     var $t7: &mut u64
+     var $t8: u64
+     var $t9: &mut u64
+     var $t10: u64
+     var $t11: &mut u64
+     var $t12: u64
+     var $t13: &mut u64
+     var $t14: bool
+     var $t15: bool
+  0: $t6 := 1
+  1: $t7 := borrow_field<reassigned_ref::Slot>.due($t0)
+  2: write_ref($t7, $t6)
+  3: write_back[Reference($t0).due (u64)]($t7)
+  4: trace_local[x]($t0)
+  5: $t8 := 2
+  6: $t9 := borrow_field<reassigned_ref::Slot>.due($t0)
+  7: write_ref($t9, $t8)
+  8: write_back[Reference($t0).due (u64)]($t9)
+  9: trace_local[x]($t0)
+ 10: if ($t3) goto 11 else goto 15
+ 11: label L1
+ 12: destroy($t2)
+ 13: $t4 := $t1
+ 14: goto 18
+ 15: label L0
+ 16: destroy($t1)
+ 17: $t4 := $t2
+ 18: label L2
+ 19: $t10 := 3
+ 20: $t11 := borrow_field<reassigned_ref::Slot>.due($t4)
+ 21: write_ref($t11, $t10)
+ 22: $t14 := is_parent[Reference($t1)@]($t4)
+ 23: if ($t14) goto 24 else goto 29
+ 24: label L3
+ 25: write_back[Reference($t4).due (u64)]($t11)
+ 26: trace_local[r#1#0]($t4)
+ 27: write_back[Reference($t1)@]($t4)
+ 28: trace_local[y]($t1)
+ 29: label L4
+ 30: $t15 := is_parent[Reference($t2)@]($t4)
+ 31: if ($t15) goto 32 else goto 37
+ 32: label L5
+ 33: write_back[Reference($t4).due (u64)]($t11)
+ 34: trace_local[r#1#0]($t4)
+ 35: write_back[Reference($t2)@]($t4)
+ 36: trace_local[z]($t2)
+ 37: label L6
+ 38: $t12 := 4
+ 39: $t13 := borrow_field<reassigned_ref::Slot>.paid($t0)
+ 40: write_ref($t13, $t12)
+ 41: write_back[Reference($t0).paid (u64)]($t13)
+ 42: trace_local[x]($t0)
+ 43: trace_local[x]($t0)
+ 44: trace_local[y]($t1)
+ 45: trace_local[z]($t2)
+ 46: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::in_a_loop($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|n: u64) {
+     var $t3|i#1#0: u64
+     var $t4|r#1#0: &mut reassigned_ref::Slot
+     var $t5: u64
+     var $t6: &mut u64
+     var $t7: u64
+     var $t8: bool
+     var $t9: &mut u64
+     var $t10: u64
+     var $t11: bool
+     var $t12: u64
+     var $t13: u64
+     var $t14: &mut u64
+     var $t15: bool
+     var $t16: bool
+     var $t17: bool
+     var $t18: bool
+  0: $t5 := 7
+  1: $t6 := borrow_field<reassigned_ref::Slot>.due($t0)
+  2: write_ref($t6, $t5)
+  3: write_back[Reference($t0).due (u64)]($t6)
+  4: trace_local[x]($t0)
+  5: $t7 := 0
+  6: $t3 := $t7
+  7: $t4 := $t0
+  8: label L5
+  9: $t8 := <($t3, $t2)
+ 10: if ($t8) goto 11 else goto 39
+ 11: label L1
+ 12: label L2
+ 13: $t9 := borrow_field<reassigned_ref::Slot>.paid($t4)
+ 14: write_ref($t9, $t3)
+ 15: write_back[Reference($t4).paid (u64)]($t9)
+ 16: trace_local[r#1#0]($t4)
+ 17: $t10 := 1
+ 18: $t11 := ==($t3, $t10)
+ 19: if ($t11) goto 20 else goto 35
+ 20: label L4
+ 21: $t15 := is_parent[Reference($t0)@]($t4)
+ 22: if ($t15) goto 23 else goto 26
+ 23: label L6
+ 24: write_back[Reference($t0)@]($t4)
+ 25: trace_local[x]($t0)
+ 26: label L7
+ 27: $t16 := is_parent[Reference($t1)@]($t4)
+ 28: if ($t16) goto 29 else goto 32
+ 29: label L8
+ 30: write_back[Reference($t1)@]($t4)
+ 31: trace_local[y]($t1)
+ 32: label L9
+ 33: destroy($t4)
+ 34: $t4 := $t1
+ 35: label L3
+ 36: $t12 := 1
+ 37: $t3 := +($t3, $t12)
+ 38: goto 8
+ 39: label L0
+ 40: destroy($t1)
+ 41: $t13 := 8
+ 42: $t14 := borrow_field<reassigned_ref::Slot>.paid($t4)
+ 43: write_ref($t14, $t13)
+ 44: $t17 := is_parent[Reference($t0)@]($t4)
+ 45: if ($t17) goto 46 else goto 51
+ 46: label L10
+ 47: write_back[Reference($t4).paid (u64)]($t14)
+ 48: trace_local[r#1#0]($t4)
+ 49: write_back[Reference($t0)@]($t4)
+ 50: trace_local[x]($t0)
+ 51: label L11
+ 52: $t18 := is_parent[Reference($t1)@]($t4)
+ 53: if ($t18) goto 54 else goto 59
+ 54: label L12
+ 55: write_back[Reference($t4).paid (u64)]($t14)
+ 56: trace_local[r#1#0]($t4)
+ 57: write_back[Reference($t1)@]($t4)
+ 58: trace_local[y]($t1)
+ 59: label L13
+ 60: trace_local[x]($t0)
+ 61: trace_local[y]($t1)
+ 62: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::not_taken_from_another($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|w: &mut reassigned_ref::Slot, $t4|n: &mut u64, $t5|c: bool, $t6|d: bool) {
+     var $t7|s#1#0: &mut reassigned_ref::Slot
+     var $t8|u#1#0: &mut reassigned_ref::Slot
+     var $t9: u64
+     var $t10: u64
+     var $t11: &mut u64
+     var $t12: u64
+     var $t13: &mut u64
+     var $t14: bool
+     var $t15: bool
+     var $t16: bool
+     var $t17: bool
+     var $t18: bool
+     var $t19: bool
+  0: $t8 := $t0
+  1: if ($t5) goto 2 else goto 23
+  2: label L9
+  3: write_back[Reference($t0)@]($t8)
+  4: trace_local[x]($t0)
+  5: destroy($t8)
+  6: label L1
+  7: destroy($t2)
+  8: destroy($t0)
+  9: if ($t6) goto 10 else goto 15
+ 10: label L3
+ 11: destroy($t3)
+ 12: $t7 := $t1
+ 13: $t8 := $t1
+ 14: goto 19
+ 15: label L2
+ 16: destroy($t1)
+ 17: $t7 := $t3
+ 18: $t8 := $t3
+ 19: label L4
+ 20: $t9 := 1
+ 21: write_ref($t4, $t9)
+ 22: goto 40
+ 23: label L0
+ 24: destroy($t1)
+ 25: destroy($t4)
+ 26: if ($t6) goto 27 else goto 31
+ 27: label L7
+ 28: destroy($t3)
+ 29: $t7 := $t2
+ 30: goto 34
+ 31: label L6
+ 32: destroy($t2)
+ 33: $t7 := $t3
+ 34: label L8
+ 35: $t10 := 7
+ 36: $t11 := borrow_field<reassigned_ref::Slot>.due($t7)
+ 37: write_ref($t11, $t10)
+ 38: write_back[Reference($t7).due (u64)]($t11)
+ 39: trace_local[s#1#0]($t7)
+ 40: label L5
+ 41: $t14 := is_parent[Reference($t1)@]($t7)
+ 42: if ($t14) goto 43 else goto 46
+ 43: label L10
+ 44: write_back[Reference($t1)@]($t7)
+ 45: trace_local[y]($t1)
+ 46: label L11
+ 47: $t15 := is_parent[Reference($t2)@]($t7)
+ 48: if ($t15) goto 49 else goto 52
+ 49: label L12
+ 50: write_back[Reference($t2)@]($t7)
+ 51: trace_local[z]($t2)
+ 52: label L13
+ 53: $t16 := is_parent[Reference($t3)@]($t7)
+ 54: if ($t16) goto 55 else goto 58
+ 55: label L14
+ 56: write_back[Reference($t3)@]($t7)
+ 57: trace_local[w]($t3)
+ 58: label L15
+ 59: destroy($t7)
+ 60: $t12 := 8
+ 61: $t13 := borrow_field<reassigned_ref::Slot>.paid($t8)
+ 62: write_ref($t13, $t12)
+ 63: $t17 := is_parent[Reference($t0)@]($t8)
+ 64: if ($t17) goto 65 else goto 70
+ 65: label L16
+ 66: write_back[Reference($t8).paid (u64)]($t13)
+ 67: trace_local[u#1#0]($t8)
+ 68: write_back[Reference($t0)@]($t8)
+ 69: trace_local[x]($t0)
+ 70: label L17
+ 71: $t18 := is_parent[Reference($t1)@]($t8)
+ 72: if ($t18) goto 73 else goto 78
+ 73: label L18
+ 74: write_back[Reference($t8).paid (u64)]($t13)
+ 75: trace_local[u#1#0]($t8)
+ 76: write_back[Reference($t1)@]($t8)
+ 77: trace_local[y]($t1)
+ 78: label L19
+ 79: $t19 := is_parent[Reference($t3)@]($t8)
+ 80: if ($t19) goto 81 else goto 86
+ 81: label L20
+ 82: write_back[Reference($t8).paid (u64)]($t13)
+ 83: trace_local[u#1#0]($t8)
+ 84: write_back[Reference($t3)@]($t8)
+ 85: trace_local[w]($t3)
+ 86: label L21
+ 87: trace_local[x]($t0)
+ 88: trace_local[y]($t1)
+ 89: trace_local[z]($t2)
+ 90: trace_local[w]($t3)
+ 91: trace_local[n]($t4)
+ 92: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::part_read_later($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|c: bool): u64 {
+     var $t3|due#1#0: u64
+     var $t4|p#1#0: &mut u64
+     var $t5|r#1#0: &mut reassigned_ref::Slot
+     var $t6: &mut u64
+     var $t7: u64
+     var $t8: u64
+     var $t9: u64
+     var $t10: &mut u64
+     var $t11: bool
+     var $t12: bool
+  0: $t6 := borrow_field<reassigned_ref::Slot>.due($t0)
+  1: $t7 := 7
+  2: write_ref($t6, $t7)
+  3: $t5 := $t0
+  4: $t8 := read_ref($t6)
+  5: write_back[Reference($t0).due (u64)]($t6)
+  6: trace_local[x]($t0)
+  7: if ($t2) goto 8 else goto 16
+  8: label L3
+  9: write_back[Reference($t0)@]($t5)
+ 10: trace_local[x]($t0)
+ 11: destroy($t5)
+ 12: label L1
+ 13: destroy($t0)
+ 14: $t5 := $t1
+ 15: goto 18
+ 16: label L0
+ 17: destroy($t1)
+ 18: label L2
+ 19: $t9 := 8
+ 20: $t10 := borrow_field<reassigned_ref::Slot>.paid($t5)
+ 21: write_ref($t10, $t9)
+ 22: $t11 := is_parent[Reference($t0)@]($t5)
+ 23: if ($t11) goto 24 else goto 29
+ 24: label L4
+ 25: write_back[Reference($t5).paid (u64)]($t10)
+ 26: trace_local[r#1#0]($t5)
+ 27: write_back[Reference($t0)@]($t5)
+ 28: trace_local[x]($t0)
+ 29: label L5
+ 30: $t12 := is_parent[Reference($t1)@]($t5)
+ 31: if ($t12) goto 32 else goto 37
+ 32: label L6
+ 33: write_back[Reference($t5).paid (u64)]($t10)
+ 34: trace_local[r#1#0]($t5)
+ 35: write_back[Reference($t1)@]($t5)
+ 36: trace_local[y]($t1)
+ 37: label L7
+ 38: trace_local[x]($t0)
+ 39: trace_local[y]($t1)
+ 40: return $t8
+}
+
+
+[variant baseline]
+fun reassigned_ref::reassigned($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|c: bool) {
+     var $t3|r#1#0: &mut reassigned_ref::Slot
+     var $t4: u64
+     var $t5: &mut u64
+     var $t6: u64
+     var $t7: &mut u64
+     var $t8: bool
+     var $t9: bool
+  0: $t4 := 7
+  1: $t5 := borrow_field<reassigned_ref::Slot>.due($t0)
+  2: write_ref($t5, $t4)
+  3: write_back[Reference($t0).due (u64)]($t5)
+  4: trace_local[x]($t0)
+  5: if ($t2) goto 6 else goto 10
+  6: label L1
+  7: destroy($t0)
+  8: $t3 := $t1
+  9: goto 13
+ 10: label L0
+ 11: destroy($t1)
+ 12: $t3 := $t0
+ 13: label L2
+ 14: $t6 := 8
+ 15: $t7 := borrow_field<reassigned_ref::Slot>.paid($t3)
+ 16: write_ref($t7, $t6)
+ 17: $t8 := is_parent[Reference($t0)@]($t3)
+ 18: if ($t8) goto 19 else goto 24
+ 19: label L3
+ 20: write_back[Reference($t3).paid (u64)]($t7)
+ 21: trace_local[r#1#0]($t3)
+ 22: write_back[Reference($t0)@]($t3)
+ 23: trace_local[x]($t0)
+ 24: label L4
+ 25: $t9 := is_parent[Reference($t1)@]($t3)
+ 26: if ($t9) goto 27 else goto 32
+ 27: label L5
+ 28: write_back[Reference($t3).paid (u64)]($t7)
+ 29: trace_local[r#1#0]($t3)
+ 30: write_back[Reference($t1)@]($t3)
+ 31: trace_local[y]($t1)
+ 32: label L6
+ 33: trace_local[x]($t0)
+ 34: trace_local[y]($t1)
+ 35: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::reassigned_local($t0|c: bool): (reassigned_ref::Slot, reassigned_ref::Slot) {
+     var $t1|r#1#0: &mut reassigned_ref::Slot
+     var $t2|x#1#0: reassigned_ref::Slot
+     var $t3|y#1#0: reassigned_ref::Slot
+     var $t4: u64
+     var $t5: u64
+     var $t6: u64
+     var $t7: u64
+     var $t8: &mut reassigned_ref::Slot
+     var $t9: u64
+     var $t10: &mut u64
+     var $t11: &mut reassigned_ref::Slot
+     var $t12: u64
+     var $t13: &mut u64
+     var $t14: reassigned_ref::Slot
+     var $t15: reassigned_ref::Slot
+     var $t16: bool
+     var $t17: bool
+  0: $t4 := 1
+  1: $t5 := 0
+  2: $t2 := pack reassigned_ref::Slot($t4, $t5)
+  3: $t6 := 2
+  4: $t7 := 0
+  5: $t3 := pack reassigned_ref::Slot($t6, $t7)
+  6: $t8 := borrow_local($t2)
+  7: $t9 := 7
+  8: $t10 := borrow_field<reassigned_ref::Slot>.due($t8)
+  9: write_ref($t10, $t9)
+ 10: write_back[Reference($t8).due (u64)]($t10)
+ 11: $t1 := $t8
+ 12: if ($t0) goto 13 else goto 17
+ 13: label L2
+ 14: write_back[Reference($t8)@]($t1)
+ 15: destroy($t1)
+ 16: goto 20
+ 17: label L3
+ 18: destroy($t8)
+ 19: goto 26
+ 20: label L1
+ 21: write_back[LocalRoot($t2)@]($t8)
+ 22: trace_local[x#1#0]($t2)
+ 23: destroy($t8)
+ 24: $t11 := borrow_local($t3)
+ 25: $t1 := $t11
+ 26: label L0
+ 27: $t12 := 8
+ 28: $t13 := borrow_field<reassigned_ref::Slot>.paid($t1)
+ 29: write_ref($t13, $t12)
+ 30: $t16 := is_parent[Reference($t8)@]($t1)
+ 31: if ($t16) goto 32 else goto 38
+ 32: label L4
+ 33: write_back[Reference($t1).paid (u64)]($t13)
+ 34: trace_local[r#1#0]($t1)
+ 35: write_back[Reference($t8)@]($t1)
+ 36: write_back[LocalRoot($t2)@]($t8)
+ 37: trace_local[x#1#0]($t2)
+ 38: label L5
+ 39: $t17 := is_parent[Reference($t11)@]($t1)
+ 40: if ($t17) goto 41 else goto 47
+ 41: label L6
+ 42: write_back[Reference($t1).paid (u64)]($t13)
+ 43: trace_local[r#1#0]($t1)
+ 44: write_back[Reference($t11)@]($t1)
+ 45: write_back[LocalRoot($t3)@]($t11)
+ 46: trace_local[y#1#0]($t3)
+ 47: label L7
+ 48: $t14 := move($t2)
+ 49: $t15 := move($t3)
+ 50: return ($t14, $t15)
+}
+
+
+[variant baseline]
+fun reassigned_ref::source_not_taken_back($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|w: &mut reassigned_ref::Slot, $t4|n: &mut u64, $t5|c: bool, $t6|d: bool, $t7|e: bool): u64 {
+     var $t8|q#1#0: &mut reassigned_ref::Slot
+     var $t9|r#1#0: &mut reassigned_ref::Slot
+     var $t10|s#1#0: &mut reassigned_ref::Slot
+     var $t11: u64
+     var $t12: &mut u64
+     var $t13: u64
+     var $t14: &mut u64
+     var $t15: u64
+     var $t16: &mut u64
+     var $t17: u64
+     var $t18: u64
+     var $t19: bool
+     var $t20: bool
+     var $t21: bool
+     var $t22: bool
+     var $t23: bool
+     var $t24: bool
+     var $t25: bool
+     var $t26: bool
+     var $t27: bool
+     var $t28: bool
+     var $t29: bool
+     var $t30: bool
+  0: $t9 := $t0
+  1: if ($t7) goto 2 else goto 10
+  2: label L9
+  3: write_back[Reference($t0)@]($t9)
+  4: trace_local[x]($t0)
+  5: destroy($t9)
+  6: label L1
+  7: destroy($t0)
+  8: $t9 := $t1
+  9: goto 12
+ 10: label L0
+ 11: destroy($t1)
+ 12: label L2
+ 13: $t8 := $t2
+ 14: if ($t5) goto 15 else goto 59
+ 15: label L10
+ 16: write_back[Reference($t2)@]($t8)
+ 17: trace_local[z]($t2)
+ 18: destroy($t8)
+ 19: label L4
+ 20: destroy($t2)
+ 21: if ($t6) goto 22 else goto 35
+ 22: label L6
+ 23: $t11 := 7
+ 24: $t12 := borrow_field<reassigned_ref::Slot>.due($t9)
+ 25: write_ref($t12, $t11)
+ 26: write_back[Reference($t9).due (u64)]($t12)
+ 27: trace_local[r#1#0]($t9)
+ 28: $t8 := $t9
+ 29: $t13 := 5
+ 30: $t14 := borrow_field<reassigned_ref::Slot>.paid($t3)
+ 31: write_ref($t14, $t13)
+ 32: write_back[Reference($t3).paid (u64)]($t14)
+ 33: trace_local[w]($t3)
+ 34: goto 55
+ 35: label L5
+ 36: $t19 := is_parent[Reference($t0)@]($t9)
+ 37: if ($t19) goto 38 else goto 41
+ 38: label L11
+ 39: write_back[Reference($t0)@]($t9)
+ 40: trace_local[x]($t0)
+ 41: label L12
+ 42: $t20 := is_parent[Reference($t1)@]($t9)
+ 43: if ($t20) goto 44 else goto 47
+ 44: label L13
+ 45: write_back[Reference($t1)@]($t9)
+ 46: trace_local[y]($t1)
+ 47: label L14
+ 48: destroy($t9)
+ 49: $t15 := 6
+ 50: $t16 := borrow_field<reassigned_ref::Slot>.paid($t3)
+ 51: write_ref($t16, $t15)
+ 52: write_back[Reference($t3).paid (u64)]($t16)
+ 53: trace_local[w]($t3)
+ 54: $t8 := $t3
+ 55: label L7
+ 56: $t17 := 1
+ 57: write_ref($t4, $t17)
+ 58: goto 75
+ 59: label L3
+ 60: destroy($t3)
+ 61: $t21 := is_parent[Reference($t0)@]($t9)
+ 62: if ($t21) goto 63 else goto 66
+ 63: label L15
+ 64: write_back[Reference($t0)@]($t9)
+ 65: trace_local[x]($t0)
+ 66: label L16
+ 67: $t22 := is_parent[Reference($t1)@]($t9)
+ 68: if ($t22) goto 69 else goto 72
+ 69: label L17
+ 70: write_back[Reference($t1)@]($t9)
+ 71: trace_local[y]($t1)
+ 72: label L18
+ 73: destroy($t9)
+ 74: destroy($t4)
+ 75: label L8
+ 76: $t18 := get_field<reassigned_ref::Slot>.due($t8)
+ 77: $t23 := is_parent[Reference($t2)@]($t8)
+ 78: if ($t23) goto 79 else goto 82
+ 79: label L19
+ 80: write_back[Reference($t2)@]($t8)
+ 81: trace_local[z]($t2)
+ 82: label L20
+ 83: $t24 := is_parent[Reference($t3)@]($t8)
+ 84: if ($t24) goto 85 else goto 88
+ 85: label L21
+ 86: write_back[Reference($t3)@]($t8)
+ 87: trace_local[w]($t3)
+ 88: label L22
+ 89: $t25 := is_parent[Reference($t9)@]($t8)
+ 90: $t26 := is_parent[Reference($t0)@]($t9)
+ 91: $t27 := &&($t25, $t26)
+ 92: if ($t27) goto 93 else goto 98
+ 93: label L23
+ 94: write_back[Reference($t9)@]($t8)
+ 95: trace_local[r#1#0]($t9)
+ 96: write_back[Reference($t0)@]($t9)
+ 97: trace_local[x]($t0)
+ 98: label L24
+ 99: $t28 := is_parent[Reference($t9)@]($t8)
+100: $t29 := is_parent[Reference($t1)@]($t9)
+101: $t30 := &&($t28, $t29)
+102: if ($t30) goto 103 else goto 108
+103: label L25
+104: write_back[Reference($t9)@]($t8)
+105: trace_local[r#1#0]($t9)
+106: write_back[Reference($t1)@]($t9)
+107: trace_local[y]($t1)
+108: label L26
+109: trace_local[x]($t0)
+110: trace_local[y]($t1)
+111: trace_local[z]($t2)
+112: trace_local[w]($t3)
+113: trace_local[n]($t4)
+114: return $t18
+}
+
+
+[variant baseline]
+fun reassigned_ref::source_reassigned($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot, $t2|z: &mut reassigned_ref::Slot, $t3|w: &mut reassigned_ref::Slot, $t4|c: bool, $t5|d: bool): u64 {
+     var $t6|r#1#0: &mut reassigned_ref::Slot
+     var $t7|s#1#0: &mut reassigned_ref::Slot
+     var $t8: u64
+     var $t9: u64
+     var $t10: u64
+     var $t11: bool
+     var $t12: bool
+     var $t13: bool
+     var $t14: bool
+     var $t15: bool
+     var $t16: bool
+     var $t17: bool
+     var $t18: bool
+     var $t19: bool
+     var $t20: bool
+  0: $t6 := $t0
+  1: if ($t4) goto 2 else goto 10
+  2: label L6
+  3: write_back[Reference($t0)@]($t6)
+  4: trace_local[x]($t0)
+  5: destroy($t6)
+  6: label L1
+  7: destroy($t0)
+  8: $t6 := $t1
+  9: goto 12
+ 10: label L0
+ 11: destroy($t1)
+ 12: label L2
+ 13: $t7 := $t2
+ 14: if ($t5) goto 15 else goto 24
+ 15: label L7
+ 16: write_back[Reference($t2)@]($t7)
+ 17: trace_local[z]($t2)
+ 18: destroy($t7)
+ 19: label L4
+ 20: destroy($t2)
+ 21: $t7 := $t6
+ 22: $t6 := $t3
+ 23: goto 26
+ 24: label L3
+ 25: destroy($t3)
+ 26: label L5
+ 27: $t8 := get_field<reassigned_ref::Slot>.due($t6)
+ 28: $t9 := get_field<reassigned_ref::Slot>.due($t7)
+ 29: $t11 := is_parent[Reference($t2)@]($t7)
+ 30: if ($t11) goto 31 else goto 34
+ 31: label L8
+ 32: write_back[Reference($t2)@]($t7)
+ 33: trace_local[z]($t2)
+ 34: label L9
+ 35: $t12 := is_parent[Reference($t6)@]($t7)
+ 36: $t13 := is_parent[Reference($t0)@]($t6)
+ 37: $t14 := &&($t12, $t13)
+ 38: if ($t14) goto 39 else goto 44
+ 39: label L10
+ 40: write_back[Reference($t6)@]($t7)
+ 41: trace_local[r#1#0]($t6)
+ 42: write_back[Reference($t0)@]($t6)
+ 43: trace_local[x]($t0)
+ 44: label L11
+ 45: $t15 := is_parent[Reference($t6)@]($t7)
+ 46: $t16 := is_parent[Reference($t1)@]($t6)
+ 47: $t17 := &&($t15, $t16)
+ 48: if ($t17) goto 49 else goto 54
+ 49: label L12
+ 50: write_back[Reference($t6)@]($t7)
+ 51: trace_local[r#1#0]($t6)
+ 52: write_back[Reference($t1)@]($t6)
+ 53: trace_local[y]($t1)
+ 54: label L13
+ 55: $t18 := is_parent[Reference($t6)@]($t7)
+ 56: $t19 := is_parent[Reference($t3)@]($t6)
+ 57: $t20 := &&($t18, $t19)
+ 58: if ($t20) goto 59 else goto 64
+ 59: label L14
+ 60: write_back[Reference($t6)@]($t7)
+ 61: trace_local[r#1#0]($t6)
+ 62: write_back[Reference($t3)@]($t6)
+ 63: trace_local[w]($t3)
+ 64: label L15
+ 65: $t10 := +($t8, $t9)
+ 66: trace_local[x]($t0)
+ 67: trace_local[y]($t1)
+ 68: trace_local[z]($t2)
+ 69: trace_local[w]($t3)
+ 70: return $t10
+}
+
+
+[variant baseline]
+fun reassigned_ref::swapped($t0|x: &mut reassigned_ref::Slot, $t1|y: &mut reassigned_ref::Slot) {
+     var $t2|hi#1#0: &mut reassigned_ref::Slot
+     var $t3|lo#1#0: &mut reassigned_ref::Slot
+     var $t4|t#1#0: &mut reassigned_ref::Slot
+     var $t5: u64
+     var $t6: &mut u64
+     var $t7: u64
+     var $t8: u64
+     var $t9: bool
+     var $t10: u64
+     var $t11: &mut u64
+     var $t12: u64
+     var $t13: &mut u64
+     var $t14: bool
+     var $t15: bool
+     var $t16: bool
+     var $t17: bool
+  0: $t3 := $t0
+  1: $t2 := $t1
+  2: $t5 := 0
+  3: $t6 := borrow_field<reassigned_ref::Slot>.paid($t0)
+  4: write_ref($t6, $t5)
+  5: write_back[Reference($t0).paid (u64)]($t6)
+  6: trace_local[x]($t0)
+  7: $t7 := get_field<reassigned_ref::Slot>.due($t0)
+  8: $t8 := get_field<reassigned_ref::Slot>.due($t1)
+  9: $t9 := >($t7, $t8)
+ 10: if ($t9) goto 11 else goto 21
+ 11: label L2
+ 12: write_back[Reference($t1)@]($t2)
+ 13: trace_local[y]($t1)
+ 14: destroy($t2)
+ 15: write_back[Reference($t0)@]($t3)
+ 16: trace_local[x]($t0)
+ 17: destroy($t3)
+ 18: label L1
+ 19: $t3 := $t1
+ 20: $t2 := $t0
+ 21: label L0
+ 22: $t10 := 1
+ 23: $t11 := borrow_field<reassigned_ref::Slot>.paid($t3)
+ 24: write_ref($t11, $t10)
+ 25: $t14 := is_parent[Reference($t0)@]($t3)
+ 26: if ($t14) goto 27 else goto 32
+ 27: label L3
+ 28: write_back[Reference($t3).paid (u64)]($t11)
+ 29: trace_local[lo#1#0]($t3)
+ 30: write_back[Reference($t0)@]($t3)
+ 31: trace_local[x]($t0)
+ 32: label L4
+ 33: $t15 := is_parent[Reference($t1)@]($t3)
+ 34: if ($t15) goto 35 else goto 40
+ 35: label L5
+ 36: write_back[Reference($t3).paid (u64)]($t11)
+ 37: trace_local[lo#1#0]($t3)
+ 38: write_back[Reference($t1)@]($t3)
+ 39: trace_local[y]($t1)
+ 40: label L6
+ 41: $t12 := 2
+ 42: $t13 := borrow_field<reassigned_ref::Slot>.paid($t2)
+ 43: write_ref($t13, $t12)
+ 44: $t16 := is_parent[Reference($t0)@]($t2)
+ 45: if ($t16) goto 46 else goto 51
+ 46: label L7
+ 47: write_back[Reference($t2).paid (u64)]($t13)
+ 48: trace_local[hi#1#0]($t2)
+ 49: write_back[Reference($t0)@]($t2)
+ 50: trace_local[x]($t0)
+ 51: label L8
+ 52: $t17 := is_parent[Reference($t1)@]($t2)
+ 53: if ($t17) goto 54 else goto 59
+ 54: label L9
+ 55: write_back[Reference($t2).paid (u64)]($t13)
+ 56: trace_local[hi#1#0]($t2)
+ 57: write_back[Reference($t1)@]($t2)
+ 58: trace_local[y]($t1)
+ 59: label L10
+ 60: trace_local[x]($t0)
+ 61: trace_local[y]($t1)
+ 62: return ()
+}
+
+
+[variant baseline]
+fun reassigned_ref::taken_from_another($t0|a: &mut reassigned_ref::Slot, $t1|b: &mut reassigned_ref::Slot, $t2|w: &mut reassigned_ref::Slot, $t3|n: &mut u64, $t4|c: bool, $t5|d: bool) {
+     var $t6|best#1#0: &mut reassigned_ref::Slot
+     var $t7|cur#1#0: &mut reassigned_ref::Slot
+     var $t8: u64
+     var $t9: &mut u64
+     var $t10: u64
+     var $t11: &mut u64
+     var $t12: u64
+     var $t13: u64
+     var $t14: &mut u64
+     var $t15: bool
+     var $t16: bool
+     var $t17: bool
+  0: $t6 := $t2
+  1: if ($t4) goto 2 else goto 30
+  2: label L6
+  3: write_back[Reference($t2)@]($t6)
+  4: trace_local[w]($t2)
+  5: destroy($t6)
+  6: label L1
+  7: destroy($t2)
+  8: if ($t5) goto 9 else goto 18
+  9: label L3
+ 10: destroy($t1)
+ 11: $t8 := 7
+ 12: $t9 := borrow_field<reassigned_ref::Slot>.due($t0)
+ 13: write_ref($t9, $t8)
+ 14: write_back[Reference($t0).due (u64)]($t9)
+ 15: trace_local[a]($t0)
+ 16: $t6 := $t0
+ 17: goto 26
+ 18: label L2
+ 19: destroy($t0)
+ 20: $t10 := 9
+ 21: $t11 := borrow_field<reassigned_ref::Slot>.due($t1)
+ 22: write_ref($t11, $t10)
+ 23: write_back[Reference($t1).due (u64)]($t11)
+ 24: trace_local[b]($t1)
+ 25: $t6 := $t1
+ 26: label L4
+ 27: $t12 := 1
+ 28: write_ref($t3, $t12)
+ 29: goto 34
+ 30: label L0
+ 31: destroy($t3)
+ 32: destroy($t1)
+ 33: destroy($t0)
+ 34: label L5
+ 35: $t13 := 8
+ 36: $t14 := borrow_field<reassigned_ref::Slot>.paid($t6)
+ 37: write_ref($t14, $t13)
+ 38: $t15 := is_parent[Reference($t0)@]($t6)
+ 39: if ($t15) goto 40 else goto 45
+ 40: label L7
+ 41: write_back[Reference($t6).paid (u64)]($t14)
+ 42: trace_local[best#1#0]($t6)
+ 43: write_back[Reference($t0)@]($t6)
+ 44: trace_local[a]($t0)
+ 45: label L8
+ 46: $t16 := is_parent[Reference($t1)@]($t6)
+ 47: if ($t16) goto 48 else goto 53
+ 48: label L9
+ 49: write_back[Reference($t6).paid (u64)]($t14)
+ 50: trace_local[best#1#0]($t6)
+ 51: write_back[Reference($t1)@]($t6)
+ 52: trace_local[b]($t1)
+ 53: label L10
+ 54: $t17 := is_parent[Reference($t2)@]($t6)
+ 55: if ($t17) goto 56 else goto 61
+ 56: label L11
+ 57: write_back[Reference($t6).paid (u64)]($t14)
+ 58: trace_local[best#1#0]($t6)
+ 59: write_back[Reference($t2)@]($t6)
+ 60: trace_local[w]($t2)
+ 61: label L12
+ 62: trace_local[a]($t0)
+ 63: trace_local[b]($t1)
+ 64: trace_local[w]($t2)
+ 65: trace_local[n]($t3)
+ 66: return ()
+}
+
+
+[variant baseline]
+native fun prover::__stub_placeholder();
+
+
+[variant baseline]
+native fun ghost::__stub_placeholder();
+
+
+[variant baseline]
+native fun log::__stub_placeholder();
+
+============ Diagnostics ================
+warning: unused 'mut' modifiers
+    ┌─ tests/memory_instr/reassigned_ref.move:110:17
+    │
+110 │         let mut s;
+    │             --- ^ The variable 's' is never used mutably
+    │             │    
+    │             Consider removing the 'mut' declaration here
+    │
+    = This warning can be suppressed with '#[allow(unused_let_mut)]' applied to the 'module' or module member ('const', 'fun', or 'struct')
