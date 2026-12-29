@@ -786,7 +786,8 @@ fn lean_code_without_comments_and_strings(input: &str) -> String {
         // In `' --` the blank may belong to a character literal.
         let after_blank = (before.is_empty() || before.ends_with(b" ") || before.ends_with(b"\n"))
             && !before.ends_with(b"' ")
-            && !before.ends_with(b"'\n");
+            && !before.ends_with(b"'\n")
+            && !before.ends_with(b"'\r\n");
         if after_blank && (line || block) {
             while end < bytes.len() {
                 let rest = &bytes[end..];
