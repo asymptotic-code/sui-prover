@@ -62,6 +62,7 @@ use crate::ir::{
     UNKNOWN_ABORT_ORIGIN_TAG,
 };
 
+use super::aborts_labeled_verdict::reads_unguarded;
 use super::option_aborts::{ensure_aborts_types, AbortsTypeIds, OPTION_NONE_TAG, OPTION_SOME_TAG};
 use super::{make_spec_companion, Stage7Error};
 
@@ -410,7 +411,7 @@ pub(super) fn splice_callee_aborts_in_late_loops(
 /// `AbortResult`, so it can never mistype a value-accumulating loop
 /// helper. A top-level loop's `LoopAfter` is left out: its body is
 /// post-loop code `materialise` already spliced.
-fn abort_result_loop_bodies(
+pub(super) fn abort_result_loop_bodies(
     program: &mut Program,
     in_loop_afters: &BTreeSet<FunId>,
 ) -> BTreeSet<FunId> {
@@ -446,7 +447,8 @@ fn abort_result_loop_bodies(
 }
 
 pub(super) fn splice_one_extracted_loop(program: &mut Program, fid: FunId, aborts_map: &AbortsMap) {
-    splice_function(program, fid, aborts_map, None, 0)
+    let fresh = next_abort_var_suffix(&program.functions[&fid].body);
+    splice_function(program, fid, aborts_map, None, fresh)
 }
 
 /// The generic callee-aborts splice over one function body, restricted to one
@@ -549,6 +551,13 @@ pub(super) fn retype_and_splice_labeled_block_loops(program: &mut Program, abort
     let abort_result_ty = types.option_abort_code_type();
     let chains = find_labeled_block_loop_chains(program, aborts_map, &abort_result_ty);
     for chain in chains {
+        let unguarded = unguarded_in_labeled_chain(
+            program,
+            aborts_map,
+            &types,
+            chain.loop_fid,
+            chain.after_fid,
+        );
         // 1. Retype the loop chain to AbortResult.
         for fid in [chain.loop_fid, chain.after_fid, chain.wrapper_fid] {
             program
@@ -574,8 +583,11 @@ pub(super) fn retype_and_splice_labeled_block_loops(program: &mut Program, abort
             );
             program.functions.get_mut(&fid).unwrap().body = body;
         }
-        // 3. Splice the loop's callee-aborts into L (now AbortResult-typed).
-        splice_one_extracted_loop(program, chain.loop_fid, aborts_map);
+        // 3. Splice the callee-aborts `materialise` skipped (the chain is
+        //    AbortResult-typed now).
+        for fid in unguarded {
+            splice_one_extracted_loop(program, fid, aborts_map);
+        }
         // 4. Propagate P's abort verdict through every host's dead
         //    consumption, via the GENERIC splice: `P` is now an
         //    `AbortResult`-returning callee, so a one-entry map `{P -> P}`
@@ -1024,6 +1036,24 @@ pub(super) fn count_calls_to(b: &Block, targets: &BTreeSet<FunId>) -> BTreeMap<F
     c.out
 }
 
+/// The helpers of a labeled block's loop chain that still wait for their
+/// callee-aborts: the loop, and the code after it when `materialise` left the
+/// block alone because it stands in another loop.
+pub(super) fn unguarded_in_labeled_chain(
+    program: &Program,
+    aborts_map: &AbortsMap,
+    types: &AbortsTypeIds,
+    loop_fid: FunId,
+    after_fid: FunId,
+) -> Vec<FunId> {
+    let after = &program.functions[&after_fid].body;
+    let mut unguarded = vec![loop_fid];
+    if reads_unguarded(program, types.option, aborts_map, true, after) {
+        unguarded.push(after_fid);
+    }
+    unguarded
+}
+
 /// True iff `L` or `A` calls any function with an `.aborts` companion
 /// (an `aborts_map` KEY) -- a callee-abort that the accumulator typing
 /// would otherwise drop. The wrapper/loop/after self-calls are Synthetic
@@ -1092,6 +1122,35 @@ pub(super) enum AccumulatorLeaf<'a> {
     },
 }
 
+/// `loop_extract` wraps a tail of tuple type in a one-element tuple. What it
+/// wraps is the tail: taken for a leaf, a nested loop's exit into the enclosing
+/// loop became `NoAbort` and lost every later iteration.
+pub(super) fn unwrap_tail(b: &mut Block) {
+    while let BlockTail::Value(Expr::Tuple(items)) = &mut b.tail {
+        if !matches!(
+            items.as_slice(),
+            [Expr::Call { .. } | Expr::If { .. } | Expr::Match { .. } | Expr::Tuple(_)]
+        ) {
+            break;
+        }
+        b.tail = BlockTail::Value(items.remove(0));
+    }
+    match &mut b.tail {
+        BlockTail::Value(Expr::If {
+            then_branch,
+            else_branch,
+            ..
+        }) => {
+            unwrap_tail(then_branch);
+            unwrap_tail(else_branch);
+        }
+        BlockTail::Value(Expr::Match { cases, .. }) => {
+            cases.iter_mut().for_each(|c| unwrap_tail(&mut c.body));
+        }
+        _ => {}
+    }
+}
+
 /// Convert a loop/after block to its `AbortResult`-propagating form.
 /// Preserves calls to the functions of the loop's own `chain` (the loop, its
 /// exit, a nested loop); rewrites every other leaf per `leaf` so the block
@@ -1107,18 +1166,7 @@ pub(super) fn retype_loop_accumulator_leaves(
     // Stmts are left untouched -- the callee-abort splice (run right after
     // this pass) threads their triggers.
     //
-    // `loop_extract` wraps a tail of tuple type in a one-element tuple. What it
-    // wraps is the tail: taken for a leaf, a nested loop's exit into the
-    // enclosing loop became `NoAbort` and lost every later iteration.
-    while let BlockTail::Value(Expr::Tuple(items)) = &mut b.tail {
-        if !matches!(
-            items.as_slice(),
-            [Expr::Call { .. } | Expr::If { .. } | Expr::Match { .. } | Expr::Tuple(_)]
-        ) {
-            break;
-        }
-        b.tail = BlockTail::Value(items.remove(0));
-    }
+    unwrap_tail(b);
     let value_tail_is_leaf = match &b.tail {
         BlockTail::Value(e) => {
             !matches!(e, Expr::If { .. } | Expr::Match { .. })

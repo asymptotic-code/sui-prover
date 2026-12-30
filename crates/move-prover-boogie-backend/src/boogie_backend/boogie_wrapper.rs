@@ -67,6 +67,10 @@ pub struct BoogieWrapper<'env> {
     /// `{:timeLimit}` into the generated Boogie, so a diagnostic can name the limit
     /// the goal actually ran under instead of the global `--timeout`.
     pub spec_timeout: Option<u64>,
+    /// The check this run decides and the source it belongs to. A failure of the run
+    /// itself (killed, crashed, cut short) has no location of its own and is reported here.
+    pub target_name: &'env str,
+    pub loc: Loc,
 }
 
 /// Output of a boogie run.
@@ -132,8 +136,15 @@ static CHECKING_SPLIT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static INCONCLUSIVE_DIAG_STARTS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^.*\((?P<line>\d+),(?P<col>\d+)\).*Verification(?P<str>.*)(inconclusive|out of resource|timed out).*$")
+    Regex::new(r"(?m)^.*\((?P<line>\d+),(?P<col>\d+)\).*Verification(?P<str>.*)(inconclusive|out of resource|timed out|out of memory|solver exception).*$")
         .unwrap()
+});
+
+/// The only output that is a pass: Boogie got to its summary, and the summary counts no
+/// failure of any kind (failures other than errors follow as `, 1 time out`). The exit
+/// code does not say it: Boogie also exits 0 when it stops before verifying anything.
+static CLEAN_SUMMARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^Boogie program verifier finished with (\d+ verified, )?0 errors\r?$").unwrap()
 });
 
 static INCONSISTENCY_DIAG_STARTS: LazyLock<Regex> =
@@ -952,19 +963,14 @@ impl<'env> BoogieWrapper<'env> {
         let output = match output_res {
             Err(err) => {
                 if err.kind() == std::io::ErrorKind::TimedOut {
-                    let err = BoogieError {
-                        kind: BoogieErrorKind::Internal,
-                        loc: self.env.unknown_loc(),
-                        message: format!(
-                            "Boogie execution exceeded hard timeout of {}s",
-                            timeout.as_secs(),
-                        ),
-                        execution_trace: vec![],
-                        model: None,
-                        secondary_labels: vec![],
-                    };
                     return Ok(BoogieOutput {
-                        errors: vec![err],
+                        errors: vec![self.run_error(
+                            BoogieErrorKind::Internal,
+                            format!(
+                                "Boogie execution exceeded hard timeout of {}s",
+                                timeout.as_secs(),
+                            ),
+                        )],
                         all_output: "".to_string(),
                     });
                 } else {
@@ -985,6 +991,18 @@ impl<'env> BoogieWrapper<'env> {
             false,
             boogie_file,
         )
+    }
+
+    /// A failure of the Boogie run itself rather than of a goal in it.
+    fn run_error(&self, kind: BoogieErrorKind, message: String) -> BoogieError {
+        BoogieError {
+            kind,
+            loc: self.loc.clone(),
+            message: format!("{}: {}", self.target_name, message),
+            execution_trace: vec![],
+            model: None,
+            secondary_labels: vec![],
+        }
     }
 
     fn analyze_output(
@@ -1014,27 +1032,19 @@ impl<'env> BoogieWrapper<'env> {
             ));
         }
         if status != 0 {
-            let errors = if !is_remote || out.to_lowercase().contains("http request timed out") {
-                vec![BoogieError {
-                    kind: BoogieErrorKind::Internal,
-                    loc: Loc::default(),
-                    message: format!("Boogie error ({}): {}\n\nstderr:\n{}", status, out, err),
-                    execution_trace: vec![],
-                    model: None,
-                    secondary_labels: vec![],
-                }]
+            let error = if !is_remote || out.to_lowercase().contains("http request timed out") {
+                self.run_error(
+                    BoogieErrorKind::Internal,
+                    format!("Boogie error ({}): {}\n\nstderr:\n{}", status, out, err),
+                )
             } else {
-                vec![BoogieError {
-                    kind: BoogieErrorKind::Inconclusive,
-                    loc: Loc::default(),
-                    message: format!("cloud verification out of resources/timeout"),
-                    execution_trace: vec![],
-                    model: None,
-                    secondary_labels: vec![],
-                }]
+                self.run_error(
+                    BoogieErrorKind::Inconclusive,
+                    "cloud verification out of resources/timeout".to_string(),
+                )
             };
             return Ok(BoogieOutput {
-                errors,
+                errors: vec![error],
                 all_output: out.to_owned(),
             });
         }
@@ -1058,6 +1068,15 @@ impl<'env> BoogieWrapper<'env> {
         let mut errors = self.extract_verification_errors(&out, boogie_file);
         errors.extend(self.extract_inconclusive_errors(&out));
         errors.extend(self.extract_inconsistency_errors(&out));
+        if errors.is_empty() && !CLEAN_SUMMARY.is_match(out) {
+            errors.push(self.run_error(
+                BoogieErrorKind::Internal,
+                format!(
+                    "Boogie did not report a clean result: {}\n\nstderr:\n{}",
+                    out, err
+                ),
+            ));
+        }
 
         Ok(BoogieOutput {
             errors,
@@ -1065,13 +1084,13 @@ impl<'env> BoogieWrapper<'env> {
         })
     }
 
-    /// Calls boogie and analyzes output.
+    /// Calls boogie and analyzes output. Returns whether the check failed.
     pub fn call_boogie_and_verify_output(
         &self,
         boogie_file: &str,
         individual_timeout: Option<u64>,
         individual_options: Option<String>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let output = self.call_boogie(boogie_file, individual_timeout, individual_options)?;
         self.verify_boogie_output(&output, boogie_file)
     }
@@ -1082,7 +1101,7 @@ impl<'env> BoogieWrapper<'env> {
         remote_opt: &RemoteOptions,
         individual_timeout: Option<u64>,
         individual_options: Option<String>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let output = self
             .call_remote_boogie(
                 boogie_file,
@@ -1094,11 +1113,14 @@ impl<'env> BoogieWrapper<'env> {
         self.verify_boogie_output(&output, boogie_file)
     }
 
+    /// Reports the errors of a run and returns whether there were any. The caller must not
+    /// ask the environment instead: it drops a diagnostic equal to one already reported,
+    /// so the second of two checks that fail alike would look like a pass.
     pub fn verify_boogie_output(
         &self,
         boogie_output: &BoogieOutput,
         boogie_file: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let boogie_log_file = self.options.get_boogie_log_file(boogie_file);
         let log_file_existed = std::path::Path::new(&boogie_log_file).exists();
         debug!("writing boogie log to {}", boogie_log_file);
@@ -1112,7 +1134,7 @@ impl<'env> BoogieWrapper<'env> {
             std::fs::remove_file(boogie_log_file).unwrap_or_default();
         }
 
-        Ok(())
+        Ok(!boogie_output.errors.is_empty())
     }
 
     /// Helper to add a boogie error as a codespan Diagnostic.
@@ -1804,7 +1826,7 @@ impl<'env> BoogieWrapper<'env> {
         (self.options.vc_timeout as u64, false)
     }
 
-    /// Extracts inconclusive (timeout) errors.
+    /// Extracts errors for goals the solver did not decide (timeout, crash, ...).
     fn extract_inconclusive_errors(&self, out: &str) -> Vec<BoogieError> {
         INCONCLUSIVE_DIAG_STARTS
             .captures_iter(out)
@@ -1821,7 +1843,11 @@ impl<'env> BoogieWrapper<'env> {
                     let loc = self
                         .get_loc_from_pos(make_position(line, col))
                         .unwrap_or_else(|| self.env.unknown_loc());
-                    let message = if msg.contains("out of resource") || msg.contains("timed out") {
+                    let message = if msg.contains("out of memory")
+                        || msg.contains("solver exception")
+                    {
+                        "the solver died or ran out of memory before it finished".to_string()
+                    } else if msg.contains("out of resource") || msg.contains("timed out") {
                         let (timeout, from_spec) = self.governing_vc_timeout(&loc);
                         if from_spec {
                             format!(
