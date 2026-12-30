@@ -2,11 +2,13 @@
 //!
 //! The key is taken after the package is resolved and before anything is
 //! compiled, from what generation is about to read: every resolved package's
-//! manifest, sources and addresses, the proof overlay, the flags and
-//! environment that change output, the model bundle and vendored automation
-//! the binary resolved, and the binary itself. A hit therefore skips the
-//! model build, the IR pipeline and the render. The entries themselves, and
-//! how one is published into a tree, are `lean_pipeline::render::generation_cache`.
+//! manifest, sources and addresses, the proof overlay's layout and native
+//! models, the flags and environment that change output, the model bundle and
+//! vendored automation the binary resolved, and the binary itself. A hit
+//! therefore skips the model build, the IR pipeline and the render. What the
+//! proof shards say is not keyed: a hit applies the proof sources to the
+//! overlay as it is, the way a render does. The entries themselves, and how
+//! one is published into a tree, are `lean_pipeline::render::generation_cache`.
 //!
 //! The same inputs are read again when a render has finished, under its
 //! locks, and the project is kept only if they still are what was keyed:
@@ -32,7 +34,7 @@ use sha2::{Digest, Sha256};
 use crate::lean::prove::{LeanConfig, LeanGenerationMode};
 use crate::prove::{BuildConfig, TestConfig};
 
-const KEY_VERSION: &str = "sui-lean generation cache v3";
+const KEY_VERSION: &str = "sui-lean generation cache v4";
 
 /// `off`, `0` or `false` here makes every run generate, and store nothing.
 const SWITCH: &str = "SUI_LEAN_GENERATION_CACHE";
@@ -701,6 +703,7 @@ mod tests {
         );
         write(&root.join("pkg/sources/a.move"), "module keyed::a {}");
         write(&root.join("pkg/lean/keyed/A_Proofs/a.lean"), "theorem a");
+        write(&root.join("pkg/lean/native_model_policy.toml"), "");
         root.join("pkg")
     }
 
@@ -763,8 +766,12 @@ mod tests {
         write(&two.join("sources/a.move"), "module keyed::a { }");
         assert!(seen.insert(key(&two)), "the package's source");
         write(&two.join("lean/keyed/A_Proofs/a.lean"), "theorem a'");
-        assert!(seen.insert(key(&two)), "a proof source");
-        write(&two.join("lean/native_model_policy.toml"), "");
+        assert!(!seen.insert(key(&two)), "what a proof source says");
+        write(&two.join("lean/keyed/A_Proofs/b.lean"), "theorem b");
+        assert!(seen.insert(key(&two)), "a proof source added");
+        write(&two.join("lean/natives/ANatives.lean"), "def model := 1");
+        assert!(seen.insert(key(&two)), "a native model");
+        write(&two.join("lean/native_model_policy.toml"), "# policy");
         assert!(seen.insert(key(&two)), "the policy file");
         write(&two.join("loop_termination.txt"), "loop");
         assert!(seen.insert(key(&two)), "the loop registry");
@@ -839,10 +846,7 @@ mod tests {
     fn a_project_is_kept_only_if_the_inputs_still_are_what_was_keyed() {
         let rendered = RenderedProject::default();
         for (edit, contents) in [
-            (
-                "lean/keyed/A_Proofs/a.lean",
-                "theorem edited_while_generating",
-            ),
+            ("lean/native_model_policy.toml", "# edited while generating"),
             ("lean/Proofs/Helper.lean", "a helper added while generating"),
             ("sources/a.move", "module keyed::a { fun f() {} }"),
             ("../dep/sources/d.move", "module dep::d { fun f() {} }"),
@@ -872,7 +876,7 @@ mod tests {
     fn an_input_changed_and_put_back_while_generating_is_not_kept() {
         let rendered = RenderedProject::default();
         for (edit, replaced) in [
-            ("lean/keyed/A_Proofs/a.lean", false),
+            ("lean/native_model_policy.toml", false),
             ("sources/a.move", false),
             ("sources/a.move", true),
             ("../dep/sources/d.move", false),
@@ -1029,9 +1033,14 @@ mod tests {
             Restored::Hit
         ));
         assert!(two.join("output/.sui-lean-generated-files.toml").is_file());
+        write(&two.join("lean/keyed/A_Proofs/a.lean"), "theorem proved");
+        assert!(
+            matches!(session(cache.path(), &two).restore(), Restored::Hit),
+            "a proof edit hits"
+        );
 
         let keyed = session(cache.path(), &three);
-        write(&three.join("lean/keyed/A_Proofs/a.lean"), "theorem moved");
+        write(&three.join("lean/native_model_policy.toml"), "# moved");
         assert!(matches!(keyed.restore(), Restored::Unusable));
         assert!(!three.join("output/.sui-lean-generated-files.toml").exists());
         assert!(matches!(

@@ -572,7 +572,11 @@ impl FunctionTargetsHolder {
     /// Adds a new function target. The target will be initialized from the Move byte code.
     pub fn add_target(&mut self, func_env: &FunctionEnv<'_>) {
         let generator = StacklessBytecodeGenerator::new(func_env);
-        let data = generator.generate_function();
+        self.add_target_data(func_env, generator.generate_function());
+    }
+
+    /// Adds a new function target from bytecode generated for it before.
+    pub fn add_target_data(&mut self, func_env: &FunctionEnv<'_>, data: FunctionData) {
         self.targets
             .entry(func_env.get_qualified_id())
             .or_default()
