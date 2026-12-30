@@ -4800,6 +4800,89 @@ fn container_entry_writes_after_a_removal_reach_the_container() {
     );
 }
 
+const CHOSEN_REFERENCE_SOURCE: &str = r#"module ledger::m;
+
+public struct Slot has copy, drop, store { due: u64, paid: u64 }
+public struct Page has copy, drop, store { slot: Slot, spare: Slot }
+
+fun slot(n: u64): Slot { Slot { due: n, paid: 0 } }
+
+fun pick(x: &mut Slot, y: &mut Slot, c: bool): &mut Slot { if (c) x else y }
+fun pick_slot(x: &mut Page, y: &mut Page, c: bool): &mut Slot {
+    if (c) &mut x.slot else &mut y.slot
+}
+
+public fun in_place(c: bool): vector<u64> {
+    let mut x = slot(1);
+    let mut y = slot(2);
+    let r = if (c) &mut x else &mut y;
+    r.due = 7;
+    vector[x.due, y.due]
+}
+
+public fun by_helper(c: bool): vector<u64> {
+    let mut x = slot(1);
+    let mut y = slot(2);
+    pick(&mut x, &mut y, c).due = 7;
+    vector[x.due, y.due]
+}
+
+public fun fields_of_one(c: bool): vector<u64> {
+    let mut p = Page { slot: slot(1), spare: slot(2) };
+    pick(&mut p.slot, &mut p.spare, c).due = 7;
+    vector[p.slot.due, p.spare.due]
+}
+
+public fun fields_of_two(c: bool): vector<u64> {
+    let mut p = Page { slot: slot(1), spare: slot(3) };
+    let mut q = Page { slot: slot(2), spare: slot(4) };
+    pick_slot(&mut p, &mut q, c).due = 7;
+    vector[p.slot.due, q.slot.due]
+}
+
+#[spec(prove, target = ledger::m::in_place, ignore_abort)]
+fun in_place_spec(c: bool): vector<u64> { in_place(c) }
+
+#[spec(prove, target = ledger::m::by_helper, ignore_abort)]
+fun by_helper_spec(c: bool): vector<u64> { by_helper(c) }
+
+#[spec(prove, target = ledger::m::fields_of_one, ignore_abort)]
+fun fields_of_one_spec(c: bool): vector<u64> { fields_of_one(c) }
+
+#[spec(prove, target = ledger::m::fields_of_two, ignore_abort)]
+fun fields_of_two_spec(c: bool): vector<u64> { fields_of_two(c) }
+"#;
+
+const CHOSEN_REFERENCE_EVAL: &str = r#"import ledger.M
+
+open ledger.M
+
+-- What the Move VM returns for each.
+#guard in_place true = [7, 2]
+#guard in_place false = [1, 7]
+#guard by_helper true = [7, 2]
+#guard by_helper false = [1, 7]
+#guard fields_of_one true = [7, 2]
+#guard fields_of_one false = [1, 7]
+#guard fields_of_two true = [7, 2]
+#guard fields_of_two false = [1, 7]
+"#;
+
+/// Regression: a write through a reference chosen between two places. The
+/// check that says which place was chosen was dropped when the liveness rerun
+/// put a `Destroy` block between it and the write-backs it guards, so the first
+/// place never got the write: `in_place true` read back `[1, 2]`.
+#[test]
+fn chosen_reference_writes_reach_the_chosen_place() {
+    generate_and_evaluate(
+        "ledger",
+        "m",
+        CHOSEN_REFERENCE_SOURCE,
+        "ledger.M",
+        CHOSEN_REFERENCE_EVAL,
+    );
+}
+
 const ENTRY_AFTER_UNIT_CALL_SOURCE: &str = r#"module ledger::m;
 
 use sui::object_table::ObjectTable;

@@ -63,18 +63,21 @@ impl FunctionTargetProcessor for CleanAndOptimizeProcessor {
 // Analysis
 // ========
 
-/// A data flow analysis state used for optimization analysis. Currently it tracks the nodes
-/// which have been updated but not yet written back.
+/// A data flow analysis state used for optimization analysis.
 #[derive(Debug, Clone, Default, Eq, PartialEq, PartialOrd)]
 struct AnalysisState {
+    /// Nodes updated on some path, whether or not they were written back since.
     unwritten: BTreeSet<BorrowNode>,
+    /// Nodes updated and not written back since on some path.
+    pending: BTreeSet<BorrowNode>,
 }
 
 impl AbstractDomain for AnalysisState {
     fn join(&mut self, other: &Self) -> JoinResult {
-        let n = self.unwritten.len();
+        let n = self.unwritten.len() + self.pending.len();
         self.unwritten.extend(other.unwritten.iter().cloned());
-        if self.unwritten.len() == n {
+        self.pending.extend(other.pending.iter().cloned());
+        if self.unwritten.len() + self.pending.len() == n {
             JoinResult::Unchanged
         } else {
             JoinResult::Changed
@@ -99,10 +102,17 @@ impl TransferFunctions for Optimizer<'_> {
             match oper {
                 WriteRef => {
                     state.unwritten.insert(Reference(srcs[0]));
+                    state.pending.insert(Reference(srcs[0]));
                 }
-                WriteBack(Reference(dest), ..) => {
-                    if state.unwritten.contains(&Reference(srcs[0])) {
-                        state.unwritten.insert(Reference(*dest));
+                WriteBack(dest, ..) => {
+                    let was_pending = state.pending.remove(&Reference(srcs[0]));
+                    if matches!(dest, Reference(..)) {
+                        if state.unwritten.contains(&Reference(srcs[0])) {
+                            state.unwritten.insert(dest.clone());
+                        }
+                        if was_pending {
+                            state.pending.insert(dest.clone());
+                        }
                     }
                 }
                 Function(mid, fid, _) => {
@@ -124,6 +134,7 @@ impl TransferFunctions for Optimizer<'_> {
                         for src in srcs {
                             if self.target.get_local_type(*src).is_mutable_reference() {
                                 state.unwritten.insert(Reference(*src));
+                                state.pending.insert(Reference(*src));
                             }
                         }
                     }
@@ -157,6 +168,7 @@ impl Optimizer<'_> {
         let data = self.state_per_instruction(state, &instrs, &cfg, |before, _| before.clone());
 
         // Transform code.
+        let labels = Bytecode::label_offsets(&instrs);
         let mut new_instrs = vec![];
         let mut should_skip = BTreeSet::new();
         for (code_offset, instr) in instrs.iter().enumerate() {
@@ -183,8 +195,12 @@ impl Optimizer<'_> {
                     new_instrs.pop();
                     continue;
                 }
-                (Some(Call(_, dests, IsParent(..), srcs, _)), Branch(_, _, _, tmp))
+                // The liveness rerun can put a `Destroy` block between the branch and
+                // the block it guards. That block says nothing about the write-backs, so
+                // the check stays: without it they run for the wrong parent, or never.
+                (Some(Call(_, dests, IsParent(..), srcs, _)), Branch(_, guarded, _, tmp))
                     if dests[0] == *tmp
+                        && matches!(&instrs[code_offset + 1], Label(_, next) if next == guarded)
                         && !is_unwritten(code_offset as CodeOffset, &Reference(srcs[0])) =>
                 {
                     assert!(matches!(instrs[code_offset + 1], Label(..)));
@@ -216,6 +232,30 @@ impl Optimizer<'_> {
                         should_skip.insert(code_offset + 1);
                         new_instrs.pop();
                         continue;
+                    }
+                }
+                // Here the check stays. It also matches a parent which was written back
+                // before the same place was changed and borrowed again. If no write-back in
+                // the block has an update to pass on, the block could only restore an old
+                // value, so it is emptied.
+                (Some(Call(_, dests, IsParent(..), srcs, _)), Branch(_, guarded, _, tmp))
+                    if dests[0] == *tmp
+                        && !is_unwritten(code_offset as CodeOffset, &Reference(srcs[0])) =>
+                {
+                    let pending = &data[&(code_offset as CodeOffset)].pending;
+                    let start = labels[guarded] as usize + 1;
+                    let len = instrs[start..]
+                        .iter()
+                        .take_while(|instr| {
+                            matches!(instr, Call(_, _, WriteBack(..) | TraceLocal(_), ..))
+                        })
+                        .count();
+                    let is_pending = |instr: &Bytecode| {
+                        matches!(instr, Call(_, _, WriteBack(..), srcs, _)
+                            if pending.contains(&Reference(srcs[0])))
+                    };
+                    if !instrs[start..start + len].iter().any(is_pending) {
+                        should_skip.extend(start..start + len);
                     }
                 }
                 (Some(_), _) => {}
