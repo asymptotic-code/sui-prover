@@ -1300,9 +1300,8 @@ fn scan_overlay_for_import_time_execution(overlay_root: &Path) -> anyhow::Result
 }
 
 /// Reject a proof overlay file that may execute code at import time. The
-/// reserved tokens are looked for in the code: comments and strings run
-/// nothing, and the lexer reads raw strings, character literals and quoted
-/// names, so none of those can open a comment that hides code.
+/// reserved tokens are looked for in all text but what is a comment however
+/// Lean reads the file (`lean_code_without_comments_and_strings`).
 fn scan_overlay_file(path: &Path) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     if let Some((offset, token)) = forbidden_import_time_construct(&text) {
@@ -1310,8 +1309,9 @@ fn scan_overlay_file(path: &Path) -> anyhow::Result<()> {
         anyhow::bail!(
             "proof audit: refusing to audit -- {}:{} contains reserved import-time \
              execution token `{}`. Proof overlay files must not contain \
-             `#eval`, `initialize`, `builtin_initialize`, `@[init]`, or `@[builtin_init]` \
-             outside comments and strings; remove it before auditing.",
+             `#eval`, `initialize`, `builtin_initialize`, `@[init]`, or `@[builtin_init]`. \
+             The word also counts in a string, and in a comment the scan cannot tell \
+             from code; remove or reword it before auditing.",
             path.display(),
             line,
             token
@@ -1350,12 +1350,19 @@ fn scan_overlay_file(path: &Path) -> anyhow::Result<()> {
             token
         );
     }
-    if forbidden_lean_namespace_use(&text).is_some() {
+    if let Some(offset) = forbidden_lean_namespace_use(&text) {
+        let line = lean_code_without_comments_and_strings(&text)[..offset]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+            + 1;
         anyhow::bail!(
-            "proof audit: refusing to audit -- {} names Lean's own namespace beyond \
+            "proof audit: refusing to audit -- {}:{} names Lean's own namespace beyond \
              `Lean.Order`. Proof overlays reason about Move code and have no use for \
-             the elaborator, the compiler or the environment.",
-            path.display()
+             the elaborator, the compiler or the environment. The word also counts in a \
+             string, and in a comment the scan cannot tell from code: reword it there.",
+            path.display(),
+            line
         );
     }
     if let Some((offset, option)) = forbidden_overlay_option(&text) {
