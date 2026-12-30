@@ -22,26 +22,34 @@ pub(in crate::render) fn render_world_df_writeback<W: Write>(
     w: &mut LeanWriter<W>,
 ) -> RenderResult<()> {
     use crate::ir::Type as IRType;
-    // Only Hyper edges reach here (df borrows that escape via &mut-return
-    // are always a composed path vault.id -> [df] -> [bag] -> .field).
+    // A df borrow that escapes via &mut-return: a composed path
+    // (vault.id -> [df] -> [bag] -> .field), or the bare df key when the
+    // helper was handed the UID and returned the whole value.
     let edges = match edge {
         BorrowEdge::Hyper(es) => es.as_slice(),
-        _ => {
-            return Err(RenderError::UnsupportedConstruct {
-                what: "world df writeback: non-Hyper edge",
-            });
-        }
+        _ => std::slice::from_ref(edge),
+    };
+    let node_is_uid = match node {
+        BorrowNode::LocalRoot(v) | BorrowNode::Reference(v) => ctx
+            .var_types
+            .borrow()
+            .get(v)
+            .is_some_and(|ty| type_is_uid(&strip_refs(ty), ctx.program)),
+        BorrowNode::GlobalRoot(_) | BorrowNode::SpecGlobalRoot { .. } => false,
     };
     // ENCODABLE (non-bag) df writeback -- the SIMPLE single-mapKey case:
-    // a `.mapKey` that is the LAST edge, preceded by a `.structField`
-    // into a UID, with a non-bag value (e.g. `df<PackageWhitestKey,
+    // a `.mapKey` that is the LAST edge, on a UID (the parent itself, or a
+    // `.structField` into one), with a non-bag value (e.g. `df<PackageWhitestKey,
     // VecMap>`). The whole new df value is the child; store it via
     // `set`. Gated to the last-edge shape so it never intercepts
     // the bag path or emode's multi-mapKey nested dfs (which the marker
     // also excludes). Handled before the bag logic so that stays intact.
-    if let Some(enc_idx) = (1..edges.len()).find(|&i| {
+    if let Some(enc_idx) = (0..edges.len()).find(|&i| {
         matches!(&edges[i], BorrowEdge::MapKey { .. })
-            && edge_is_structfield_into_uid(&edges[i - 1], ctx.program)
+            && match i.checked_sub(1) {
+                Some(before) => edge_is_structfield_into_uid(&edges[before], ctx.program),
+                None => node_is_uid,
+            }
     }) {
         let v1 = match &edges[enc_idx] {
             BorrowEdge::MapKey { value_type, .. } => value_type.clone(),
@@ -61,14 +69,15 @@ pub(in crate::render) fn render_world_df_writeback<W: Write>(
         // (emode `Emode.emodes_pair[id].assetA.lt`). Kept in lockstep with
         // `dynamic_field_rewrite::hyper_has_df_mapkey`'s trailing check (the
         // marker that world-threads the same shape).
-        // `render_nested_df_field_update` reconstructs in-value `Table`/`VecMap`
-        // containers and falls back to identity for the rest, so a
-        // non-reconstructable container here just reproduces the prior
-        // path-match behaviour (no new render error).
+        // `render_nested_df_field_update` reconstructs vectors and in-value
+        // `Table`/`VecMap` containers and refuses the rest.
         let trailing_ok = trailing.iter().all(|e| {
             matches!(
                 e,
-                BorrowEdge::StructField { .. } | BorrowEdge::VecIndex | BorrowEdge::MapKey { .. }
+                BorrowEdge::StructField { .. }
+                    | BorrowEdge::EnumField { .. }
+                    | BorrowEdge::VecIndex
+                    | BorrowEdge::MapKey { .. }
             )
         });
         if trailing_ok && !df_value_type_is_bag(&v1, ctx.program) {
@@ -124,13 +133,14 @@ pub(in crate::render) fn render_world_df_writeback<W: Write>(
                 "world df writeback: unsupported edge shape (expected structFields around the bag)",
         });
     }
-    if !crate::render::mutation::is_concrete_key_payload(&k1)
-        || !crate::render::mutation::is_concrete_key_payload(&k2)
-    {
+    let (Some((k1_any, k1ctor)), Some((k2_any, k2ctor))) = (
+        native_map_key_match(&k1, "__k1", ctx),
+        native_map_key_match(&k2, "__k2", ctx),
+    ) else {
         return Err(RenderError::UnsupportedConstruct {
             what: "world df writeback: non-concrete df/bag key",
         });
-    }
+    };
 
     // Parent (the object Mutation); its VALUE is unchanged by a df write.
     let (parent_expr, _parent_is_mutable) = match node {
@@ -183,10 +193,6 @@ pub(in crate::render) fn render_world_df_writeback<W: Write>(
     let k2_arg = render_ty(&k2);
     let v_inner_arg = render_ty(&v_inner);
 
-    let k1ctor = crate::render::mutation::any_key_ctor_name(&k1, ctx.program);
-    let k2ctor = crate::render::mutation::any_key_ctor_name(&k2, ctx.program);
-    let ks = key_slot(ctx);
-
     let child_path_drop = format!(
         "({}.path.drop {}.path.length)",
         render_expr_to_string(&Expr::Var(child.clone()), ctx)?,
@@ -210,7 +216,7 @@ pub(in crate::render) fn render_world_df_writeback<W: Write>(
     );
     let trailing_bindings: Vec<Option<String>> = (0..trailing.len()).map(|_| None).collect();
 
-    // (match child.path.drop ... with | .structField _ _ :: .mapKey __k1 :: .mapKey __k2 :: _ =>
+    // (match child.path.drop ... with | <prefix> :: .mapKey __k1 :: .mapKey __k2 :: _ =>
     //   (match __k1 with | <k1ctor> __k1v =>
     //     (match __k2 with | <k2ctor> __k2v =>
     //        let __dfbag := <store_bag_borrow uid __k1v world>
@@ -223,15 +229,18 @@ pub(in crate::render) fn render_world_df_writeback<W: Write>(
     w.write(&child_path_drop);
     w.write(" with");
     w.indent(true);
-    w.write("| .structField _ _ :: .mapKey __k1 :: .mapKey __k2 :: _ =>");
+    w.write(&format!(
+        "| {}.mapKey __k1 :: .mapKey __k2 :: _ =>",
+        ".structField _ _ :: ".repeat(prefix.len())
+    ));
     w.indent(true);
-    w.write("(match __k1 with");
+    w.write(&format!("(match {k1_any} with"));
     w.indent(true);
-    w.write(&format!("| {}.{} __k1v =>", ks, k1ctor));
+    w.write(&format!("| {k1ctor} __k1v =>"));
     w.indent(true);
-    w.write("(match __k2 with");
+    w.write(&format!("(match {k2_any} with"));
     w.indent(true);
-    w.write(&format!("| {}.{} __k2v =>", ks, k2ctor));
+    w.write(&format!("| {k2ctor} __k2v =>"));
     w.indent(true);
     w.write(&format!("let __dfbag := {}", bag_read));
     w.newline();
@@ -279,6 +288,10 @@ pub(in crate::render) fn render_world_df_writeback<W: Write>(
     Ok(())
 }
 
+const UNREBUILT_CONTAINER: RenderError = RenderError::UnsupportedConstruct {
+    what: "a write through a returned `&mut` into a container inside a dynamic field's value that cannot be rebuilt",
+};
+
 /// Simple encodable df writeback: the df mapKey is the LAST edge, so the
 /// child IS the whole new df value -- store it via `set`, threading
 /// `world`, leaving the parent object unchanged. The df key is recovered
@@ -301,25 +314,36 @@ pub(in crate::render) fn render_nested_df_field_update(
     let Some((head, rest)) = trailing.split_first() else {
         return Ok(child.to_string());
     };
+    // Both container steps below read their index or key off the child's
+    // runtime path. A child that is the bare value a native returned for its
+    // `&mut` argument (`v.push_back(x)`) is put back on that argument's path.
+    let child_ref = || {
+        let mut reference = LeanWriter::new(String::new());
+        render_in_form(
+            child_expr,
+            ExpectedForm::Mutation {
+                value_target: None,
+                slot: MutationSlot::DerivedFromExpr,
+            },
+            ExprSyntax::Contextual,
+            ExprSyntax::Contextual,
+            ctx,
+            &mut reference,
+        )?;
+        Ok::<_, RenderError>(reference.into_inner())
+    };
     // Value-form container LEAF (last edge): `node_expr` IS the container
     // (a `vector` field or a Sui native map field of the stored df value).
     // Emit the element update. `cur_ty` (the walked type of `node_expr`)
-    // decides vector vs native-map; the edge KIND is unreliable here --
-    // cetus dlmm's `group.bins[offset]` is a `vector<Bin>` whose leaf edge
-    // can arrive mistyped as a MapKey through the borrow_mut_bin call
-    // boundary, so we trust the type, not the edge.
+    // decides vector vs native-map.
     if rest.is_empty() && matches!(head, BorrowEdge::VecIndex | BorrowEdge::MapKey { .. }) {
         let stripped = cur_ty.map(strip_refs);
         let is_vector = matches!(stripped, Some(crate::ir::Type::Vector(_)));
         let ks = key_slot(ctx);
         // The leaf index/key is NOT a recoverable static source here (the
-        // child is a deeply-derived Mutation from a callee-borrow), and
-        // the edge KIND can be mistyped through the call boundary. Use the
-        // `*Auto` writebacks, which recover the index/key from the child
-        // Mutation's runtime path -- and pass the child MUTATION (not its
-        // `.val`) so the path is visible. The container type decides
-        // vector vs native-map.
-        let child_mut = render_expr_to_string(child_expr, ctx)?;
+        // child is a deeply-derived Mutation from a callee-borrow). Use the
+        // `*Last` writebacks, which recover it from the child's runtime path.
+        let child_mut = child_ref()?;
         let slot = match child_expr {
             Expr::Var(v) => slot_from_var(v),
             _ => 0,
@@ -330,12 +354,25 @@ pub(in crate::render) fn render_nested_df_field_update(
                  (@Prover.Mutation.Mutation.ofLocal {ks} _ {slot} ({node_expr})) {child_mut}).val"
             ));
         }
-        // Native-map leaf: `writeBackMapKeyLast` with a `TypedMap.set`
-        // insert lambda (the same shape `apply_edge`'s MapKey arm and the
-        // ghost-map writebacks use).
+        // Native-map leaf: `writeBackMapKeyLast` with the map's own `set`,
+        // as `apply_edge`'s MapKey arm does. A bag's type does not name its
+        // key type, so that one comes from the edge.
+        let insert = stripped.as_ref().and_then(|map| {
+            let set_fn = native_map_ops_for_type(map, ctx.program)?.set_fn;
+            let key_type = match (map, head) {
+                (crate::ir::Type::Struct { type_args, .. }, _) if type_args.len() == 2 => {
+                    &type_args[0]
+                }
+                (_, BorrowEdge::MapKey { key_type, .. }) => key_type,
+                _ => return None,
+            };
+            native_map_key_insert(set_fn, key_type, ctx)
+        });
+        let Some(insert) = insert else {
+            return Err(UNREBUILT_CONTAINER);
+        };
         return Ok(format!(
-            "(@Prover.Mutation.Mutation.writeBackMapKeyLast {ks} _ _ \
-             (fun p k v => TypedMap.set _ _ p k v) \
+            "(@Prover.Mutation.Mutation.writeBackMapKeyLast {ks} _ _ {insert} \
              (@Prover.Mutation.Mutation.ofLocal {ks} _ {slot} ({node_expr})) {child_mut}).val"
         ));
     }
@@ -350,17 +387,20 @@ pub(in crate::render) fn render_nested_df_field_update(
     // ahead of it in the reversed path, so dropping them and taking the
     // head lands on this level's `.mapKey` -- immune to both prefix
     // mapKeys and deeper same-kind (map-in-map) edges an absolute scan
-    // would confuse. Fall back to identity (drop the deeper update,
-    // matching the prior path-match behaviour) for any container we can't
-    // reconstruct, so the relaxed `trailing_ok` dispatch gate never turns
-    // a previously-identity writeback into a render error.
+    // would confuse. A vector element in the middle is rebuilt the same way
+    // from its `.vecIndex`.
     if matches!(head, BorrowEdge::MapKey { .. } | BorrowEdge::VecIndex) {
-        if let Some((get_fn, set_fn, ctor, elem_ty)) = in_value_map_recon(cur_ty, ctx) {
-            let ks = key_slot(ctx);
-            let child_mut = render_expr_to_string(child_expr, ctx)?;
-            let rest_len = rest.len();
+        let child_mut = child_ref()?;
+        let rest_len = rest.len();
+        // `node_expr` may read through the key an enclosing level bound.
+        let level = |name: &str| match node_expr.contains("__mk") || node_expr.contains("__mi") {
+            true => format!("{name}{rest_len}"),
+            false => name.to_string(),
+        };
+        if let Some(elem_ty) = projected_vector_element_type(cur_ty) {
+            let index = level("__mi");
             let inner = render_nested_df_field_update(
-                &format!("({} _ _ ({}) __mk)", get_fn, node_expr),
+                &format!("(({}).getD {} default)", node_expr, index),
                 rest,
                 child,
                 child_expr,
@@ -369,13 +409,45 @@ pub(in crate::render) fn render_nested_df_field_update(
             )?;
             return Ok(format!(
                 "(match (({child_mut}).path.reverse.drop {rest_len}).head? with \
-                 | some (.mapKey __mkany) => (match __mkany with \
-                 | {ks}.{ctor} __mk => {set_fn} _ _ ({node_expr}) __mk ({inner}) \
+                 | some (.vecIndex {index}) => ({node_expr}).set {index} ({inner}) \
+                 | _ => ({node_expr}))"
+            ));
+        }
+        if let Some((get_fn, set_fn, key_type, elem_ty)) = in_value_map_recon(cur_ty, ctx) {
+            let key = level("__mk");
+            let (stored_key, key_ctor) =
+                native_map_key_match(&key_type, "__mkany", ctx).ok_or(UNREBUILT_CONTAINER)?;
+            let inner = render_nested_df_field_update(
+                &format!("({} _ _ ({}) {})", get_fn, node_expr, key),
+                rest,
+                child,
+                child_expr,
+                Some(&elem_ty),
+                ctx,
+            )?;
+            return Ok(format!(
+                "(match (({child_mut}).path.reverse.drop {rest_len}).head? with \
+                 | some (.mapKey __mkany) => (match {stored_key} with \
+                 | {key_ctor} {key} => {set_fn} _ _ ({node_expr}) {key} ({inner}) \
                  | _ => ({node_expr})) \
                  | _ => ({node_expr}))"
             ));
         }
-        return Ok(node_expr.to_string());
+        return Err(UNREBUILT_CONTAINER);
+    }
+    if matches!(head, BorrowEdge::EnumField { .. }) {
+        if rest
+            .iter()
+            .any(|e| matches!(e, BorrowEdge::VecIndex | BorrowEdge::MapKey { .. }))
+        {
+            return Err(UNREBUILT_CONTAINER);
+        }
+        let mut updated = LeanWriter::new(String::new());
+        render_nested_update_str(node_expr, trailing, &[], &[], child_expr, ctx, &mut updated)?;
+        // On one line, like every other step here: an alternative on a line of
+        // its own does not parse inside an enclosing step's `match`.
+        let updated = updated.into_inner();
+        return Ok(updated.lines().map(str::trim).collect::<Vec<_>>().join(" "));
     }
     let (sid, fidx) = match head {
         BorrowEdge::StructField {
@@ -389,12 +461,7 @@ pub(in crate::render) fn render_nested_df_field_update(
         }
     };
     let fname = escape::escape_identifier(&field_name(sid, fidx, ctx));
-    let field_ty = ctx
-        .program
-        .structs
-        .get(&sid)
-        .and_then(|s| s.fields.get(fidx))
-        .map(|f| f.field_type.clone());
+    let field_ty = projected_field_type(cur_ty, sid, None, fidx, ctx);
     let inner = render_nested_df_field_update(
         &format!("({}).{}", node_expr, fname),
         rest,
@@ -466,7 +533,7 @@ pub(in crate::render) fn render_encodable_df_writeback<W: Write>(
     // gate (stage_02_ir_cfg).
     let mut uid_text = parent_val_text.clone();
     let mut pattern_pieces: Vec<String> = Vec::with_capacity(prefix.len());
-    let mut prefix_keys: Vec<(String, String, String)> = Vec::new(); // (pk, ctor, pkv)
+    let mut prefix_keys: Vec<(String, String, String)> = Vec::new(); // (stored key, ctor, pkv)
     let mut i = 0;
     while i < prefix.len() {
         match &prefix[i] {
@@ -543,11 +610,12 @@ pub(in crate::render) fn render_encodable_df_writeback<W: Write>(
                     .ok_or(RenderError::UnsupportedConstruct {
                         what: "encodable df writeback: unsupported in-value map in prefix",
                     })?;
-                if !crate::render::mutation::is_concrete_key_payload(key_type) {
-                    return Err(RenderError::UnsupportedConstruct {
+                let pk = format!("__pk{}", i);
+                let (stored_key, ctor) = native_map_key_match(key_type, &pk, ctx).ok_or(
+                    RenderError::UnsupportedConstruct {
                         what: "encodable df writeback: non-concrete in-value map key in prefix",
-                    });
-                }
+                    },
+                )?;
                 // Well-formedness (lockstep with `prefix_is_world_reconstructable`):
                 // the map value is the struct whose field the next edge reads.
                 // An inconsistent value_type (imprecise IR path) would mistype
@@ -562,12 +630,10 @@ pub(in crate::render) fn render_encodable_df_writeback<W: Write>(
                         });
                     }
                 }
-                let pk = format!("__pk{}", i);
                 let pkv = format!("{}_v", pk);
-                let ctor = crate::render::mutation::any_key_ctor_name(key_type, ctx.program);
                 uid_text = format!("({} _ _ {} {})", borrow_fn, uid_text, pkv);
                 pattern_pieces.push(format!(".mapKey {}", pk));
-                prefix_keys.push((pk, ctor, pkv));
+                prefix_keys.push((stored_key, ctor, pkv));
                 i += 1;
             }
             _ => {
@@ -590,7 +656,7 @@ pub(in crate::render) fn render_encodable_df_writeback<W: Write>(
     // A struct key over a type param (`TreasuryKey<T>`) has no per-type
     // `AnyKey` constructor; the borrow site wrapped it with `AnyKey.ofDyn`
     // (`render_anykey_wrap`), so recover it with the partial `toDyn?`.
-    let dyn_key = !generic_key && is_dyn_key(&k1, ctx);
+    let dyn_key = !generic_key && dyn_key_reads_back(&k1, ctx);
     // A concrete instantiation (`TreasuryKey<FUN_SUI>`) of a struct some
     // generic helper borrows through `AnyKey.ofDyn`: the key may arrive in
     // either encoding (its own constructor from a monomorphic borrow, `k_dyn`
@@ -655,10 +721,10 @@ pub(in crate::render) fn render_encodable_df_writeback<W: Write>(
     w.indent(true);
     // Bind each in-value map key threaded into the uid (outer-to-inner). Empty
     // for the all-structField prefix, so the emission stays byte-identical.
-    for (pk, ctor, pkv) in &prefix_keys {
-        w.write(&format!("(match {} with", pk));
+    for (stored_key, ctor, pkv) in &prefix_keys {
+        w.write(&format!("(match {stored_key} with"));
         w.indent(true);
-        w.write(&format!("| {}.{} {} =>", ks, ctor, pkv));
+        w.write(&format!("| {ctor} {pkv} =>"));
         w.indent(true);
     }
     if generic_key {
@@ -780,13 +846,17 @@ pub(in crate::render) fn edge_is_structfield_into_uid(
             .structs
             .get(struct_id)
             .and_then(|s| s.fields.get(*field_index))
-            .map_or(false, |f| match &f.field_type {
-                crate::ir::Type::Struct { struct_id, .. } => program
-                    .structs
-                    .get(struct_id)
-                    .map_or(false, |s| s.qualified_name == "object::UID"),
-                _ => false,
-            }),
+            .map_or(false, |f| type_is_uid(&f.field_type, program)),
+        _ => false,
+    }
+}
+
+fn type_is_uid(ty: &crate::ir::Type, program: &crate::ir::Program) -> bool {
+    match ty {
+        crate::ir::Type::Struct { struct_id, .. } => program
+            .structs
+            .get(struct_id)
+            .map_or(false, |s| s.qualified_name == "object::UID"),
         _ => false,
     }
 }
@@ -915,10 +985,8 @@ pub(in crate::render) fn render_writeback<W: Write>(
 /// reconstruction `{set} _ _ m k v` / `{get} _ _ m k` type-checks:
 /// `Table`, `VecMap`, `ObjectTable`. `Bag` / `ObjectBag` are `None` --
 /// their universe-coded `set {U} [Universe U] (K V) [HasCode ..] ..`
-/// signature does NOT line up with `_ _ m k v`, and their storage
-/// propagates through the native `borrow_mut` augmented returns /
-/// `store_bag_*`, so a nested reconstruction correctly collapses to
-/// identity for them (NOT a dropped write).
+/// reads do not name the value type, so a mid-chain reconstruction takes it
+/// from the borrow edge (`hyper_map_step`).
 pub(in crate::render) struct NativeMapOps {
     pub set_fn: &'static str,
     pub recon: Option<(&'static str, &'static str)>,
@@ -1025,6 +1093,31 @@ fn native_map_key_insert(
     key_type: &crate::ir::Type,
     ctx: &ExprCtx<'_>,
 ) -> Option<String> {
+    let (stored_key, key_ctor) = native_map_key_match(key_type, "k", ctx)?;
+    let other = if key_ctor == "some" { "none" } else { "_" };
+    Some(format!(
+        "(fun p k v => match {stored_key} with | {key_ctor} k_v => {native_set} _ _ p k_v v | {other} => p)"
+    ))
+}
+
+/// Whether a key in the `AnyKey.ofDyn` encoding can be read back from a path.
+/// Not for a struct some lemma-package function borrows by: it leaves the
+/// `AnyKey.unit` placeholder, `toDyn?` answers `none`, and the write is dropped.
+fn dyn_key_reads_back(key_type: &crate::ir::Type, ctx: &ExprCtx<'_>) -> bool {
+    let placeholders = ctx.render_context.placeholder_key_structs();
+    is_dyn_key(key_type, ctx)
+        && matches!(key_type, crate::ir::Type::Struct { struct_id, .. } if !placeholders.contains(struct_id))
+}
+
+/// How to read a `key_type` key back out of the runtime `AnyKey` `any`: the
+/// term to match on and the constructor that binds the key. `None` for a bare
+/// type parameter, which no constructor names, and for a key that may not be on
+/// the path (`dyn_key_reads_back`).
+fn native_map_key_match(
+    key_type: &crate::ir::Type,
+    any: &str,
+    ctx: &ExprCtx<'_>,
+) -> Option<(String, String)> {
     let ks = key_slot(ctx);
     let key_arg = || {
         let mut buf = LeanWriter::new(String::new());
@@ -1039,20 +1132,22 @@ fn native_map_key_insert(
                 ctx.render_context.dyn_universe(),
                 ctx.render_context.dyn_key_structs(),
             );
-        if either_encoding {
-            Some(format!(
-                "(fun p k v => match (match k with | {ks}.{ctor} k_c => some k_c | k_d => {ks}.toDyn? (A := {key}) k_d) with | some k_v => {native_set} _ _ p k_v v | none => p)",
-                key = key_arg(),
-            ))
+        Some(if either_encoding {
+            let key = key_arg();
+            (
+                format!(
+                    "(match {any} with | {ks}.{ctor} k_c => some k_c | k_d => {ks}.toDyn? (A := {key}) k_d)"
+                ),
+                "some".to_string(),
+            )
         } else {
-            Some(format!(
-                "(fun p k v => match k with | {ks}.{ctor} k_v => {native_set} _ _ p k_v v | _ => p)"
-            ))
-        }
-    } else if is_dyn_key(key_type, ctx) {
-        Some(format!(
-            "(fun p k v => match {ks}.toDyn? (A := {key}) k with | some k_v => {native_set} _ _ p k_v v | none => p)",
-            key = key_arg(),
+            (any.to_string(), format!("{ks}.{ctor}"))
+        })
+    } else if dyn_key_reads_back(key_type, ctx) {
+        let key = key_arg();
+        Some((
+            format!("{ks}.toDyn? (A := {key}) {any}"),
+            "some".to_string(),
         ))
     } else {
         None
@@ -1491,12 +1586,9 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
             // be inferred.
             //
             // NOTE: a `&mut` element borrowed from a genuine `Vector`/`List`
-            // field never reaches this MapKey branch -- stage 2's
-            // `demote_map_key_for_vector_field` rewrites such a (mis-)
-            // summarized `MapKey` edge to `VecIndex`, so it is handled by the
-            // `VecIndex` arm above (which path-recovers the index via
-            // `writeBackVecIndex` for cross-function borrows). This
-            // branch therefore only sees genuine Sui-native-map / df keys.
+            // field never reaches this MapKey branch -- its edge is a
+            // `VecIndex`, handled by the arm above. This branch therefore
+            // only sees genuine Sui-native-map / df keys.
             // Smart insert lambda: if the parent is a Sui native map
             // (Table, VecMap, Bag, ObjectTable, ObjectBag) whose key
             // type matches a concrete AnyKey ctor, emit
@@ -1674,24 +1766,15 @@ pub(in crate::render) fn apply_edge_inner_only<W: Write>(
             // produced (`collect_user_borrow_carriers`), and never for a key
             // struct some lemma-package function leaves the `AnyKey.unit`
             // placeholder for. Every other child keeps the render error.
-            let dyn_key = _key_ctor_str.is_none() && is_dyn_key(key_type, ctx);
+            let dyn_key = _key_ctor_str.is_none() && dyn_key_reads_back(key_type, ctx);
             let mut dyn_key_carriers = std::collections::BTreeSet::new();
             if dyn_key && parent_native_info.is_some() && captured_key_text.is_none() {
-                let placeholder_possible = match key_type {
-                    crate::ir::Type::Struct { struct_id, .. } => ctx
-                        .render_context
-                        .placeholder_key_structs()
-                        .contains(struct_id),
-                    _ => true,
-                };
-                if !placeholder_possible {
-                    if let Some(function) = ctx.program.functions.get(&ctx.current_fn_id) {
-                        collect_user_borrow_carriers(
-                            ctx.program,
-                            &function.body,
-                            &mut dyn_key_carriers,
-                        );
-                    }
+                if let Some(function) = ctx.program.functions.get(&ctx.current_fn_id) {
+                    collect_user_borrow_carriers(
+                        ctx.program,
+                        &function.body,
+                        &mut dyn_key_carriers,
+                    );
                 }
             }
             let dyn_child_carries_key = child_is_mut
@@ -1882,36 +1965,21 @@ pub(in crate::render) fn render_val_unwrap_to_string(
     Ok(buf.into_inner())
 }
 
-/// If `ty` is an in-value, List-backed map container that a path-match
-/// writeback must RECONSTRUCT (rather than collapse to identity), return
-/// `"get_fn|set_fn|key_ctor"`: the Lean get/set functions plus the AnyKey
-/// constructor for the container's KEY type. The reconstructable set is
-/// the simple-signature maps `Table` / `VecMap` / `ObjectTable` (see
-/// `native_map_ops`), whose `List (K × V)` storage lives in the value
-/// itself. Bag / ObjectBag are NOT listed: their universe-coded
-/// associations propagate through the native `borrow_mut` augmented
-/// returns, so the identity collapse is correct for them. Mirrors the
-/// borrow-side container dispatch in `render::expr::mod` (`native_lookup`).
-///
-/// The `key_ctor` is derived from the CONTAINER's first type arg, NOT the
-/// `BorrowEdge::MapKey` edge's `key_type`: upstream borrow summaries can
-/// attach the wrong `(K, V)` pair to a step in a multi-key chain such as
-/// `incentive.pools[k].rules[id]`. The container type the renderer tracks is
-/// authoritative, so recover the constructor from it here.
-/// Read/write primitives + AnyKey ctor + element type for an IN-VALUE
+/// Read/write primitives + key type + element type for an IN-VALUE
 /// (List-backed) Sui map -- `Table`, `VecMap`, or `ObjectTable` (the
-/// simple-signature maps; see `native_map_ops`). Used by
-/// `render_nested_df_field_update` to reconstruct a map FIELD of a stored
-/// dynamic-field value when a `&mut` escapes through one of its entries.
+/// simple-signature maps; see `native_map_ops`). Used to reconstruct the map
+/// when a `&mut` escapes through one of its entries. The key type is the
+/// CONTAINER's, not the borrow edge's: upstream borrow summaries can attach the
+/// wrong `(K, V)` pair to a step in a multi-key chain such as
+/// `incentive.pools[k].rules[id]`.
 /// `Table` / `ObjectTable` read via `.borrow` (no `.get`); `VecMap` via
 /// `Vec_map.get`. All write via `<Native>.set _ _ map key val`. Returns
-/// `None` for the universe-coded containers (Bag / ObjectBag), whose state
-/// propagates via native borrow_mut returns -- those keep the caller's
-/// identity fallback.
+/// `None` for the universe-coded containers (Bag / ObjectBag), which the
+/// caller refuses.
 fn in_value_map_recon(
     ty: Option<&crate::ir::Type>,
     ctx: &ExprCtx<'_>,
-) -> Option<(String, String, String, crate::ir::Type)> {
+) -> Option<(&'static str, &'static str, crate::ir::Type, crate::ir::Type)> {
     let ty = ty?;
     let inner = match ty {
         crate::ir::Type::MutableRef { inner, .. } | crate::ir::Type::Reference(inner) => {
@@ -1930,51 +1998,40 @@ fn in_value_map_recon(
         return None;
     }
     let (get_fn, set_fn) = native_map_ops_for_struct(sid, ctx.program)?.recon?;
-    let ctor = crate::render::mutation::any_key_ctor_name(&type_args[0], ctx.program);
-    Some((
-        get_fn.to_string(),
-        set_fn.to_string(),
-        ctor,
-        type_args[1].clone(),
-    ))
+    Some((get_fn, set_fn, type_args[0].clone(), type_args[1].clone()))
 }
 
-fn reconstructable_map_fns(ty: &crate::ir::Type, ctx: &ExprCtx<'_>) -> Option<String> {
-    let inner = match ty {
-        crate::ir::Type::MutableRef { inner, .. } | crate::ir::Type::Reference(inner) => {
-            inner.as_ref()
-        }
-        t => t,
+/// A map step that a write below it goes back through: how to read the entry
+/// and store it again. `value` is the entry's type written out, for a bag,
+/// whose own type names neither its keys nor its values.
+pub(in crate::render) struct MapStep {
+    get_fn: String,
+    set_fn: &'static str,
+    key_type: crate::ir::Type,
+    value: Option<String>,
+}
+
+/// The step `key_type -> value_type` on a container of type `ty`. `None` for a
+/// dynamic field, and for a key `native_map_key_match` cannot read back: there
+/// the parent would keep its old value.
+fn hyper_map_step(
+    ty: &crate::ir::Type,
+    key_type: &crate::ir::Type,
+    value_type: &crate::ir::Type,
+    ctx: &ExprCtx<'_>,
+) -> RenderResult<Option<MapStep>> {
+    let readable = |step: MapStep| {
+        native_map_key_match(&step.key_type, "k", ctx)
+            .is_some()
+            .then_some(step)
     };
-    let (sid, type_args) = match inner {
-        crate::ir::Type::Struct {
-            struct_id,
-            type_args,
-        } => (*struct_id, type_args),
-        _ => return None,
-    };
-    if type_args.len() != 2 {
-        return None;
-    }
-    // In-value List-backed maps reconstruct mid-chain: Table, VecMap,
-    // ObjectTable (see `native_map_ops`). Bag / ObjectBag have `recon =
-    // None` -- their universe-coded storage rides the native borrow_mut
-    // augmented returns, so the caller's identity collapse is correct for
-    // them (NOT a dropped write).
-    let (get_fn, set_fn) = native_map_ops_for_struct(sid, ctx.program)?.recon?;
-    let key_ctor = crate::render::mutation::any_key_ctor_name(&type_args[0], ctx.program);
-    Some(format!("{}|{}|{}", get_fn, set_fn, key_ctor))
-}
-
-enum HyperMapWriteback {
-    Reconstruct(String),
-    BagIdentity,
-    DynamicFieldIdentity,
-}
-
-fn hyper_map_writeback(ty: &crate::ir::Type, ctx: &ExprCtx<'_>) -> RenderResult<HyperMapWriteback> {
-    if let Some(marker) = reconstructable_map_fns(ty, ctx) {
-        return Ok(HyperMapWriteback::Reconstruct(marker));
+    if let Some((get_fn, set_fn, key_type, _)) = in_value_map_recon(Some(ty), ctx) {
+        return Ok(readable(MapStep {
+            get_fn: get_fn.to_string(),
+            set_fn,
+            key_type,
+            value: None,
+        }));
     }
     let inner = match ty {
         crate::ir::Type::MutableRef { inner, .. } | crate::ir::Type::Reference(inner) => {
@@ -1987,8 +2044,17 @@ fn hyper_map_writeback(ty: &crate::ir::Type, ctx: &ExprCtx<'_>) -> RenderResult<
             what: "Hyper path-match: MapKey container is not a supported map or dynamic-field root",
         });
     };
-    if native_map_ops_for_struct(*struct_id, ctx.program).is_some_and(|ops| ops.recon.is_none()) {
-        return Ok(HyperMapWriteback::BagIdentity);
+    if let Some(bag) =
+        native_map_ops_for_struct(*struct_id, ctx.program).filter(|ops| ops.recon.is_none())
+    {
+        let mut value = LeanWriter::new(String::new());
+        ctx.render_type_as_arg(value_type, &mut value);
+        return Ok(readable(MapStep {
+            get_fn: bag.set_fn.replace(".set", ".borrow"),
+            set_fn: bag.set_fn,
+            key_type: key_type.clone(),
+            value: Some(value.into_inner()),
+        }));
     }
     if ctx.program.structs.get(struct_id).is_some_and(|structure| {
         structure.qualified_name == "object::UID"
@@ -1998,7 +2064,7 @@ fn hyper_map_writeback(ty: &crate::ir::Type, ctx: &ExprCtx<'_>) -> RenderResult<
                 .get(&structure.module_id)
                 .is_some_and(|module| module.package_name == "Sui" && module.name == "object")
     }) {
-        return Ok(HyperMapWriteback::DynamicFieldIdentity);
+        return Ok(None);
     }
     Err(RenderError::UnsupportedConstruct {
         what: "Hyper path-match: MapKey container is not a supported map or dynamic-field root",
@@ -2052,11 +2118,12 @@ fn projected_vector_element_type(current: Option<&crate::ir::Type>) -> Option<cr
     }
 }
 
-fn compute_hyper_map_infos(
+fn hyper_map_steps(
     parent: &Expr,
     edges: &[BorrowEdge],
+    child: &Expr,
     ctx: &ExprCtx<'_>,
-) -> RenderResult<Vec<Option<String>>> {
+) -> RenderResult<Vec<Option<MapStep>>> {
     let strip = |t: &crate::ir::Type| -> crate::ir::Type {
         match t {
             crate::ir::Type::MutableRef { inner, .. } | crate::ir::Type::Reference(inner) => {
@@ -2097,13 +2164,16 @@ fn compute_hyper_map_infos(
                                 "Hyper path-match: typed edge does not match inferred parent type",
                         })?;
             }
-            BorrowEdge::MapKey { value_type, .. } => {
-                let info = match hyper_map_writeback(&cur, ctx)? {
-                    HyperMapWriteback::Reconstruct(marker) => Some(marker),
-                    HyperMapWriteback::BagIdentity | HyperMapWriteback::DynamicFieldIdentity => {
-                        None
-                    }
-                };
+            BorrowEdge::MapKey {
+                key_type,
+                value_type,
+            } => {
+                let info = hyper_map_step(&cur, key_type, value_type, ctx)?;
+                if info.is_none() && !returned_unwritten(child, ctx) {
+                    return Err(RenderError::UnsupportedConstruct {
+                        what: "a write through a returned `&mut` into a dynamic field or bag entry that cannot be traced back to it",
+                    });
+                }
                 infos.push(info);
                 cur = value_type.clone();
             }
@@ -2129,14 +2199,13 @@ fn compute_hyper_map_infos(
 }
 
 /// Build a nested update for a Hyper chain whose runtime indices and keys
-/// were bound by an enclosing path match. `map_infos` parallels `edges`:
-/// reconstructable in-value maps carry a get/set/key marker, while
-/// Bag/ObjectBag and dynamic-field roots intentionally carry `None`.
+/// were bound by an enclosing path match. `map_steps` parallels `edges`:
+/// a map that cannot be rebuilt has `None`.
 pub(in crate::render) fn render_nested_update_str<W: Write>(
     parent_text: &str,
     edges: &[BorrowEdge],
     bindings: &[Option<String>],
-    map_infos: &[Option<String>],
+    map_steps: &[Option<MapStep>],
     child_val: &Expr,
     ctx: &ExprCtx<'_>,
     w: &mut LeanWriter<W>,
@@ -2153,17 +2222,17 @@ pub(in crate::render) fn render_nested_update_str<W: Write>(
     } else {
         &bindings[1..]
     };
-    let rest_map_infos = if map_infos.is_empty() {
+    let rest_map_steps = if map_steps.is_empty() {
         &[][..]
     } else {
-        &map_infos[1..]
+        &map_steps[1..]
     };
     match head {
         BorrowEdge::Direct => render_nested_update_str(
             parent_text,
             rest,
             rest_bindings,
-            rest_map_infos,
+            rest_map_steps,
             child_val,
             ctx,
             w,
@@ -2183,7 +2252,7 @@ pub(in crate::render) fn render_nested_update_str<W: Write>(
                 &sub_parent,
                 rest,
                 rest_bindings,
-                rest_map_infos,
+                rest_map_steps,
                 child_val,
                 ctx,
                 w,
@@ -2209,7 +2278,7 @@ pub(in crate::render) fn render_nested_update_str<W: Write>(
                 &sub_parent,
                 rest,
                 rest_bindings,
-                rest_map_infos,
+                rest_map_steps,
                 child_val,
                 ctx,
                 w,
@@ -2217,7 +2286,7 @@ pub(in crate::render) fn render_nested_update_str<W: Write>(
             w.write(")");
             Ok(())
         }
-        BorrowEdge::MapKey { key_type, .. } => {
+        BorrowEdge::MapKey { .. } => {
             let name = bindings
                 .first()
                 .and_then(|o| o.as_ref())
@@ -2230,35 +2299,21 @@ pub(in crate::render) fn render_nested_update_str<W: Write>(
             // `vec_map::VecMap`'s `contents`, or a `Table` field) must
             // reconstruct the container -- `<set> _ _ parent kv (recurse on
             // (<get> _ _ parent kv))` -- so the deeper write propagates back.
-            // The `map_infos` head carries `"get_fn|set_fn|ctor"` (computed by
-            // `compute_hyper_map_infos` -> `reconstructable_map_fns`). Without
-            // this, the identity collapse below dropped any modification made
-            // through such a value with MORE path after the mapKey -- e.g.
-            // `incentive_v3::get_mut_rule` borrows
+            // Without this, the identity collapse below dropped any
+            // modification made through such a value with MORE path after the
+            // mapKey -- e.g. `incentive_v3::get_mut_rule` borrows
             // `incentive.pools[k].rules[id]` (structField,mapKey,structField,
-            // mapKey) and the caller's `rule.rate = rate` was lost. Bag /
-            // ObjectBag keep the identity collapse: their universe-coded
-            // storage rides the native borrow_mut returns.
-            if let Some(Some(map_fns)) = map_infos.first() {
-                // marker = "get_fn|set_fn|key_ctor"; the ctor is from the
-                // CONTAINER's authoritative key type, not the summarized
-                // edge key_type (which can be wrong in a multi-key chain; see
-                // `reconstructable_map_fns`).
-                let mut parts = map_fns.splitn(3, '|');
-                let get_fn = parts.next().unwrap_or("_root_.Vec_map.get");
-                let set_fn = parts.next().unwrap_or("_root_.Vec_map.set");
-                let ctor = parts.next().map(|s| s.to_string()).unwrap_or_else(|| {
-                    crate::render::mutation::any_key_ctor_name(key_type, ctx.program)
-                });
+            // mapKey) and the caller's `rule.rate = rate` was lost.
+            if let Some(Some(step)) = map_steps.first() {
+                let MapStep { get_fn, set_fn, .. } = step;
+                let (stored_key, key_ctor) =
+                    native_map_key_match(&step.key_type, &name, ctx).ok_or(UNREBUILT_CONTAINER)?;
                 let kv = format!("{}_v", name);
-                let sub_parent = format!("({} _ _ {} {})", get_fn, parent_text, kv);
-                w.write(&format!(
-                    "(match {} with | {}.{} {} => ",
-                    name,
-                    key_slot(ctx),
-                    ctor,
-                    kv
-                ));
+                let entry = match &step.value {
+                    Some(value) => format!("({get_fn} _ _ {parent_text} {kv} : {value})"),
+                    None => format!("({get_fn} _ _ {parent_text} {kv})"),
+                };
+                w.write(&format!("(match {stored_key} with | {key_ctor} {kv} => "));
                 w.write(set_fn);
                 w.write(" _ _ ");
                 w.write(parent_text);
@@ -2266,10 +2321,10 @@ pub(in crate::render) fn render_nested_update_str<W: Write>(
                 w.write(&kv);
                 w.write(" ");
                 render_nested_update_str(
-                    &sub_parent,
+                    &entry,
                     rest,
                     rest_bindings,
-                    rest_map_infos,
+                    rest_map_steps,
                     child_val,
                     ctx,
                     w,
@@ -2279,25 +2334,9 @@ pub(in crate::render) fn render_nested_update_str<W: Write>(
                 w.write(")");
                 return Ok(());
             }
-            // **Identity emit** -- only reached now for Bag / ObjectBag
-            // and Sui dynamic-field roots (the simple List-backed maps
-            // Table / VecMap / ObjectTable reconstruct in the `map_infos`
-            // branch above). For these the parent value genuinely does not
-            // change at this step: a df-rooted MapKey carries no struct-
-            // field value here (`parent.val` is the parent struct -- Vault
-            // / Bag / etc -- not a `List (K × V)`), and Bag / ObjectBag
-            // associations live in their universe-coded storage which
-            // propagates through the augmented returns from each
-            // `borrow_mut` native (`Dynamic_field.borrow_mut`,
-            // `Bag.borrow_mut`, ...) rather than through this writeback.
-            // So the arm body collapses to `parent_text` (identity on the
-            // parent value) -- NOT a dropped write.
-            //
-            // The `_name` binding is still claimed from `bindings` so
-            // the path-match pattern stays well-formed (it references
-            // `__hk{i}` even though the arm body doesn't use it; Lean
-            // doesn't warn about pattern variables shadowed by
-            // discards).
+            // The parent keeps its value: the borrow was handed out by the
+            // callee and nothing wrote through it (`hyper_map_steps`
+            // refuses any other step it has no writer for).
             w.write(parent_text);
             // Suppress unused `rest` / `rest_bindings` / `child_val`
             // warning: the recursion is intentionally skipped.
@@ -2352,7 +2391,7 @@ pub(in crate::render) fn render_nested_update_str<W: Write>(
                     &sub_parent,
                     rest,
                     rest_bindings,
-                    rest_map_infos,
+                    rest_map_steps,
                     child_val,
                     ctx,
                     &mut inner_buf,
@@ -2494,7 +2533,7 @@ pub(in crate::render) fn render_hyper_via_path_match<W: Write>(
 
     // (try_emit_bag_nested_typename_writeback dispatch deleted in step-2 slice C.)
 
-    let map_infos = compute_hyper_map_infos(parent, edges, ctx)?;
+    let map_steps = hyper_map_steps(parent, edges, child_val, ctx)?;
 
     if wrap_in_mutation_set {
         w.write(&format!(
@@ -2516,7 +2555,7 @@ pub(in crate::render) fn render_hyper_via_path_match<W: Write>(
         &parent_text,
         edges,
         &bindings,
-        &map_infos,
+        &map_steps,
         child_val,
         ctx,
         w,
@@ -2571,9 +2610,6 @@ pub(in crate::render) fn try_emit_native_map_field_writeback<W: Write>(
         if !matches!(e, BorrowEdge::StructField { .. }) {
             return Ok(false);
         }
-    }
-    if !crate::render::mutation::is_concrete_key_payload(&key_type) {
-        return Ok(false);
     }
 
     // Gate 5: resolve parent struct + field type. Confirm the field
@@ -2633,8 +2669,10 @@ pub(in crate::render) fn try_emit_native_map_field_writeback<W: Write>(
         return Ok(false);
     }
 
-    let key_ctor = crate::render::mutation::any_key_ctor_name(&key_type, ctx.program);
     let key_name = "__hk1".to_string();
+    let Some((stored_key, key_ctor)) = native_map_key_match(&key_type, &key_name, ctx) else {
+        return Ok(false);
+    };
     let key_inner_var = format!("{}_v", key_name);
     let field_esc = escape::escape_identifier(&field_name_str);
     // Re-borrow the value at key K from the native map (a value
@@ -2666,16 +2704,9 @@ pub(in crate::render) fn try_emit_native_map_field_writeback<W: Write>(
         key_name
     ));
     w.indent(true);
-    w.write("(match ");
-    w.write(&key_name);
-    w.write(" with");
+    w.write(&format!("(match {stored_key} with"));
     w.indent(true);
-    w.write(&format!(
-        "| {}.{} {} =>",
-        key_slot(ctx),
-        key_ctor,
-        key_inner_var
-    ));
+    w.write(&format!("| {key_ctor} {key_inner_var} =>"));
     w.indent(true);
     w.write("{ ");
     w.write(parent_text);

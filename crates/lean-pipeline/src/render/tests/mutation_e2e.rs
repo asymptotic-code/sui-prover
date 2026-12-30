@@ -615,12 +615,10 @@ fn is_parent_spec_global_root_emits_false() {
 }
 
 #[test]
-fn writeback_hyper_non_trailing_dynamic_edges_uses_path_match() {
+fn writeback_hyper_through_a_uid_without_world_fails_closed() {
     // WriteBack { LocalRoot(uid), Hyper([MapKey { K=u64, V=Vec<u64> }, VecIndex]), child }
-    // -- a dynamic field `df<u64, Vector<u64>>::<key>[<index>]` writeback. The
-    // MapKey edge is in non-trailing position; the renderer must
-    // recover both the runtime key and the runtime vec-index from
-    // `child.path` via a pattern-match on the path suffix.
+    // -- a write to `df<u64, Vector<u64>>[key][index]`. The value lives in
+    // `World`, not in the UID, so without a `World` there is nowhere to put it.
     let mut prog = empty_program();
     let uid = add_uid_type(&mut prog);
     let f = func(
@@ -648,33 +646,9 @@ fn writeback_hyper_non_trailing_dynamic_edges_uses_path_match() {
     );
     add_function(&mut prog, 0, f);
     let out = render_program(&prog).expect("render");
-    // Path-match form: pattern matches the dynamic-edge constructors
-    // (mapKey + vecIndex), but the arm body collapses to identity on
-    // the parent value, matching the single-level MapKey writeback
-    // policy. See `render_nested_update_str`'s `BorrowEdge::MapKey`
-    // branch for the rationale (AnyKey placeholder + Sui dynamic-
-    // field root cannot recurse `TypedMap.set` through the parent
-    // struct value).
     assert!(
-        out.contains(".mapKey"),
-        "expected .mapKey pattern in path match: {out}"
-    );
-    assert!(
-        out.contains(".vecIndex"),
-        "expected .vecIndex pattern in path match: {out}"
-    );
-    // After the identity collapse, the arm body should just be the
-    // parent local (`uid`). No TypedMap.set / .get / vector .set
-    // should appear inside this function body.
-    let body_starts = out.find("def f").unwrap_or(0);
-    let body = &out[body_starts..];
-    assert!(
-        !body.contains("TypedMap.set"),
-        "MapKey arms should not emit TypedMap.set (identity collapse): {body}"
-    );
-    assert!(
-        !body.contains("TypedMap.get"),
-        "MapKey arms should not emit TypedMap.get (identity collapse): {body}"
+        out.contains("render fallback") && out.contains("cannot be traced back to it"),
+        "a dynamic field write with no World must not render as the unchanged UID: {out}"
     );
 }
 
@@ -718,7 +692,7 @@ fn writeback_hyper_mapkey_on_non_container_fails_closed() {
 }
 
 #[test]
-fn writeback_hyper_bag_mapkey_keeps_intentional_identity() {
+fn writeback_hyper_bag_mapkey_rebuilds_the_entry() {
     let mut prog = empty_program();
     let bag = add_bag_type(&mut prog);
     let f = func(
@@ -749,18 +723,17 @@ fn writeback_hyper_bag_mapkey_keeps_intentional_identity() {
     let out = render_program(&prog).expect("render");
     assert!(out.contains(".mapKey"), "missing Bag path match: {out}");
     assert!(
-        !out.contains("render fallback") && !out.contains("_root_.Bag.set"),
-        "Bag writeback should retain its intentional identity step: {out}"
+        !out.contains("render fallback")
+            && out.contains("_root_.Bag.set")
+            && out.contains("_root_.Bag.borrow"),
+        "a write to a part of a Bag entry must store the rebuilt entry: {out}"
     );
 }
 
 #[test]
-fn writeback_hyper_struct_field_then_two_dynamic_edges() {
+fn writeback_hyper_through_a_uid_field_without_world_fails_closed() {
     // WriteBack { LocalRoot(s), Hyper([StructField(S,0), MapKey, VecIndex]), child }
-    // -- struct field is a UID; mutate its dynamic field value s.id[k][i]. Path
-    // length is 3; only the trailing VecIndex would be lookup-able via
-    // borrow_sources (and only for `child` directly). Non-trailing
-    // MapKey forces the path-match form.
+    // -- the same write through a struct's UID field: s.id[k][i].
     let mut prog = empty_program();
     let uid = add_uid_type(&mut prog);
     let s = Struct {
@@ -814,29 +787,9 @@ fn writeback_hyper_struct_field_then_two_dynamic_edges() {
     );
     add_function(&mut prog, 0, f);
     let out = render_program(&prog).expect("render");
-    // Outer StructField pattern, mid MapKey pattern, inner VecIndex pattern.
     assert!(
-        out.contains(".structField"),
-        "expected .structField pattern: {out}"
-    );
-    assert!(out.contains(".mapKey"), "expected .mapKey pattern: {out}");
-    assert!(
-        out.contains(".vecIndex"),
-        "expected .vecIndex pattern: {out}"
-    );
-    // Outer struct-field is still rendered as a record update.
-    // The MapKey collapse to identity propagates back through the
-    // surrounding StructField -- `{ s with f := s.f }` is a no-op
-    // record update on the outer struct. It's still legal Lean
-    // (and what the renderer naturally produces); the prover's
-    // chain-tracking via augmented `borrow_mut` returns carries
-    // the actual update.
-    assert!(out.contains("with id"), "outer field update: {out}");
-    let body_starts = out.find("def f").unwrap_or(0);
-    let body = &out[body_starts..];
-    assert!(
-        !body.contains("TypedMap.set"),
-        "MapKey arms should not emit TypedMap.set (identity collapse): {body}"
+        out.contains("render fallback") && out.contains("cannot be traced back to it"),
+        "a dynamic field write with no World must not render as the unchanged object: {out}"
     );
 }
 

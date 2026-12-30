@@ -220,21 +220,31 @@ jobs:
           cargo test --locked -p sui-prover --lib lean::
 
       - name: Build the generated Lean playground
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture playground_lake_builds more_plain_types lean_keyword_names generic_struct_map_key random_generate_bytes string_index_of
 
       - name: Exercise proof seeding and the proof audit
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture proof_audit_rejects_seeded_sorries unmodelled labeled_block_hands_on return_inside_a_labeled_block
 
       - name: Exercise the generation cache
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p sui-prover --test lean_translate generation_cache -- --nocapture
 
       - name: Evaluate loop header writes and aborts after loops against Move
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture loop_header_writes loop_in_a_branch
 
       - name: Evaluate writes to container entries against Move
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p sui-prover --test lean_translate container_entry -- --nocapture
 
+      - name: Evaluate writes into dynamic field values against Move
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p sui-prover --test lean_translate returned_field_entry -- --nocapture
+
       - name: Evaluate writes through a chosen reference against Move
+        if: ${{ !cancelled() }}
         run: cargo test --locked -p sui-prover --test lean_translate chosen_reference -- --nocapture
 
   internal-tests-stackless-bytecode:

@@ -276,10 +276,8 @@ pub(super) enum RuntimeBorrowSource {
 #[derive(Debug, Clone)]
 pub(super) struct BorrowMutOrigin {
     /// Key expression -- the last positional arg of the borrow_mut-shaped call.
-    /// Works for both the native `Dynamic_field.borrow_mut(parent, key)` and
-    /// for thin wrappers `wrap_fn(parent, key)` that ultimately delegate to it.
-    /// `None` when that arg is the `&mut` container itself: a helper like
-    /// `borrow_or_create(&mut map)` computes its key internally.
+    /// `None` when the callee looks up anything but its last parameter: a helper
+    /// like `borrow_or_create(&mut map)` computes its key internally.
     pub key: Option<Expr>,
 }
 
