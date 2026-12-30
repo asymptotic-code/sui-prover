@@ -500,7 +500,7 @@ fn the_post_loop_abort_face_survives_stage_seven() {
 
     aborts_loop_propagate::run(&mut p, &aborts_map).expect("phase 3a.5");
     return_lift::run(&mut p).expect("phase 3b");
-    aborts_live_loop::run(&mut p).expect("phase 3b.5");
+    aborts_live_loop::run(&mut p, &Default::default()).expect("phase 3b.5");
     return_collapse::run(&mut p).expect("phase 3c collapse");
     asymmetric_arms::run(&mut p).expect("phase 3c arms");
     return_collapse::run(&mut p).expect("phase 3c collapse");

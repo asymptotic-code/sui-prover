@@ -946,7 +946,11 @@ fn source_proof_mode_seeds_and_wires_proofs_from_sources() {
     let lakefile = std::fs::read_to_string(out.join("lakefile.lean")).unwrap();
     assert!(lakefile.contains("@[default_target]\nlean_lib SourceProofs where"));
     assert!(lakefile.contains("srcDir := \"../lean\""));
-    assert!(lakefile.contains("roots := #[`Playground.Math_Proofs.pow_spec_aborts_correct]"));
+    assert!(lakefile.contains("roots := sourceProofRoots"));
+    assert_eq!(
+        source_proof_roots(&lakefile),
+        vec!["Playground.Math_Proofs.pow_spec_aborts_correct".to_string()]
+    );
     assert!(!lakefile.contains("lean_lib Proofs where"));
 
     std::fs::create_dir_all(out.join("proof_scaffolds")).unwrap();
@@ -1071,8 +1075,11 @@ fn source_proof_mode_can_seed_one_module_per_obligation() {
     }
     assert!(!source_dir.join("Playground/Math_Proofs.lean").exists());
     let lakefile = std::fs::read_to_string(out.join("lakefile.lean")).unwrap();
-    assert!(lakefile.contains("`Playground.Math_Proofs.pow_asserts_correct"));
-    assert!(lakefile.contains("`Playground.Math_Proofs.pow_correct"));
+    assert!(source_proof_roots(&lakefile)
+        .contains(&"Playground.Math_Proofs.pow_asserts_correct".to_string()));
+    assert!(
+        source_proof_roots(&lakefile).contains(&"Playground.Math_Proofs.pow_correct".to_string())
+    );
 }
 
 #[test]
@@ -1224,19 +1231,8 @@ fn source_proof_mode_sets_a_drifted_proof_aside_and_keeps_the_others() {
             None,
         )
     };
-    let roots = || {
-        let lakefile = std::fs::read_to_string(output.join("lakefile.lean")).unwrap();
-        lakefile
-            .split("lean_lib SourceProofs where")
-            .nth(1)
-            .and_then(|block| {
-                block
-                    .lines()
-                    .find(|line| line.trim_start().starts_with("roots :="))
-            })
-            .map(str::to_string)
-            .unwrap_or_default()
-    };
+    let roots =
+        || source_proof_roots(&std::fs::read_to_string(output.join("lakefile.lean")).unwrap());
     let manifest = || -> toml::Table {
         toml::from_str(&std::fs::read_to_string(output.join("obligations.toml")).unwrap()).unwrap()
     };
@@ -1251,7 +1247,7 @@ fn source_proof_mode_sets_a_drifted_proof_aside_and_keeps_the_others() {
             .cloned()
     };
     render(&prog).expect("initial render");
-    assert!(roots().contains("`Playground.Math_Proofs.pow_correct"));
+    assert!(roots().contains(&"Playground.Math_Proofs.pow_correct".to_string()));
     let original = std::fs::read(&drifted).unwrap();
     let kept_original = std::fs::read(&kept).unwrap();
 
@@ -1263,12 +1259,12 @@ fn source_proof_mode_sets_a_drifted_proof_aside_and_keeps_the_others() {
     assert_eq!(std::fs::read(&kept).unwrap(), kept_original);
     let built = roots();
     assert!(
-        !built.contains("`Playground.Math_Proofs.pow_correct"),
-        "{built}"
+        !built.contains(&"Playground.Math_Proofs.pow_correct".to_string()),
+        "{built:?}"
     );
     assert!(
-        built.contains("`Playground.Math_Proofs.pow_asserts_correct"),
-        "{built}"
+        built.contains(&"Playground.Math_Proofs.pow_asserts_correct".to_string()),
+        "{built:?}"
     );
     let rows = manifest();
     assert!(drift_of(&rows, "pow_asserts_correct").is_none());
@@ -1292,7 +1288,7 @@ fn source_proof_mode_sets_a_drifted_proof_aside_and_keeps_the_others() {
         .to_string();
     std::fs::write(&drifted, source.replace(&marker, replacement)).unwrap();
     render(&prog).expect("an acknowledged statement renders");
-    assert!(roots().contains("`Playground.Math_Proofs.pow_correct"));
+    assert!(roots().contains(&"Playground.Math_Proofs.pow_correct".to_string()));
     assert!(drift_of(&manifest(), "pow_correct").is_none());
 }
 
@@ -1407,8 +1403,11 @@ fn source_proof_mode_inserts_missing_stubs_once_without_replacing_existing_proof
 
     assert_eq!(std::fs::read_to_string(&source_proof).unwrap(), after_first);
     let lakefile = std::fs::read_to_string(out.join("lakefile.lean")).unwrap();
-    assert!(lakefile.contains("`Playground.Math_Proofs.pow_correct"));
-    assert!(lakefile.contains("`Playground.Math_Proofs.pow_asserts_correct"));
+    assert!(
+        source_proof_roots(&lakefile).contains(&"Playground.Math_Proofs.pow_correct".to_string())
+    );
+    assert!(source_proof_roots(&lakefile)
+        .contains(&"Playground.Math_Proofs.pow_asserts_correct".to_string()));
 }
 
 #[test]
@@ -1803,4 +1802,20 @@ fn render_reclaims_legacy_backend_leftovers_after_bootstrap() {
         out.join("Playground/Math.lean").is_file(),
         "sweep removed a freshly rendered module"
     );
+}
+
+/// The module names of the `SourceProofs` roots string in a rendered lakefile.
+fn source_proof_roots(lakefile: &str) -> Vec<String> {
+    let line = lakefile
+        .split("def sourceProofRoots")
+        .nth(1)
+        .and_then(|rest| rest.lines().nth(1))
+        .unwrap_or_default();
+    let start = line.find('"').map_or(0, |at| at + 1);
+    let end = line.find("\".splitOn").unwrap_or(start);
+    line[start..end]
+        .split("\\n")
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
 }

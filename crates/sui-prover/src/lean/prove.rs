@@ -1064,7 +1064,7 @@ fn render_expected_obligations(
                         source: source_name(*qid),
                         target: source_name(*qid),
                         kind: ExpectedObligationKind::TargetlessTheorem,
-                        required: function.module_env.is_target(),
+                        required: function.is_target(),
                     },
                 )?;
             }
@@ -1081,7 +1081,7 @@ fn render_expected_obligations(
                 source: source_name(*qid),
                 target: source_name(target_qid),
                 kind,
-                required: function.module_env.is_target(),
+                required: function.is_target(),
             },
         )?;
     }
@@ -1102,7 +1102,7 @@ fn render_expected_obligations(
                 source: source_name(*qid),
                 target: source_name(target_qid),
                 kind: ExpectedObligationKind::TrustedAxiom(reason),
-                required: function.module_env.is_target(),
+                required: function.is_target(),
             },
         )?;
     }

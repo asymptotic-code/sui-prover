@@ -527,7 +527,7 @@ fn bind_calls(program: &Program, b: &mut Block, callees: &AbortsMap) {
 
 /// Whether `b` reads a call of `callees` that can abort, or a vector or map
 /// element, outside the `NoAbort` arm of a match on its abort check.
-fn reads_unguarded(
+pub(super) fn reads_unguarded(
     program: &Program,
     option: StructId,
     callees: &AbortsMap,
