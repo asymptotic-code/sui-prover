@@ -123,15 +123,27 @@ pub struct LeanConfig {
     #[clap(name = "audit-clean-room", long = "audit-clean-room", global = true)]
     pub audit_clean_room: bool,
 
-    /// Generate under the clean-room rules without auditing: the overlay is
-    /// scanned first and no persistent query cache is read. For a step that
-    /// prepares the tree a clean-room audit then judges.
+    /// Generate under the clean-room rules without auditing: the overlay's
+    /// native models, all that generation elaborates of it, are scanned first
+    /// and no persistent query cache is read. For a step that prepares the tree
+    /// a clean-room audit then judges.
     #[clap(
         name = "clean-room-generation",
         long = "clean-room-generation",
         global = true
     )]
     pub clean_room_generation: bool,
+
+    /// With `--generate-only`: publish the project the generation cache keeps
+    /// for these inputs, or fail before the Move model is built. For a caller
+    /// that sets memory aside for a generation and wants to know first
+    /// whether one is needed.
+    #[clap(
+        name = "generation-cache-only",
+        long = "generation-cache-only",
+        global = true
+    )]
+    pub generation_cache_only: bool,
 
     /// Dump the post-pipeline IR
     /// (`lean_pipeline::ir::Program`) in a human-readable pseudocode
@@ -298,6 +310,10 @@ pub async fn execute(
         &general_config.generation_mode,
     )?;
     anyhow::ensure!(
+        !general_config.generation_cache_only || general_config.generate_only,
+        "--generation-cache-only requires --generate-only"
+    );
+    anyhow::ensure!(
         test_config.results_toml.is_none() || build_config.test,
         "--test-results-toml requires --test"
     );
@@ -319,13 +335,21 @@ pub async fn execute(
 
     // Generation elaborates the overlay's native models, so a file the scan
     // refuses must never get that far: the audit's own scan comes too late.
+    // It elaborates nothing else there, and an audit scans what it builds, so
+    // only an audit of the whole package needs every file clean by now.
     if general_config.audit_proofs || general_config.clean_room_generation {
         let package_dir = match path {
             Some(path) => std::fs::canonicalize(path)
                 .with_context(|| format!("resolving package directory {}", path.display()))?,
             None => std::env::current_dir()?,
         };
-        crate::lean::audit::scan_proof_overlay(&package_dir.join("lean"))?;
+        let whole_audit = general_config.audit_proofs && filter.functions.is_none();
+        crate::lean::audit::scan_proof_overlay(
+            &package_dir.join("lean"),
+            (!whole_audit)
+                .then(std::collections::BTreeSet::new)
+                .as_ref(),
+        )?;
     }
 
     if general_config.audit_existing {
@@ -384,6 +408,10 @@ pub async fn execute(
         Some(crate::lean::generation_cache::Restored::Miss(session)) => Some(*session),
         Some(crate::lean::generation_cache::Restored::Unusable) | None => None,
     };
+    anyhow::ensure!(
+        !general_config.generation_cache_only,
+        "--generation-cache-only: no kept project was published, and none is generated"
+    );
     let model = build_resolved_model(resolved)?;
     if model.has_errors() {
         use codespan_reporting::diagnostic::Severity;
@@ -2268,6 +2296,41 @@ mod tests {
         let mut filter = named();
         assert_eq!(take_audit_selection(false, &mut filter), None);
         assert_eq!(filter.functions, named().functions);
+    }
+
+    /// The scan before generation reads what generation elaborates, the native
+    /// models, and every proof only for an audit of every proof.
+    #[tokio::test]
+    async fn a_selected_audit_gets_past_a_proof_file_only_the_whole_audit_reads() {
+        let refusal = |file: &'static str, functions: Option<Vec<String>>| async move {
+            let temp = tempdir().unwrap();
+            let file = temp.path().join("lean").join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "#eval 1\n").unwrap();
+            let error = execute(
+                Some(temp.path()),
+                LeanConfig {
+                    audit_proofs: true,
+                    audit_existing: true,
+                    ..LeanConfig::default()
+                },
+                BuildConfig::default(),
+                TargetFilterOptions {
+                    modules: None,
+                    functions,
+                },
+                TestConfig::default(),
+                Some(&temp.path().join("output")),
+            )
+            .await
+            .unwrap_err();
+            error.to_string().contains("refusing to audit")
+        };
+        let selected = || Some(vec!["math::foo_spec".to_string()]);
+        let proof = "Pkg/Math_Proofs/baz_correct.lean";
+        assert!(refusal(proof, None).await);
+        assert!(!refusal(proof, selected()).await);
+        assert!(refusal("natives/Pkg/MathNatives.lean", selected()).await);
     }
 
     #[test]

@@ -111,6 +111,8 @@ fn flags_fingerprint(
         audit_strict_statements,
         audit_clean_room,
         clean_room_generation,
+        // Whether a miss generates, not what: such a run hits what others keep.
+        generation_cache_only: _,
         dump_ir,
         dump_ir_stages,
         dump_ir_function,
@@ -622,6 +624,11 @@ mod tests {
     fn the_pipeline_generation_call_is_cacheable() {
         assert!(fingerprint(&[]).is_ok());
         assert!(fingerprint(&["--skip-fetch-latest-git-deps"]).is_ok());
+        assert_eq!(
+            fingerprint(&["--generation-cache-only"]),
+            fingerprint(&[]),
+            "a run that only restores looks for what a generating run keeps"
+        );
     }
 
     #[test]

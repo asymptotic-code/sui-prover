@@ -116,12 +116,15 @@
 //!
 //! `--functions` narrows an audit to the obligations of the specs it names
 //! (`run_selected_proof_audit`), under either artifact regime below. It
-//! selects WHICH obligations are checked and nothing about HOW: the scans,
-//! the roster check and the overlay snapshot stay package-wide, the selected
-//! modules and their imports are built as that regime builds them, and each
-//! selected obligation -- plus every trusted axiom it can rest on -- goes
-//! through the same query, kernel replay and classification. The report
-//! names its selection (`selected_functions`) and is no package verdict.
+//! selects WHICH obligations are checked and nothing about HOW: the roster
+//! check and the overlay snapshot stay package-wide, the overlay scan reads
+//! every file the selection can elaborate or load (its modules' import closure
+//! and the native models, so another spec's unfinished proof refuses only what
+//! imports it), the selected modules and their imports are built as that
+//! regime builds them, and each selected obligation -- plus every trusted axiom
+//! it can rest on -- goes through the same query, kernel replay and
+//! classification. The report names its selection (`selected_functions`) and is
+//! no package verdict.
 //!
 //! # Artifact provenance: cached by default, clean-room on request
 //!
@@ -652,9 +655,12 @@ fn find_lean_token(input: &str, token: &str) -> Option<usize> {
     input.match_indices(token).find_map(|(index, _)| {
         let bytes = input.as_bytes();
         let before = index.checked_sub(1).map(|offset| bytes[offset]);
-        let after = bytes.get(index + token.len()).copied();
-        (!before.is_some_and(is_lean_identifier_byte)
-            && !after.is_some_and(is_lean_identifier_byte))
+        let after = &bytes[index + token.len()..];
+        // A word can follow a symbol or a character literal directly, and a
+        // quoted name can follow a word.
+        (!before.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            && (after.starts_with("«".as_bytes())
+                || !after.first().copied().is_some_and(is_lean_identifier_byte)))
         .then_some(index)
     })
 }
@@ -690,42 +696,26 @@ fn find_lean_name_sequence(input: &str, components: &[&str]) -> Option<usize> {
         .min()
 }
 
-fn lean_attribute_end(input: &str) -> Option<usize> {
-    let bytes = input.as_bytes();
+/// Where the attributes that `input` starts inside end. A `]` after a quote or
+/// a comment opener may be text, so then the rest of the file counts.
+fn lean_attribute_end(input: &str) -> usize {
     let mut depth = 1usize;
-    let mut index = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-        } else if byte == b'"' {
-            in_string = true;
-        } else if byte == b'[' {
-            depth += 1;
-        } else if byte == b']' {
-            depth -= 1;
-            if depth == 0 {
-                return Some(index);
-            }
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '"' | '\'' | '«' | '-' => break,
+            '[' => depth += 1,
+            ']' if depth == 1 => return index,
+            ']' => depth -= 1,
+            _ => {}
         }
-        index += 1;
     }
-    None
+    input.len()
 }
 
-fn find_initializer_attribute(input: &str) -> Option<(usize, &'static str)> {
-    input.match_indices("@[").find_map(|(attribute_start, _)| {
-        let body = &input[attribute_start + 2..];
-        let attribute_end = lean_attribute_end(body)?;
-        let body = &body[..attribute_end];
+fn find_initializer_attribute(input: &str, code: &str) -> Option<(usize, &'static str)> {
+    code.match_indices("@[").find_map(|(attribute_start, _)| {
+        let body = attribute_start + 2;
+        let body = &code[body..][..lean_attribute_end(&input[body..])];
         [
             find_lean_token(body, "init").map(|_| "@[init]"),
             find_lean_token(body, "builtin_init").map(|_| "@[builtin_init]"),
@@ -741,8 +731,8 @@ fn find_initializer_attribute(input: &str) -> Option<(usize, &'static str)> {
 }
 
 fn forbidden_import_time_construct(input: &str) -> Option<(usize, &'static str)> {
-    // A comment or a string runs nothing: a proof about a Move function named
-    // `initialize` says so in its comments.
+    // A comment runs nothing: a proof about a Move function named `initialize`
+    // says so in its comments.
     let code = lean_code_without_comments_and_strings(input);
     [
         code.match_indices("#eval")
@@ -750,7 +740,7 @@ fn forbidden_import_time_construct(input: &str) -> Option<(usize, &'static str)>
             .map(|(index, _)| (index, "#eval")),
         find_lean_token(&code, "initialize").map(|index| (index, "initialize")),
         find_lean_token(&code, "builtin_initialize").map(|index| (index, "builtin_initialize")),
-        find_initializer_attribute(&code),
+        find_initializer_attribute(input, &code),
     ]
     .into_iter()
     .flatten()
@@ -772,160 +762,78 @@ fn forbidden_z3_trust_construct(input: &str) -> Option<(usize, &'static str)> {
     .min_by_key(|(index, _)| *index)
 }
 
+/// Where Lean cannot read a declaration's name or universes it skips raw text, a
+/// comment opener too, and reads the comment as code.
+fn may_skip_comment_opener(text: &str) -> bool {
+    if let Some(universes) = text.strip_prefix(".{") {
+        let end = universes.find(['}', '{', '-', '\'', '"', '«']);
+        return !end.is_some_and(|end| universes[end..].starts_with('}'));
+    }
+    ["def", "theorem", "opaque", "axiom", "inductive"]
+        .iter()
+        .filter_map(|keyword| text.strip_prefix(keyword))
+        .any(|name| !name.starts_with('\'') && name.trim_start().starts_with(['-', '/', '\'']))
+}
+
+/// `input` with blanks for the text that is a comment however Lean reads the
+/// file. Everything else stays, strings and the tail of a nested comment too: in
+/// doubt a text counts as code, which can refuse a file.
+///
+/// After a blank Lean's own grammar reads `--` and `/-` as a comment, unless it
+/// is in a string, a quoted name or a comment already, or skipped as in
+/// `may_skip_comment_opener`. Code returns from the first three only past a `"`,
+/// `{` or `\`, a `»`, a `-/` or the end of a line comment, so the blanks stop
+/// there; after the last one, or a tab, nothing is blanked any more.
 fn lean_code_without_comments_and_strings(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut output = bytes.to_vec();
+    // At a tab or a lone carriage return Lean gives up what it reads, a doc
+    // comment too, and reads on from there.
+    let bad_blank =
+        |rest: &[u8]| matches!(rest, [b'\t', ..] | [b'\r', ..]) && !rest.starts_with(b"\r\n");
+    let mut after_quote = false;
+    let mut after_dashes = false;
     let mut index = 0usize;
-    let mut block_depth = 0usize;
-    let mut line_comment = false;
-    let mut string = false;
-    let mut escaped = false;
     while index < bytes.len() {
-        if line_comment {
-            if bytes[index] == b'\n' {
-                line_comment = false;
-            } else {
-                output[index] = b' ';
-            }
-            index += 1;
-            continue;
+        if input.get(index..).is_some_and(may_skip_comment_opener) || bad_blank(&bytes[index..]) {
+            break;
         }
-        if block_depth > 0 {
-            if bytes[index..].starts_with(b"/-") {
-                output[index] = b' ';
-                output[index + 1] = b' ';
-                block_depth += 1;
-                index += 2;
-            } else if bytes[index..].starts_with(b"-/") {
-                output[index] = b' ';
-                output[index + 1] = b' ';
-                block_depth -= 1;
-                index += 2;
-            } else {
-                if bytes[index] != b'\n' {
-                    output[index] = b' ';
+        let line = bytes[index..].starts_with(b"--");
+        let block = bytes[index..].starts_with(b"/-") && !after_dashes;
+        after_quote |= bytes[index] == b'"';
+        after_dashes = (after_dashes || line) && bytes[index] != b'\n';
+        let mut end = index + 1;
+        let before = &bytes[..index];
+        // In `' --` the blank may belong to a character literal.
+        let after_blank = (before.is_empty() || before.ends_with(b" ") || before.ends_with(b"\n"))
+            && !before.ends_with(b"' ")
+            && !before.ends_with(b"'\n")
+            && !before.ends_with(b"'\r\n");
+        if after_blank && (line || block) {
+            while end < bytes.len() {
+                let rest = &bytes[end..];
+                if block && end > index + 2 && rest.starts_with(b"-/") {
+                    end += 2;
+                    break;
                 }
-                index += 1;
-            }
-            continue;
-        }
-        if string {
-            if bytes[index] != b'\n' {
-                output[index] = b' ';
-            }
-            if escaped {
-                escaped = false;
-            } else if bytes[index] == b'\\' {
-                escaped = true;
-            } else if bytes[index] == b'"' {
-                string = false;
-            }
-            index += 1;
-            continue;
-        }
-        if bytes[index..].starts_with("«".as_bytes()) {
-            // A quoted name is one identifier: a quote, a bracket or a comment
-            // opener inside it is a name character.
-            index += "«".len();
-            while index < bytes.len() && !bytes[index..].starts_with("»".as_bytes()) {
-                if matches!(bytes[index], b'"' | b'[' | b']') {
-                    output[index] = b' ';
+                if line && (rest[0] == b'\n' || rest.starts_with(b"-/"))
+                    || after_quote && matches!(rest[0], b'"' | b'{' | b'\\')
+                    || rest.starts_with("»".as_bytes())
+                    || block && bad_blank(rest)
+                {
+                    break;
                 }
-                index += 1;
+                end += 1;
             }
-            index = (index + "»".len()).min(bytes.len());
-        } else if let Some(end) =
-            lean_raw_string_end(bytes, index).or_else(|| lean_char_literal_end(bytes, index))
-        {
             for byte in &mut output[index..end] {
                 if *byte != b'\n' {
                     *byte = b' ';
                 }
             }
-            index = end;
-        } else if bytes[index..].starts_with(b"--") {
-            output[index] = b' ';
-            output[index + 1] = b' ';
-            line_comment = true;
-            index += 2;
-        } else if bytes[index..].starts_with(b"/-") {
-            output[index] = b' ';
-            output[index + 1] = b' ';
-            block_depth = 1;
-            index += 2;
-        } else if bytes[index] == b'"' {
-            output[index] = b' ';
-            string = true;
-            index += 1;
-        } else {
-            index += 1;
         }
+        index = end;
     }
-    String::from_utf8(output).expect("masking preserves the input's UTF-8 bytes")
-}
-
-/// The end of a raw string literal at `start` (`r"..."`, `r#"..."#`): a
-/// backslash in it escapes nothing, so `r"\"` is closed.
-fn lean_raw_string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'r')
-        || start
-            .checked_sub(1)
-            .is_some_and(|previous| is_lean_identifier_byte(bytes[previous]))
-    {
-        return None;
-    }
-    let hashes = bytes[start + 1..]
-        .iter()
-        .take_while(|byte| **byte == b'#')
-        .count();
-    let open = start + 1 + hashes;
-    if bytes.get(open) != Some(&b'"') {
-        return None;
-    }
-    let mut closing = vec![b'"'];
-    closing.extend(std::iter::repeat_n(b'#', hashes));
-    let body = open + 1;
-    Some(
-        bytes[body..]
-            .windows(closing.len())
-            .position(|window| window == closing.as_slice())
-            .map_or(bytes.len(), |found| body + found + closing.len()),
-    )
-}
-
-/// The end of a character literal at `start` (`'a'`, `'"'`, `'\''`, `'\x41'`,
-/// `'\u{2200}'`), so a quote or comment opener inside one opens nothing. A
-/// quote after an identifier character belongs to the name (`h'`).
-fn lean_char_literal_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'\'')
-        || start
-            .checked_sub(1)
-            .is_some_and(|previous| is_lean_identifier_byte(bytes[previous]))
-    {
-        return None;
-    }
-    let body = start + 1;
-    let first = *bytes.get(body)?;
-    let close = match first {
-        b'\\' => match *bytes.get(body + 1)? {
-            b'x' => body + 4,
-            b'u' if bytes.get(body + 2) == Some(&b'{') => {
-                let digits = bytes[body + 3..]
-                    .iter()
-                    .take(9)
-                    .position(|byte| *byte == b'}')?;
-                body + 3 + digits + 1
-            }
-            _ => body + 2,
-        },
-        b'\'' | b'\n' => return None,
-        0x00..=0x7f => body + 1,
-        0xc0..=0xdf => body + 2,
-        0xe0..=0xef => body + 3,
-        0xf0..=0xf7 => body + 4,
-        _ => return None,
-    };
-    (bytes.get(close) == Some(&b'\'')).then_some(close + 1)
+    String::from_utf8(output).expect("blanking whole characters keeps valid UTF-8")
 }
 
 fn forbidden_proof_metaprogram_construct(input: &str) -> Option<(usize, &'static str)> {
@@ -984,25 +892,22 @@ fn forbidden_proof_metaprogram_construct(input: &str) -> Option<(usize, &'static
 /// fixpoint theory behind termination arguments, is on the list. An `import` is
 /// not a use: without the name it adds nothing a file can call.
 fn forbidden_lean_namespace_use(input: &str) -> Option<usize> {
-    let code = lean_code_without_comments_and_strings(input).replace(['«', '»'], "");
-    let mut offset = 0;
-    for line in code.split_inclusive('\n') {
-        let first = line.split_whitespace().next();
-        if !matches!(first, Some("import" | "public" | "meta")) {
-            let mut from = 0;
-            while let Some(found) = find_lean_name_reference(&line[from..], "Lean") {
-                let at = from + found;
-                let rest = &line[at + "Lean".len()..];
-                let on_list = rest.strip_prefix(".Order").is_some_and(|after| {
-                    !after.bytes().next().is_some_and(is_lean_identifier_byte)
-                });
-                if !on_list {
-                    return Some(offset + at);
-                }
-                from = at + "Lean".len();
-            }
+    let code = lean_code_without_comments_and_strings(input).replace(['«', '»'], "  ");
+    let mut from = 0;
+    while let Some(found) = find_lean_token(&code[from..], "Lean") {
+        let at = from + found;
+        from = at + "Lean".len();
+        let on_list = code[from..]
+            .strip_prefix(".Order")
+            .is_some_and(|after| !after.bytes().next().is_some_and(is_lean_identifier_byte));
+        let line = &input[input[..at].rfind('\n').map_or(0, |end| end + 1)..at];
+        let imported = line.contains("import")
+            && line
+                .split_whitespace()
+                .all(|word| matches!(word, "public" | "meta" | "import" | "all"));
+        if !on_list && !imported {
+            return Some(at);
         }
-        offset += line.len();
     }
     None
 }
@@ -1033,13 +938,14 @@ fn overlay_option_allowed(option: &str) -> bool {
 }
 
 /// The first `set_option` whose name is not on the list, as (offset, name).
-/// Quoted components spell the same option, so `«` and `»` are dropped.
+/// Quoted components spell the same option, so `«` and `»` are dropped. The name
+/// is read from `input`: a comment before it is no name on the list.
 fn forbidden_overlay_option(input: &str) -> Option<(usize, String)> {
     let code = lean_code_without_comments_and_strings(input);
     let mut from = 0;
     while let Some(found) = find_lean_token(&code[from..], "set_option") {
         let start = from + found + "set_option".len();
-        let name = code[start..]
+        let name = input[start..]
             .trim_start()
             .chars()
             .take_while(|ch| !ch.is_whitespace())
@@ -1347,14 +1253,29 @@ fn scan_generated_sources_for_z3_bypasses(output_dir: &Path) -> anyhow::Result<(
     Ok(())
 }
 
-/// Reject any `.lean` file under the proof overlay that may execute code at
-/// import time. The reserved tokens are looked for in the code: comments and
-/// strings run nothing, and the lexer reads raw strings, character literals
-/// and quoted names, so none of those can open a comment that hides code.
 /// The source checks on a proof overlay, callable before anything elaborates it.
-pub fn scan_proof_overlay(overlay_root: &Path) -> anyhow::Result<()> {
+///
+/// `reachable` holds the modules the caller's run can elaborate or load, as
+/// `source_import_closure` found them: of the overlay, only their files and the
+/// native models, which generation elaborates for every run, are then read. A
+/// file outside both is an input to nothing the run does. `None` reads every
+/// file.
+pub fn scan_proof_overlay(
+    overlay_root: &Path,
+    reachable: Option<&BTreeSet<String>>,
+) -> anyhow::Result<()> {
     reject_reserved_module_collisions(overlay_root, "proof-overlay")?;
-    scan_overlay_for_import_time_execution(overlay_root)
+    let Some(reachable) = reachable else {
+        return scan_overlay_for_import_time_execution(overlay_root);
+    };
+    scan_overlay_for_import_time_execution(&overlay_root.join("natives"))?;
+    for module in reachable {
+        let file = lean_module_file(overlay_root, module, "lean")?;
+        if file.is_file() {
+            scan_overlay_file(&file)?;
+        }
+    }
+    Ok(())
 }
 
 fn scan_overlay_for_import_time_execution(overlay_root: &Path) -> anyhow::Result<()> {
@@ -1370,81 +1291,93 @@ fn scan_overlay_for_import_time_execution(overlay_root: &Path) -> anyhow::Result
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-                continue;
-            }
-            if path.extension().and_then(|e| e.to_str()) != Some("lean") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?;
-            if let Some((offset, token)) = forbidden_import_time_construct(&text) {
-                let line = text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
-                anyhow::bail!(
-                    "proof audit: refusing to audit -- {}:{} contains reserved import-time \
-                     execution token `{}`. Proof overlay files must not contain \
-                     `#eval`, `initialize`, `builtin_initialize`, `@[init]`, or `@[builtin_init]` \
-                     outside comments and strings; remove it before auditing.",
-                    path.display(),
-                    line,
-                    token
-                );
-            }
-            if let Some((offset, token)) = forbidden_z3_trust_construct(&text) {
-                let line = text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
-                anyhow::bail!(
-                    "proof audit: refusing to audit -- {}:{} contains reserved Z3 trust \
-                     token `{}`. Use `move_auto`; direct solver, oracle, and \
-                     attestation access is forbidden.",
-                    path.display(),
-                    line,
-                    token
-                );
-            }
-            if let Some((offset, token)) = forbidden_native_decide_axiom_construct(&text) {
-                let line = text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
-                anyhow::bail!(
-                    "proof audit: refusing to audit -- {}:{} contains forged native_decide \
-                     provenance `{}`. Hand-authored axioms may not use the compiler-reserved \
-                     `_native.native_decide` namespace.",
-                    path.display(),
-                    line,
-                    token
-                );
-            }
-            if let Some((offset, token)) = forbidden_proof_metaprogram_construct(&text) {
-                let line = text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
-                anyhow::bail!(
-                    "proof audit: refusing to audit -- {}:{} contains reserved proof \
-                     metaprogram token `{}`. Proof overlays may contain theorem terms and \
-                     tactics, but may not define or execute custom elaborators.",
-                    path.display(),
-                    line,
-                    token
-                );
-            }
-            if forbidden_lean_namespace_use(&text).is_some() {
-                anyhow::bail!(
-                    "proof audit: refusing to audit -- {} names Lean's own namespace beyond \
-                     `Lean.Order`. Proof overlays reason about Move code and have no use for \
-                     the elaborator, the compiler or the environment.",
-                    path.display()
-                );
-            }
-            if let Some((offset, option)) = forbidden_overlay_option(&text) {
-                let line = lean_code_without_comments_and_strings(&text)[..offset]
-                    .bytes()
-                    .filter(|byte| *byte == b'\n')
-                    .count()
-                    + 1;
-                anyhow::bail!(
-                    "proof audit: refusing to audit -- {}:{} sets Lean option `{}`, which is \
-                     not on the list an overlay may set.",
-                    path.display(),
-                    line,
-                    option
-                );
+            } else if path.extension().and_then(|e| e.to_str()) == Some("lean") {
+                scan_overlay_file(&path)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Reject a proof overlay file that may execute code at import time. The
+/// reserved tokens are looked for in all text but what is a comment however
+/// Lean reads the file (`lean_code_without_comments_and_strings`).
+fn scan_overlay_file(path: &Path) -> anyhow::Result<()> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if let Some((offset, token)) = forbidden_import_time_construct(&text) {
+        let line = text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
+        anyhow::bail!(
+            "proof audit: refusing to audit -- {}:{} contains reserved import-time \
+             execution token `{}`. Proof overlay files must not contain \
+             `#eval`, `initialize`, `builtin_initialize`, `@[init]`, or `@[builtin_init]`. \
+             The word also counts in a string, and in a comment the scan cannot tell \
+             from code; remove or reword it before auditing.",
+            path.display(),
+            line,
+            token
+        );
+    }
+    if let Some((offset, token)) = forbidden_z3_trust_construct(&text) {
+        let line = text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
+        anyhow::bail!(
+            "proof audit: refusing to audit -- {}:{} contains reserved Z3 trust \
+             token `{}`. Use `move_auto`; direct solver, oracle, and \
+             attestation access is forbidden.",
+            path.display(),
+            line,
+            token
+        );
+    }
+    if let Some((offset, token)) = forbidden_native_decide_axiom_construct(&text) {
+        let line = text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
+        anyhow::bail!(
+            "proof audit: refusing to audit -- {}:{} contains forged native_decide \
+             provenance `{}`. Hand-authored axioms may not use the compiler-reserved \
+             `_native.native_decide` namespace.",
+            path.display(),
+            line,
+            token
+        );
+    }
+    if let Some((offset, token)) = forbidden_proof_metaprogram_construct(&text) {
+        let line = text[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
+        anyhow::bail!(
+            "proof audit: refusing to audit -- {}:{} contains reserved proof \
+             metaprogram token `{}`. Proof overlays may contain theorem terms and \
+             tactics, but may not define or execute custom elaborators.",
+            path.display(),
+            line,
+            token
+        );
+    }
+    if let Some(offset) = forbidden_lean_namespace_use(&text) {
+        let line = lean_code_without_comments_and_strings(&text)[..offset]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+            + 1;
+        anyhow::bail!(
+            "proof audit: refusing to audit -- {}:{} names Lean's own namespace beyond \
+             `Lean.Order`. Proof overlays reason about Move code and have no use for \
+             the elaborator, the compiler or the environment. The word also counts in a \
+             string, and in a comment the scan cannot tell from code: reword it there.",
+            path.display(),
+            line
+        );
+    }
+    if let Some((offset, option)) = forbidden_overlay_option(&text) {
+        let line = lean_code_without_comments_and_strings(&text)[..offset]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+            + 1;
+        anyhow::bail!(
+            "proof audit: refusing to audit -- {}:{} sets Lean option `{}`, which is \
+             not on the list an overlay may set.",
+            path.display(),
+            line,
+            option
+        );
     }
     Ok(())
 }
@@ -2731,8 +2664,9 @@ pub async fn run_proof_audit(
 /// every proof in it for each session's one spec.
 ///
 /// The selection narrows WHICH obligations are checked, in either mode, and
-/// nothing about HOW one is checked. The source scans, the expected-roster
-/// check and the overlay snapshot still read the whole package; a clean room
+/// nothing about HOW one is checked. The scan of the generated tree, the
+/// expected-roster check and the overlay snapshot still read the whole package,
+/// and the overlay scan reads every file the selection can reach; a clean room
 /// is still a copy of the whole generated project that starts with no build,
 /// in which Lake builds the selected modules and everything they import; and
 /// each selected obligation goes through the same query, kernel replay and
@@ -2762,12 +2696,13 @@ fn source_selected(source: &str, name: &str) -> bool {
 /// modules import: those are the only ones a selected proof can rest on, and
 /// a trusted axiom earns its trust from its own row. A name that selects
 /// nothing has no rows, which its reader reports as missing. Returns the
-/// selection's source import closure with it.
+/// selection's source import closure with it, `None` when it cannot be told:
+/// the selection then takes every trusted axiom.
 fn select_obligations(
     manifest: Manifest,
     functions: &[String],
     roots: &[&Path],
-) -> anyhow::Result<(Manifest, BTreeSet<String>)> {
+) -> anyhow::Result<(Manifest, Option<BTreeSet<String>>)> {
     let selected = |source: &str| functions.iter().any(|name| source_selected(source, name));
     let closure = source_import_closure(
         manifest
@@ -2783,7 +2718,11 @@ fn select_obligations(
             .obligation
             .into_iter()
             .filter(|ob| {
-                selected(&ob.source) || (ob.kind == "trusted_axiom" && closure.contains(&ob.module))
+                selected(&ob.source)
+                    || (ob.kind == "trusted_axiom"
+                        && closure
+                            .as_ref()
+                            .is_none_or(|closure| closure.contains(&ob.module)))
             })
             .collect(),
         spec_no_obligation: manifest
@@ -2830,7 +2769,6 @@ async fn run_proof_audit_with_statement_budget(
     let overlay_root = package_dir.join("lean");
     let overlay_snapshot = proof_overlay_snapshot(&overlay_root)?;
     let declared_axioms = load_declared_axioms(package_dir)?;
-    scan_proof_overlay(&overlay_root)?;
     let manifest_path = output_dir.join("obligations.toml");
     let raw = std::fs::read_to_string(&manifest_path).with_context(|| {
         format!(
@@ -2844,10 +2782,12 @@ async fn run_proof_audit_with_statement_budget(
         Some(functions) => {
             let (manifest, closure) =
                 select_obligations(manifest, functions, &[overlay_root.as_path(), output_dir])?;
-            (manifest, Some(closure))
+            (manifest, closure)
         }
         None => (manifest, None),
     };
+    // Before the first Lake or Lean process of the audit.
+    scan_proof_overlay(&overlay_root, selected_closure.as_ref())?;
 
     // Carried verbatim from the manifest, not derived here: the audit
     // sees Lean declarations, and these have none by definition -- the
@@ -3421,23 +3361,56 @@ async fn run_proof_audit_with_statement_budget(
     Ok(summary)
 }
 
-/// The modules `source` imports. Over-approximates: `import` anywhere in the
-/// code counts, because the only failure this can cause is a row marked
-/// suspicious, and a header has to be text to work at all.
-fn lean_source_imports(source: &str) -> Vec<String> {
-    // Read by token: line breaks carry no meaning in a Lean header.
-    let code = lean_code_without_comments_and_strings(source);
-    let mut words = code.split_whitespace();
-    let mut imports = Vec::new();
-    while let Some(word) = words.next() {
-        if word != "import" {
-            continue;
-        }
-        if let Some(module) = words.find(|word| !matches!(*word, "all" | "runtime")) {
-            imports.push(module.replace(['«', '»'], ""));
+/// The modules `source` can import. The pinned Lake and Lean read a module's
+/// name only after the letters `import`, past blanks, comments and at most one
+/// `all`, and Lake wants no space after either word. So the name after those
+/// letters counts wherever they stand, and no header has to be parsed: one in a
+/// comment or a string only makes the audit read more. `None` when a block
+/// comment or a name that is not plain ASCII follows: the file may then import
+/// anything.
+fn lean_source_imports(source: &str) -> Option<BTreeSet<String>> {
+    let mut imports = BTreeSet::new();
+    for (at, keyword) in source.match_indices("import") {
+        let named = past_line_comments(&source[at + keyword.len()..])?;
+        // `all` is a modifier, or the start of a name.
+        for text in [Some(named), named.strip_prefix("all")]
+            .into_iter()
+            .flatten()
+        {
+            let text = past_line_comments(text)?;
+            let end = text
+                .find(|c: char| !c.is_ascii_alphanumeric() && !"_'!?.".contains(c))
+                .unwrap_or(text.len());
+            let (name, after) = text.split_at(end);
+            if after.starts_with(|c: char| !c.is_ascii()) {
+                return None;
+            }
+            let module = name
+                .split('.')
+                .take_while(|part| part.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'))
+                .collect::<Vec<_>>()
+                .join(".");
+            if !module.is_empty() {
+                imports.insert(module);
+            }
         }
     }
-    imports
+    Some(imports)
+}
+
+/// `text` past the blanks and line comments it starts with, `None` at a block
+/// comment. A doc comment is a token to Lake and Lean, not a comment.
+fn past_line_comments(mut text: &str) -> Option<&str> {
+    loop {
+        text = text.trim_start();
+        if let Some(comment) = text.strip_prefix("--") {
+            text = comment.find('\n').map_or("", |end| &comment[end..]);
+        } else if text.starts_with("/-") && !text.starts_with("/--") && !text.starts_with("/-!") {
+            return None;
+        } else {
+            return Some(text);
+        }
+    }
 }
 
 /// The kernel-rejected modules a theorem's shard reaches through its imports.
@@ -3450,22 +3423,25 @@ fn kernel_rejection_notes(
     if rejected.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(source_import_closure([import.to_string()], roots)?
-        .into_iter()
-        .filter_map(|module| {
-            rejected
-                .get(&module)
-                .map(|reason| format!("kernel replay rejected `{module}`: {reason}"))
+    let closure = source_import_closure([import.to_string()], roots)?;
+    Ok(rejected
+        .iter()
+        .filter(|(module, _)| {
+            closure
+                .as_ref()
+                .is_none_or(|closure| closure.contains(*module))
         })
+        .map(|(module, reason)| format!("kernel replay rejected `{module}`: {reason}"))
         .collect())
 }
 
-/// `modules` and every module their sources import, read from the first of
-/// `roots` holding each module's file.
+/// `modules` and every module their sources import, read from every one of
+/// `roots` that holds a module's file: which of them Lake builds is its choice.
+/// `None` when the imports of one of those files cannot be told.
 fn source_import_closure(
     modules: impl IntoIterator<Item = String>,
     roots: &[&Path],
-) -> anyhow::Result<BTreeSet<String>> {
+) -> anyhow::Result<Option<BTreeSet<String>>> {
     let mut seen = BTreeSet::new();
     let mut stack: Vec<String> = modules.into_iter().collect();
     while let Some(module) = stack.pop() {
@@ -3477,12 +3453,19 @@ fn source_import_closure(
             if file.is_file() {
                 let source = std::fs::read_to_string(&file)
                     .with_context(|| format!("reading {}", file.display()))?;
-                stack.extend(lean_source_imports(&source));
-                break;
+                let Some(imports) = lean_source_imports(&source) else {
+                    eprintln!(
+                        "proof audit: cannot tell what {} imports, so every proof file counts \
+                         as reachable from it",
+                        file.display()
+                    );
+                    return Ok(None);
+                };
+                stack.extend(imports);
             }
         }
     }
-    Ok(seen)
+    Ok(Some(seen))
 }
 
 fn validate_expected_obligations(output_dir: &Path, manifest: &Manifest) -> anyhow::Result<()> {
@@ -4666,6 +4649,37 @@ source = "Pkg::math::bar_spec"
             "def «a--b» := 0 #eval IO.println 1\n",
             "def «a\"» := 0\ninitialize do IO.println 1\n-- \"\n",
             "def «a/-» := 0\ninitialize do IO.println 1\n-- -/\n",
+            "/-/- -/ initialize do IO.println 1\n",
+            "/-/ -/ initialize do IO.println 1\n",
+            "/--/-/- a -/ b -/ def x := 0\n#eval 1\n",
+            "/-- -- -/\n\" -/ def x := 0\n#eval 1\n-- \"\n",
+            "/--\t#eval 1 -/ def x := 0\n",
+            "/- \" -- -/ #eval 1\n",
+            "-- \" /- a\n#eval 1\n-- -/\n",
+            "def s := { x : Nat //--/\n x = x }\n#eval 1\n",
+            "def s := { x : Int //-1 < x }\n#eval 1\n",
+            "example : True \\/--/\n True := .inl trivial\n#eval 1\n",
+            "def s := s!\"{\"/--/\"}\"\n#eval 1\n",
+            "def s := s!\"{'\"'}\"\n#eval 1\n",
+            "def s := \" -- \" #eval 1\n",
+            "def s := \" -- \\q #eval 1\n",
+            "def c := ' -- #eval 1\n",
+            "def c := fun _ ↦'\"'\n#eval 1\n",
+            "def c := 'a'initialize do IO.println 1\n",
+            "initialize«state» : Unit ← pure ()\n",
+            "def «a -- b» := 0 #eval 1\n",
+            "@[deprecated r\"\\\", init] def runAtImport : IO Unit := pure ()\n",
+            "@[simp /- /- -/ ] -/, init] def runAtImport : IO Unit := pure ()\n",
+            "/-\"-/ initialize do IO.println 1\n",
+            "/--/ \" -/ def a := 0\ninitialize do IO.println 1\n-- \"\n",
+            "def /--/ : Nat := 0\n#eval IO.println 1\ndef b := 0 -/\n",
+            "def /-- : Nat := 0\n#eval 1\n-/\n",
+            "theorem /-! : True := trivial\n#eval 1\n-/\n",
+            "def f.{u /-- : Nat := 0\n#eval 1\n-/\n",
+            "def/- -/ /-- : Nat := 0\n#eval 1\n-/\n",
+            "def 'a /- : Nat := 0\n#eval 1\n-/\n",
+            "def f.{1 /- : Nat := 0\n#eval 1\n-/\n",
+            "def f.{}\t /- : Nat := 0\n#eval 1\n-/\n",
         ] {
             std::fs::write(&evil, source).unwrap();
             let err = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
@@ -4681,12 +4695,16 @@ source = "Pkg::math::bar_spec"
              @[simp] def init := 0\n\
              -- operations::initialize takes the config; #eval is not used\n\
              /- builtin_initialize and @[init] /- nested -/ are prose here -/\n\
-             def note := \"initialize #eval @[init]\"\n\
-             def raw := r#\"@[init] \"initialize\" #eval\"#\n\
-             def h' := 'a'\n",
+             /--/ initialize and #eval -/\n\
+             /-/- initialize -/\n\
+             def h' := 'a'\n\
+             theorem h_def' : True := trivial -- initialize\n",
         )
         .unwrap();
         scan_overlay_for_import_time_execution(&overlay).expect("clean overlay passes");
+        for (source, code) in [("/-", "  "), ("/-\n-/x", "  \n  x"), ("/-«-/x", "      x")] {
+            assert_eq!(lean_code_without_comments_and_strings(source), code);
+        }
     }
 
     #[test]
@@ -4706,6 +4724,7 @@ source = "Pkg::math::bar_spec"
             "def f : IO Unit := pure ()\n",
             "@[implemented_by g] def f : Bool := true\n",
             "@[extern \"c_f\"] opaque f : Bool\n",
+            "def s := s!\" -- {include_str f}\"\n",
         ] {
             std::fs::write(&proof, source).unwrap();
             let error = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
@@ -4733,6 +4752,8 @@ source = "Pkg::math::bar_spec"
             "def x := «Lean».Name\n",
             "def x := Lean.OrderOther\n",
             "namespace Lean\ndef x := 0\nend Lean\n",
+            "public def x := Lean.versionString\n",
+            "def x := \"\nimport \" ++ Lean.versionString\n",
         ] {
             std::fs::write(&proof, source).unwrap();
             let error = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
@@ -4767,6 +4788,7 @@ source = "Pkg::math::bar_spec"
             "auto.smt",
             "compiler.any",
             "unknownOption",
+            "/- /- -/ linter.any -/ debug.any",
         ] {
             std::fs::write(&proof, format!("set_option {option} true in\ndef x := 0\n")).unwrap();
             let error = scan_overlay_for_import_time_execution(&overlay).unwrap_err();
@@ -6951,31 +6973,69 @@ obligations = ["bar_correct"]
         }
     }
 
-    /// The source scans read the whole overlay before anything is built, under
-    /// a selection too: in a file the selected proof imports, and in one it
-    /// does not.
+    /// Files written over a fixture, by their path beside its two trees.
+    fn write_beside(fixture: &SiblingAuditFixture, files: &[(&str, &str)]) {
+        for (file, source) in files {
+            let path = fixture.package.parent().unwrap().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+    }
+
+    const RUNS_AT_IMPORT: &str = "theorem helper : True := trivial\n#eval 1\n";
+
+    /// The scan comes before anything is built, and reads every overlay file
+    /// the selected proof can make Lean read, whichever way it gets there. An
+    /// import it cannot follow may lead anywhere, so then it reads them all.
     #[tokio::test]
-    async fn a_selected_audit_refuses_a_forbidden_construct_anywhere_in_the_overlay() {
-        for imported in [true, false] {
+    async fn a_selected_audit_refuses_a_forbidden_construct_it_can_reach() {
+        let foo = "package/lean/Pkg/Math_Proofs/foo_correct.lean";
+        let helper = ("package/lean/Proofs/Helper.lean", RUNS_AT_IMPORT);
+        for (reached, files) in [
+            (
+                "imported by the proof",
+                vec![(foo, "import Pkg.Math\nimport Proofs.Helper\n"), helper],
+            ),
+            (
+                "imported through a helper",
+                vec![
+                    (foo, "import Pkg.Math\nimport Proofs.Mid\n"),
+                    ("package/lean/Proofs/Mid.lean", "import Proofs.Helper\n"),
+                    helper,
+                ],
+            ),
+            (
+                "imported after a module named like the modifier before it",
+                vec![
+                    (foo, "module\nimport all all\nimport Proofs.Helper\n"),
+                    helper,
+                ],
+            ),
+            (
+                "imported by a generated module",
+                vec![("output/Pkg/Math.lean", "import Proofs.Helper\n"), helper],
+            ),
+            (
+                "imported by the generated file of a name both trees hold",
+                vec![
+                    (foo, "import Proofs.Mid\n"),
+                    ("package/lean/Proofs/Mid.lean", "def mid := 0\n"),
+                    ("output/Proofs/Mid.lean", "import Proofs.Helper\n"),
+                    helper,
+                ],
+            ),
+            (
+                "a native model",
+                vec![("package/lean/natives/Pkg/MathNatives.lean", RUNS_AT_IMPORT)],
+            ),
+            (
+                "behind an import the audit cannot follow",
+                vec![(foo, "import Pkg.Math\nimport Proofs.«a b»\n"), helper],
+            ),
+        ] {
             for mode in [AuditMode::CleanRoom, AuditMode::Cached] {
                 let fixture = SiblingAuditFixture::new();
-                let helpers = fixture.package.join("lean").join("Proofs");
-                std::fs::create_dir_all(&helpers).unwrap();
-                std::fs::write(
-                    helpers.join("Helper.lean"),
-                    "theorem helper : True := trivial\n#eval 1\n",
-                )
-                .unwrap();
-                if imported {
-                    std::fs::write(
-                        fixture
-                            .package
-                            .join("lean/Pkg/Math_Proofs/foo_correct.lean"),
-                        "import Pkg.Math\nimport Proofs.Helper\n\n\
-                         theorem foo_correct : Pkg.Math.foo_correct := Pkg.Math.bar_correct_holds\n",
-                    )
-                    .unwrap();
-                }
+                write_beside(&fixture, &files);
                 let refused = run_selected_proof_audit(
                     &fixture.output,
                     &fixture.package,
@@ -6986,10 +7046,42 @@ obligations = ["bar_correct"]
                 .unwrap_err();
                 assert!(
                     refused.to_string().contains("refusing to audit"),
-                    "{refused:#}"
+                    "{reached}: {refused:#}"
                 );
                 assert!(!fixture.output.join("proof_status.toml").exists());
             }
+        }
+    }
+
+    /// A sibling's unfinished proof is an input to nothing a selected audit
+    /// does, so it refuses the package's audit and not the selected one.
+    #[tokio::test]
+    async fn a_forbidden_construct_out_of_reach_refuses_only_the_whole_audit() {
+        for mode in [AuditMode::CleanRoom, AuditMode::Cached] {
+            let fixture = SiblingAuditFixture::new();
+            write_beside(
+                &fixture,
+                &[(
+                    "package/lean/Pkg/Math_Proofs/baz_correct.lean",
+                    "import Pkg.Math\n\nlocal macro \"close\" : tactic => `(tactic| trivial)\n\n\
+                     theorem baz_correct : Pkg.Math.baz_correct := by close\n",
+                )],
+            );
+            let whole = run_proof_audit(&fixture.output, &fixture.package, mode)
+                .await
+                .unwrap_err();
+            assert!(whole.to_string().contains("refusing to audit"), "{whole:#}");
+            if !lake_available() {
+                continue;
+            }
+            let selected =
+                run_selected_proof_audit(&fixture.output, &fixture.package, mode, &selected_foo())
+                    .await
+                    .unwrap();
+            assert_eq!(
+                (selected.proven, selected.trusted, selected.suspicious),
+                (1, 1, 0)
+            );
         }
     }
 
@@ -7010,15 +7102,44 @@ obligations = ["bar_correct"]
         }
     }
 
+    /// The scan of a selected audit rests on this: an import the pinned Lake or
+    /// Lean reads and this does not is a file nobody scanned. It may name more.
     #[test]
-    fn every_import_of_a_header_is_read() {
-        assert_eq!(
-            lean_source_imports(
+    fn every_import_of_a_file_is_read() {
+        for (source, imports) in [
+            (
                 "/- c -/ import Pkg.A import Pkg.B\npublic import all Pkg.C\n\
-                 meta import «Pkg».D -- import Pkg.No\ndef x := \"import Pkg.Str\"\n"
+                 meta import Pkg.D -- import Pkg.E\ndef x := \"import Pkg.F\"\n",
+                vec!["Pkg.A", "Pkg.B", "Pkg.C", "Pkg.D", "Pkg.E", "Pkg.F", "all"],
             ),
-            ["Pkg.A", "Pkg.B", "Pkg.C", "Pkg.D"]
-        );
+            ("def important := 0 -- of no import\n/-- c -/", vec!["ant"]),
+            ("import -- c\n\n  Pkg.A", vec!["Pkg.A"]),
+            // Lake ends a word where its letters end, and a name before a dot
+            // no name follows.
+            ("importPkg.A", vec!["Pkg.A"]),
+            ("modulepublicimportallPkg.A", vec!["Pkg.A", "allPkg.A"]),
+            ("import Pkg.A.1 import Pkg.B#eval 1", vec!["Pkg.A", "Pkg.B"]),
+            // The second `all` is a module's name, whatever comes after it.
+            (
+                "module\nimport all all\nimport Proofs.Helper\n",
+                vec!["Proofs.Helper", "all"],
+            ),
+        ] {
+            assert_eq!(
+                lean_source_imports(source),
+                Some(imports.into_iter().map(str::to_string).collect()),
+                "{source:?}"
+            );
+        }
+        for unreadable in [
+            "import /- c -/ Pkg.A",
+            "import all /- c -/ Pkg.A",
+            "import «Pkg».A",
+            "import Pkg.«a b»",
+            "import Pkgé.A",
+        ] {
+            assert_eq!(lean_source_imports(unreadable), None, "{unreadable:?}");
+        }
     }
 
     #[tokio::test]
