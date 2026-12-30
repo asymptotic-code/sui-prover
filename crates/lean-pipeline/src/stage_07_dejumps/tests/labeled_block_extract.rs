@@ -294,6 +294,118 @@ fn a_return_that_would_leave_a_helper_only_leaves_the_function_unmodelled() {
     );
 }
 
+/// `let r = if true { <arm> } else { 2 }; <result>`
+fn branch_then(arm: Block, result: Expr) -> Block {
+    Block {
+        stmts: vec![Stmt::Let {
+            pattern: vec![Some(vid("r"))],
+            value: Expr::If {
+                cond: Box::new(Expr::Const(Const::Bool(true))),
+                then_branch: Box::new(arm),
+                else_branch: Box::new(Block::just(lit_u64(2))),
+            },
+        }],
+        tail: BlockTail::Value(result),
+    }
+}
+
+#[test]
+fn a_return_after_a_loop_in_a_branch_needs_the_branch_to_be_the_result() {
+    let idle_loop = || {
+        Stmt::Eval(Expr::While {
+            header: Box::new(Block::just(Expr::Unit)),
+            cond: Box::new(Expr::Const(Const::Bool(false))),
+            body: Box::new(Block::just(Expr::Unit)),
+            iter_locals: vec![],
+            header_exit_locals: vec![],
+            live_out: vec![],
+        })
+    };
+    let scan = Stmt::Eval(Expr::LabeledBlock {
+        body: Box::new(Block {
+            stmts: vec![
+                idle_loop(),
+                leave_early(BlockTail::ReturnFromBlock {
+                    level: 0,
+                    value: Box::new(Expr::Unit),
+                }),
+            ],
+            tail: BlockTail::Value(Expr::Unit),
+        }),
+        result_ty: Type::Unit,
+    });
+    let return_9 = || leave_early(BlockTail::Return(Box::new(lit_u64(9))));
+    let or_1 = |stmts| Block {
+        stmts,
+        tail: BlockTail::Value(lit_u64(1)),
+    };
+    let arm = || or_1(vec![idle_loop(), return_9()]);
+    let r = || Expr::Var(vid("r"));
+    let after = || Expr::BinOp {
+        op: crate::ir::BinOp::Add,
+        lhs: Box::new(r()),
+        rhs: Box::new(lit_u64(1)),
+    };
+    // `let r = if true { <arm> } else { 2 }; let last = <value>; last`
+    let inner = |value| {
+        let mut block = branch_then(arm(), Expr::Var(vid("last")));
+        block.stmts.push(Stmt::Let {
+            pattern: vec![Some(vid("last"))],
+            value,
+        });
+        block
+    };
+    for (case, body, unmodelled) in [
+        ("the branch is the result", branch_then(arm(), r()), false),
+        (
+            "the branch is returned as a tuple of one",
+            branch_then(arm(), Expr::Tuple(vec![r()])),
+            true,
+        ),
+        ("code follows the branch", branch_then(arm(), after()), true),
+        (
+            "an inner branch's value is copied into the result",
+            branch_then(inner(r()), r()),
+            false,
+        ),
+        (
+            "an inner branch's value is changed",
+            branch_then(inner(after()), r()),
+            true,
+        ),
+        (
+            "an inner branch's value is dropped",
+            branch_then(inner(Expr::Var(vid("x"))), r()),
+            true,
+        ),
+        (
+            "an inner branch's value is returned",
+            branch_then(
+                Block {
+                    tail: BlockTail::Return(Box::new(r())),
+                    ..branch_then(arm(), r())
+                },
+                after(),
+            ),
+            false,
+        ),
+        (
+            "the return comes before the loop",
+            branch_then(or_1(vec![return_9(), idle_loop()]), after()),
+            false,
+        ),
+        (
+            "the loop is in a labeled block's helper",
+            branch_then(or_1(vec![scan, return_9()]), after()),
+            false,
+        ),
+    ] {
+        let mut p = one_fn_program(body);
+        labeled_block_extract::run(&mut p).expect("run");
+        assert_eq!(p.unmodelled_functions.contains(&0), unmodelled, "{case}");
+    }
+}
+
 #[test]
 fn a_callee_abort_at_the_end_of_an_aborts_block_delivers_no_value() {
     // let r = 'l: { if true { return 'l 1 };
