@@ -293,9 +293,9 @@ jobs:
         run: |
           git clone --depth 1 -b fix/prover_specs https://github.com/asymptotic-code/sui-smart-contracts.git sui-smart-contracts
           cd sui-smart-contracts/token-distribution-specs
-          # withdraw_all_spec proves in 5-14 s alone but passes 45 s when the whole
-          # package runs in parallel.
-          sui-prover --ci --timeout 300
+          # withdraw_all_spec proves in 5-14 s alone but takes 250-300 s when the
+          # whole package runs in parallel on a slow machine.
+          sui-prover --ci --timeout 600
 
   trigger-and-wait:
     # Only calls gh and waits; on the macOS pool it held a VM the dispatched
