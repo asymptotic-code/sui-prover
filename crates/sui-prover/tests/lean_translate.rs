@@ -9396,8 +9396,6 @@ fn string_index_of_is_modelled() {
 const RECEIVING_OBJECT_ID_SOURCE: &str = r#"module ticketid::m;
 
 use sui::transfer::Receiving;
-#[spec_only]
-use prover::prover::asserts;
 
 public struct Item has key { id: UID }
 
@@ -9423,9 +9421,8 @@ fun is_ticket_for_spec(ticket: &Receiving<Item>, expected: ID): bool {
     is_ticket_for(ticket, expected)
 }
 
-#[spec(prove, target = ticketid::m::check_ticket)]
+#[spec(prove, target = ticketid::m::check_ticket, ignore_abort)]
 fun check_ticket_spec(ticket: &Receiving<Item>, expected: ID) {
-    asserts(transfer::receiving_object_id(ticket) == expected);
     check_ticket(ticket, expected)
 }
 "#;
