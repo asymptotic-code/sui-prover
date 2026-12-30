@@ -957,7 +957,7 @@ pub(super) fn dyn_field_borrow_mut_liftable_key(
     // since step-2 slice B1: the World store keys ride `HasCode TyCode`
     // (the dyn-type universe derives composite instances via wrapping
     // structs), and the same-function writeback recovers the key from
-    // the borrow site's IR expression (`route_block`'s `key_for_var`),
+    // the borrow site's IR expression (`refs_with_known_key`),
     // never touching AnyKey. The previous exclusion left these sites as
     // unlifted native calls rendering through the Inhabited-DEFAULT
     // `def borrow_mut` stub -- a silent wrong-value read. Escaping
@@ -1092,162 +1092,15 @@ fn prepare_lifted_borrow_edge(
 ) -> crate::ir::BorrowEdge {
     // Calls to recognized map-style borrow natives record their K/V
     // types by destination temp. Apply those types to the matching
-    // WriteBack / IsParent edge, including vec_map's upstream VecIndex
-    // summary, before consulting the actual container shape.
+    // WriteBack / IsParent edge before consulting the container shape.
     if let Some(kv) = kvs {
-        promote_vec_index_for_map_borrow(&mut edge, kv);
         fill_map_key_types(&mut edge, kv);
     }
-    // Preserve this order: promotion/filling uses callsite metadata;
-    // demotion and retyping then reconcile it with the container; final
-    // normalization removes only placeholders that remain unresolved.
-    demote_map_key_for_vector_field(&mut edge, program);
+    // Preserve this order: filling uses callsite metadata; retyping then
+    // reconciles it with the container; final normalization removes only
+    // placeholders that remain unresolved.
     retype_native_map_key_from_container(&mut edge, program);
     normalize_borrow_edge(edge)
-}
-
-/// Promote `BorrowEdge::VecIndex` entries to `BorrowEdge::MapKey { K, V }`
-/// in the writeback edge of a child that was borrowed via a MapKey
-/// native (`table::borrow_mut`, `bag::borrow_mut`, `vec_map::get_mut`,
-/// ...).
-///
-/// Upstream's `BorrowAnnotation` walks into the native's source code
-/// when computing the writeback edge. For `vec_map::get_mut` -- whose
-/// internal implementation is `&mut self.contents[idx].value` over a
-/// `vector<Entry<K, V>>` field -- the writeback edge surfaces as
-/// `Index(Vector)`. After `is_native_struct` in `lift_borrow_edge`
-/// collapses `Field(VecMap, contents)` and `Field(Entry, value)` to
-/// `Direct`, the surviving edge is a bare `VecIndex` (or a Hyper chain
-/// with a `VecIndex` step). The forward borrow was correctly emitted
-/// as `BorrowMapKey`, so the renderer's writeback dispatch should
-/// match -- `writeBackMapKey`, not `writeBackVecIndex`.
-///
-/// Promotion rule: replace every `VecIndex` in the chain with
-/// `MapKey { K, V }` from the recorded `(K, V)` pair. This is sound
-/// because `ctx.borrow_mut_kv` is only populated for
-/// `BorrowNativeKind::MapKey` natives (see `translate_borrow_native`);
-/// `vector::borrow_mut` records nothing, so its writebacks pass through
-/// unchanged.
-///
-/// Called BEFORE `fill_map_key_types` so the promoted MapKey already
-/// carries real `(K, V)` and isn't re-patched by the placeholder pass.
-fn promote_vec_index_for_map_borrow(
-    edge: &mut crate::ir::BorrowEdge,
-    kvs: &[(crate::ir::Type, crate::ir::Type)],
-) {
-    use crate::ir::BorrowEdge as E;
-    if kvs.is_empty() {
-        return;
-    }
-    let (kt, vt) = (kvs[0].0.clone(), kvs[0].1.clone());
-    fn promote(e: &mut E, kt: &crate::ir::Type, vt: &crate::ir::Type) {
-        match e {
-            E::VecIndex => {
-                *e = E::MapKey {
-                    key_type: kt.clone(),
-                    value_type: vt.clone(),
-                };
-            }
-            E::Hyper(es) => {
-                for child in es.iter_mut() {
-                    promote(child, kt, vt);
-                }
-            }
-            E::Direct | E::StructField { .. } | E::EnumField { .. } | E::MapKey { .. } => {}
-        }
-    }
-    promote(edge, &kt, &vt);
-}
-
-/// Dual of [`promote_vec_index_for_map_borrow`]: convert a `MapKey` edge
-/// into `VecIndex` when its container is a genuine `Vector`/`List` field.
-///
-/// Upstream summarizes a find-by-value lookup over a `vector<V>` -- e.g.
-/// `validator_set::get_validator_mut(addr)` -> `find_index(addr)` ->
-/// `vector::borrow_mut(active_validators, idx)` -- as a `MapKey` edge keyed
-/// by the lookup value (`address` / `u64`), even though the storage is a
-/// `Vector` modeled as a Lean `List` indexed by `Nat`. A `MapKey` step
-/// whose container type is `Vector` is therefore ALWAYS a mis-summarized
-/// vector access (a vector cannot be map-keyed). Demote it so the edge KIND
-/// matches the container: the renderer emits `vecIndex` / `writeBackVecIndex`
-/// (recovering the real index from the child's runtime path), and
-/// `Mutation.isParent`'s `edgeMatchesAncestor` need not treat `mapKey` and
-/// `vecIndex` as interchangeable.
-///
-/// Tracks the container type along the chain from each `StructField`'s
-/// struct definition. A `MapKey` whose container cannot be PROVEN `Vector`
-/// (unknown type, a collapsed `Direct` native step, an `EnumField`, or a
-/// real `Table`/`VecMap`/`Bag` field) is left untouched -- the exact dual
-/// of the promotion: promotion fixes `VecIndex` over a map-native, demotion
-/// fixes `MapKey` over a vector field.
-///
-/// Demotion fires ONLY on an IN-VALUE vector -- one reached purely through
-/// struct fields / vec indices from the borrow root. A `MapKey` reached
-/// AFTER a prior `MapKey` (the vector is itself the VALUE of a dynamic field
-/// or a native map) is left untouched: that value lives in `World` and is
-/// handled by the dynamic-field routing. In particular the df-internal
-/// `MapKey { Unit, Unit }` placeholder that `normalize_borrow_edge` drops
-/// must stay a `MapKey` -- demoting it to a surviving `VecIndex` would push
-/// the df anchor off index 0 and break the world write-back (scallop
-/// `record_min_price_history`'s `df[MinPriceHistoryKey] : vector<...>`).
-fn demote_map_key_for_vector_field(edge: &mut crate::ir::BorrowEdge, program: &crate::ir::Program) {
-    use crate::ir::BorrowEdge as E;
-    use crate::ir::Type;
-    fn walk(
-        e: &mut E,
-        cur: &mut Option<Type>,
-        seen_map_key: &mut bool,
-        program: &crate::ir::Program,
-    ) {
-        match e {
-            E::StructField {
-                struct_id,
-                field_index,
-            } => {
-                *cur = program
-                    .structs
-                    .get(&*struct_id)
-                    .and_then(|s| s.fields.get(*field_index))
-                    .map(|f| f.field_type.clone());
-            }
-            E::VecIndex => {
-                *cur = match cur.take() {
-                    Some(Type::Vector(inner)) => Some(*inner),
-                    _ => None,
-                };
-            }
-            E::MapKey { value_type, .. } => match cur {
-                // In-value vector reached purely via struct fields (no
-                // prior map/df indirection) -> a mis-summarized vector
-                // access; demote to VecIndex.
-                Some(Type::Vector(inner)) if !*seen_map_key => {
-                    let elem = (**inner).clone();
-                    *e = E::VecIndex;
-                    *cur = Some(elem);
-                }
-                // Real map / df value (or a vector that is itself a map
-                // value): keep the MapKey and record that we have entered
-                // map/df-value territory.
-                _ => {
-                    *cur = Some(value_type.clone());
-                    *seen_map_key = true;
-                }
-            },
-            // EnumField: stop tracking (variant-field vector containers
-            // reached by a value lookup are not a case we model). Direct:
-            // identity edge, container type unchanged.
-            E::EnumField { .. } => *cur = None,
-            E::Direct => {}
-            E::Hyper(es) => {
-                for c in es.iter_mut() {
-                    walk(c, cur, seen_map_key, program);
-                }
-            }
-        }
-    }
-    let mut cur: Option<Type> = None;
-    let mut seen_map_key = false;
-    walk(edge, &mut cur, &mut seen_map_key, program);
 }
 
 /// Correct any IN-VALUE native-map lookup `MapKey` whose recorded
@@ -1796,9 +1649,27 @@ fn lift_borrow_edge(
             })
         }
         Up::Hyper(edges) => {
+            let vec_map = ctx.target.global_env().vec_map_qid();
             let mut out = Vec::with_capacity(edges.len());
-            for e in edges {
-                out.push(lift_borrow_edge(e, ctx)?);
+            for (i, e) in edges.iter().enumerate() {
+                // `vec_map::get_mut` is summarized through the map's own
+                // `contents` vector. The borrow itself is a lookup by key
+                // (`BorrowNativeKind::MapKey`), so its edge is one too. Every
+                // other `Index(Vector)` is a real vector element, and the
+                // reference's path says so (`.vecIndex`).
+                let vec_map_entry = match (i.checked_sub(1).map(|p| &edges[p]), e) {
+                    (Some(Up::Field(map, _)), Up::Index(UpIdx::Vector)) => {
+                        Some(&map.inst).filter(|_| vec_map == Some(map.to_qualified_id()))
+                    }
+                    _ => None,
+                };
+                out.push(match vec_map_entry.map(Vec::as_slice) {
+                    Some([key, value]) => crate::ir::BorrowEdge::MapKey {
+                        key_type: super::types::translate_type(key, ctx.prog)?,
+                        value_type: super::types::translate_type(value, ctx.prog)?,
+                    },
+                    _ => lift_borrow_edge(e, ctx)?,
+                });
             }
             Ok(crate::ir::BorrowEdge::Hyper(out))
         }
@@ -2544,111 +2415,6 @@ mod tests {
         }
     }
 
-    // ---- promote_vec_index_for_map_borrow ----------------------------
-    //
-    // Promotes `VecIndex` to `MapKey { K, V }` when the child temp was
-    // borrowed via a MapKey native (e.g. `vec_map::get_mut`, whose
-    // internal `&mut self.contents[idx].value` over `vector<Entry<K,V>>`
-    // surfaces as `Index(Vector)` from upstream BorrowAnnotation).
-    // Commit fdae7bc9 -- regression for the ika-staking:Pending_values
-    // and cetus-clmm:Config writeback mismatch.
-
-    #[test]
-    fn promote_replaces_standalone_vec_index_with_typed_map_key() {
-        // The canonical case: a bare VecIndex edge becomes
-        // MapKey { K, V } when the writeback's child has a recorded
-        // (K, V).
-        let mut edge = E::VecIndex;
-        promote_vec_index_for_map_borrow(&mut edge, &[kv()]);
-        assert_eq!(edge, typed_map_key());
-    }
-
-    #[test]
-    fn promote_walks_into_hyper_chain() {
-        // A Hyper containing a VecIndex step -- the recursion descends
-        // and promotes every VecIndex it finds. Other steps are left
-        // alone.
-        let mut edge = E::Hyper(vec![sf(1, 0), E::VecIndex]);
-        promote_vec_index_for_map_borrow(&mut edge, &[kv()]);
-        assert_eq!(edge, E::Hyper(vec![sf(1, 0), typed_map_key()]));
-    }
-
-    #[test]
-    fn promote_leaves_direct_and_field_edges_alone() {
-        // `Direct` and `StructField` / `EnumField` are not VecIndex,
-        // so they pass through unchanged even when `kvs` is non-empty.
-        let mut direct = E::Direct;
-        promote_vec_index_for_map_borrow(&mut direct, &[kv()]);
-        assert_eq!(direct, E::Direct);
-
-        let mut field = sf(7, 2);
-        promote_vec_index_for_map_borrow(&mut field, &[kv()]);
-        assert_eq!(field, sf(7, 2));
-
-        let mut enum_field = E::EnumField {
-            struct_id: 9,
-            variant: 0,
-            field_index: 1,
-        };
-        let snapshot = enum_field.clone();
-        promote_vec_index_for_map_borrow(&mut enum_field, &[kv()]);
-        assert_eq!(enum_field, snapshot);
-    }
-
-    #[test]
-    fn promote_leaves_existing_typed_map_key_alone() {
-        // A MapKey edge that already carries real (K, V) types is
-        // untouched. The placeholder-patching is handled by
-        // `fill_map_key_types`, not this function.
-        let mut edge = typed_map_key();
-        promote_vec_index_for_map_borrow(&mut edge, &[kv2()]);
-        assert_eq!(edge, typed_map_key());
-    }
-
-    #[test]
-    fn promote_no_op_on_empty_kv_list() {
-        // No recorded (K, V) means the child wasn't a MapKey-native
-        // borrow -- the legitimate `vector::borrow_mut` writeback
-        // case. Leave the VecIndex in place so the renderer emits
-        // `writeBackVecIndex`.
-        let mut edge = E::VecIndex;
-        promote_vec_index_for_map_borrow(&mut edge, &[]);
-        assert_eq!(edge, E::VecIndex);
-
-        let mut hyper = E::Hyper(vec![sf(1, 0), E::VecIndex]);
-        promote_vec_index_for_map_borrow(&mut hyper, &[]);
-        assert_eq!(hyper, E::Hyper(vec![sf(1, 0), E::VecIndex]));
-    }
-
-    #[test]
-    fn promote_uses_first_kv_pair_when_multiple_recorded() {
-        // The function uses `kvs[0]` only (single-pair model). If a
-        // wrapper records multiple borrow_mut calls, the first pair
-        // is the one that surfaces at the writeback site.
-        let mut edge = E::VecIndex;
-        promote_vec_index_for_map_borrow(&mut edge, &[kv(), kv2()]);
-        assert_eq!(
-            edge,
-            E::MapKey {
-                key_type: kv().0,
-                value_type: kv().1
-            }
-        );
-    }
-
-    #[test]
-    fn promote_promotes_every_vec_index_in_nested_hyper() {
-        // A Hyper containing multiple VecIndex steps -- all get
-        // promoted to the same (K, V). Defensive: the recursion is
-        // structural, not "first-match-wins".
-        let mut edge = E::Hyper(vec![E::VecIndex, sf(1, 0), E::VecIndex]);
-        promote_vec_index_for_map_borrow(&mut edge, &[kv()]);
-        assert_eq!(
-            edge,
-            E::Hyper(vec![typed_map_key(), sf(1, 0), typed_map_key()])
-        );
-    }
-
     // ---- retype_native_map_key_from_container (ledger item 34 (iii)) ----
 
     fn rt_sty(id: crate::ir::StructId) -> Type {
@@ -2886,7 +2652,14 @@ mod tests {
             },
         );
 
-        let source = E::Hyper(vec![sf(20, 0), E::VecIndex, E::Direct, E::VecIndex]);
+        // A vector element stays one, whatever map the child was also
+        // borrowed through; the map's own step takes the recorded types.
+        let source = E::Hyper(vec![
+            sf(20, 0),
+            E::VecIndex,
+            E::Direct,
+            placeholder_map_key(),
+        ]);
         let metadata = [kv()];
         let expected = E::Hyper(vec![sf(20, 0), E::VecIndex, typed_map_key()]);
         let prepare = || prepare_lifted_borrow_edge(source.clone(), Some(&metadata), &p);

@@ -1,11 +1,12 @@
 //! Borrow-source machinery (split from `expr/mod.rs`,
 //! `plans/lean-pipeline/renderer-split.md`).
 
-use super::{BorrowMutOrigin, RuntimeBorrowSource};
+use super::{BorrowMutOrigin, ExprCtx, RuntimeBorrowSource};
+use crate::ir::path::PathStep;
 use crate::ir::visit::Visitor;
 use crate::ir::{Block, BlockTail, BorrowNode, Const, Expr, FunId, Program, Stmt, Type, VarId};
 use ethnum::U256;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Recurse ONLY into the nested-block-bearing sub-positions of `e`
 /// (`If`/`Match`/`While`/`Quantifier`), exactly mirroring the
@@ -427,9 +428,11 @@ pub(in crate::render) fn if_match_common_source(
 /// site where the call returns a 2-tuple (the canonical Move borrow_mut shape
 /// after stage 3 augmentation: `(value_mut, parent_pass_through)`).
 ///
-/// The key is taken to be `args.last()` -- works for both the native
-/// `Dynamic_field.borrow_mut(parent, key)` and thin Move wrappers
-/// `wrap(parent, ..., key)`. Recorded entries are read by
+/// The key is `args.last()` for the native `Dynamic_field.borrow_mut(parent,
+/// key)` and for a Move wrapper that looks up nothing but its last parameter
+/// (`looks_up_last_param`). It is the key of the reference the call lends, so
+/// there is none for a call that lends nothing (`table::remove(t, k)`), nor for
+/// a container that is borrowed from again in place. Recorded entries are read by
 /// `apply_edge_inner_only`'s cross-type bridge branch via
 /// `ExprCtx::borrow_mut_origins`.
 ///
@@ -455,18 +458,16 @@ pub(in crate::render) fn collect_borrow_mut_origins(
                     if let Some(parent_alias) = &pattern[1] {
                         if let Expr::Call { fun, args, .. } = value {
                             if let Some(key) = args.last() {
-                                let last_is_mut_ref = self
-                                    .program
-                                    .functions
-                                    .get(fun)
-                                    .and_then(|f| f.signature.params.get(args.len() - 1))
-                                    .is_some_and(|p| {
-                                        matches!(p.ty, crate::ir::Type::MutableRef { .. })
-                                    });
+                                let is_key = lends_mut_ref(self.program, *fun)
+                                    && looks_up_last_param(
+                                        self.program,
+                                        *fun,
+                                        &mut BTreeSet::new(),
+                                    );
                                 self.out.insert(
                                     parent_alias.clone(),
                                     BorrowMutOrigin {
-                                        key: (!last_is_mut_ref).then(|| key.clone()),
+                                        key: is_key.then(|| key.clone()),
                                     },
                                 );
                             }
@@ -478,6 +479,15 @@ pub(in crate::render) fn collect_borrow_mut_origins(
         }
 
         fn visit_expr(&mut self, e: &Expr) {
+            if let Expr::Borrow {
+                step: PathStep::MapKey { .. },
+                base,
+            } = e
+            {
+                if let Some(origin) = plain_var(base).and_then(|v| self.out.get_mut(v)) {
+                    origin.key = None;
+                }
+            }
             walk_nested_blocks(self, e);
         }
 
@@ -494,6 +504,79 @@ pub(in crate::render) fn collect_borrow_mut_origins(
     }
     let mut w = W { program, out };
     w.visit_block(block);
+}
+
+/// Whether `fun` looks a map up at nothing but its last parameter, itself or
+/// through the helpers it calls: `fun entry(t: &mut Table<K, V>, k: K): &mut V`.
+/// Where it takes the key earlier or computes it, the key of what it returns is
+/// read from the reference's path instead.
+fn looks_up_last_param(program: &Program, fun: FunId, seen: &mut BTreeSet<FunId>) -> bool {
+    struct Lookups<'a> {
+        program: &'a Program,
+        /// The last parameter, `&` of it, and copies.
+        last: BTreeSet<VarId>,
+        seen: &'a mut BTreeSet<FunId>,
+        elsewhere: bool,
+    }
+    impl Lookups<'_> {
+        fn is_last(&self, e: &Expr) -> bool {
+            matches!(e, Expr::Var(v) | Expr::BorrowLoc(v) if self.last.contains(v))
+        }
+    }
+    impl Visitor for Lookups<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            if let Stmt::Let { pattern, value } = s {
+                if let ([Some(v)], true) = (pattern.as_slice(), self.is_last(value)) {
+                    self.last.insert(v.clone());
+                }
+            }
+            crate::ir::visit::walk_stmt_default(self, s);
+        }
+
+        fn visit_expr(&mut self, e: &Expr) {
+            let key = match e {
+                Expr::Borrow {
+                    step: PathStep::MapKey { key, .. },
+                    ..
+                } => Some(&**key),
+                Expr::Call { fun, args, .. } if lends_mut_ref(self.program, *fun) => {
+                    self.elsewhere |= !looks_up_last_param(self.program, *fun, self.seen);
+                    args.last()
+                }
+                _ => None,
+            };
+            self.elsewhere |= key.is_some_and(|key| !self.is_last(key));
+            crate::ir::visit::walk_expr_default(self, e);
+        }
+    }
+    let Some(f) = program.functions.get(&fun).filter(|_| seen.insert(fun)) else {
+        return true;
+    };
+    let mut lookups = Lookups {
+        program,
+        last: f
+            .signature
+            .params
+            .iter()
+            .rev()
+            .take(1)
+            .map(|p| p.var.clone())
+            .collect(),
+        seen,
+        elsewhere: false,
+    };
+    lookups.visit_block(&f.body);
+    !lookups.elsewhere
+}
+
+/// Whether `fun` returns a `&mut` besides the arguments it hands back.
+fn lends_mut_ref(program: &Program, fun: FunId) -> bool {
+    program.lookup_callee(fun).is_some_and(|callee| {
+        let signature = callee.signature();
+        let taken = signature.params.iter();
+        let taken = taken.filter(|p| mut_inner(&p.ty).is_some()).count();
+        returned_mut_refs(&signature.return_type).len() > taken
+    })
 }
 
 /// `&mut` variables whose runtime path a user-package borrow produced and
@@ -662,6 +745,48 @@ fn threaded_mut_slots(program: &Program, fid: FunId) -> Vec<(usize, usize)> {
         .filter(|((_, arg_ty), (_, slot_ty))| arg_ty == slot_ty)
         .map(|((arg, _), (slot, _))| (arg, *slot))
         .collect()
+}
+
+/// Whether `child` is a reference exactly as the call that borrowed it returned
+/// it, so writing it back changes nothing. A write rebinds the variable.
+pub(in crate::render) fn returned_unwritten(child: &Expr, ctx: &ExprCtx<'_>) -> bool {
+    struct W<'a> {
+        program: &'a Program,
+        child: &'a VarId,
+        found: bool,
+    }
+    impl Visitor for W<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            if let Stmt::Let {
+                pattern,
+                value: Expr::Call { fun, .. },
+            } = s
+            {
+                let slot = pattern.iter().position(|v| v.as_ref() == Some(self.child));
+                if let (Some(slot), Some(callee)) = (slot, self.program.lookup_callee(*fun)) {
+                    let params = &callee.signature().params;
+                    let muts = params.iter().filter(|p| mut_inner(&p.ty).is_some()).count();
+                    let threaded = threaded_mut_slots(self.program, *fun);
+                    self.found |=
+                        threaded.len() == muts && threaded.iter().all(|(_, s)| *s != slot);
+                }
+            }
+            crate::ir::visit::walk_stmt_default(self, s);
+        }
+    }
+    let (Some(child), Some(function)) = (
+        plain_var(child),
+        ctx.program.functions.get(&ctx.current_fn_id),
+    ) else {
+        return false;
+    };
+    let mut w = W {
+        program: ctx.program,
+        child,
+        found: false,
+    };
+    w.visit_block(&function.body);
+    w.found
 }
 
 /// Which result slot of a call is the container passed as which argument.
@@ -1411,12 +1536,15 @@ mod conversion_tests {
         );
     }
 
-    /// A helper that derives its map key internally
-    /// (`borrow_or_create(&mut map) -> &mut V`, current-lending xoracle)
-    /// has the `&mut` container as its last arg. That arg is not a key: taking
-    /// it as one rendered `Vec_map.set _ _ map.val <map mutation> child`.
+    /// The last argument of a helper is the key only when the helper looks that
+    /// parameter up. One that derives its key internally
+    /// (`borrow_or_create(&mut map) -> &mut V`, current-lending xoracle) has the
+    /// `&mut` container there, and `entry(t, key, other)` has another value of
+    /// the key's own type: the write went to that value's entry. A call that
+    /// lends no reference (`remove(t, key)`) has no key to give, and neither has
+    /// a container that is borrowed from again in place.
     #[test]
-    fn borrow_mut_origins_never_take_the_mut_container_as_key() {
+    fn borrow_mut_origins_take_only_a_key_the_helper_looks_up() {
         use crate::ir::Type;
         let mut prog = Program::default();
         let map_ty = Type::Vector(Box::new(Type::UInt(64)));
@@ -1424,7 +1552,20 @@ mod conversion_tests {
             inner: Box::new(map_ty.clone()),
             root: Box::new(map_ty),
         };
-        let helper = |params: Vec<(&str, Type)>| crate::ir::Function {
+        let entry = Expr::Borrow {
+            step: PathStep::MapKey {
+                key: Box::new(var("key")),
+                key_type: Type::UInt(64),
+                value_type: Type::UInt(64),
+                df_value: None,
+            },
+            base: Box::new(var("updates")),
+        };
+        let lent = Type::MutableRef {
+            inner: Box::new(Type::UInt(64)),
+            root: Box::new(Type::UInt(64)),
+        };
+        let helper = |returned: &Type, params: Vec<(&str, Type)>| crate::ir::Function {
             module: 0,
             name: "helper".to_string(),
             signature: crate::ir::Signature {
@@ -1437,19 +1578,27 @@ mod conversion_tests {
                         ty,
                     })
                     .collect(),
-                return_type: Type::Unit,
+                return_type: Type::Tuple(vec![returned.clone(), mut_map.clone()]),
             },
-            body: block(vec![], tail_value(Expr::Unit)),
+            body: block(
+                vec![let_stmt_pat(vec![Some("entry")], entry.clone())],
+                tail_value(Expr::Unit),
+            ),
             kind: crate::ir::FunctionKind::Source,
             effects: crate::ir::Effects::CONSERVATIVE,
             explicit_pure: false,
         };
-        prog.functions
-            .insert(0, helper(vec![("updates", mut_map.clone())]));
-        prog.functions.insert(
-            1,
-            helper(vec![("updates", mut_map), ("key", Type::UInt(64))]),
-        );
+        let map = ("updates", mut_map.clone());
+        let (key, other) = (("key", Type::UInt(64)), ("other", Type::UInt(64)));
+        let by_key = vec![map.clone(), key.clone()];
+        for (id, returned, params) in [
+            (0, &lent, vec![map.clone()]),
+            (1, &lent, by_key.clone()),
+            (2, &lent, vec![map, key, other]),
+            (3, &Type::UInt(64), by_key),
+        ] {
+            prog.functions.insert(id, helper(returned, params));
+        }
         let b = block(
             vec![
                 let_stmt_pat(vec![Some("v0"), Some("m1")], call(0, vec![var("m0")])),
@@ -1457,15 +1606,31 @@ mod conversion_tests {
                     vec![Some("v1"), Some("m2")],
                     call(1, vec![var("m1"), var("k")]),
                 ),
+                let_stmt_pat(
+                    vec![Some("v2"), Some("m3")],
+                    call(2, vec![var("m2"), var("k"), var("l")]),
+                ),
+                let_stmt_pat(
+                    vec![Some("old"), Some("m4")],
+                    call(3, vec![var("m3"), var("k")]),
+                ),
+                let_stmt_pat(
+                    vec![Some("v3"), Some("updates")],
+                    call(1, vec![var("m4"), var("k")]),
+                ),
+                let_stmt_pat(vec![Some("again")], entry),
             ],
             tail_value(Expr::Unit),
         );
         let mut out = BTreeMap::new();
         collect_borrow_mut_origins(&prog, &b, &mut out);
-        assert!(
-            out.get(&VarId::from("m1")).is_some_and(|o| o.key.is_none()),
-            "the `&mut` container was taken as the key: {out:?}"
-        );
+        for parent in ["m1", "m3", "m4", "updates"] {
+            assert!(
+                out.get(&VarId::from(parent))
+                    .is_some_and(|o| o.key.is_none()),
+                "{parent}: took an argument that is not the key of what is written: {out:?}"
+            );
+        }
         assert_eq!(
             out.get(&VarId::from("m2")).and_then(|o| o.key.clone()),
             Some(var("k"))
