@@ -297,7 +297,7 @@ pub fn get_all_funs_in_topological_order<'env>(
         .for_each(|scc| {
             for qid in &scc {
                 let fenv = env.get_function(*qid);
-                if !only_targeted || fenv.module_env.is_target() {
+                if !only_targeted || fenv.is_target() {
                     results.push(fenv);
                 }
             }

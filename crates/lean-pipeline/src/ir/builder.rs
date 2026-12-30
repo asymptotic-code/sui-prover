@@ -752,7 +752,7 @@ impl ProgramBuilder {
             // durable record the manifest discloses, and a line inside a
             // 25-minute gate log was never the second of those.
             let Some(&spec_fid) = self.function_id_map.get(spec_qid) else {
-                if env.get_function(*spec_qid).module_env.is_target() {
+                if env.get_function(*spec_qid).is_target() {
                     eprintln!(
                         "lean: prove spec `{}` was never lifted to IR -- \
                          NO OBLIGATION EMITTED",
@@ -777,7 +777,7 @@ impl ProgramBuilder {
                 continue;
             };
             let Some(&impl_fid) = self.function_id_map.get(&impl_qid) else {
-                if env.get_function(*spec_qid).module_env.is_target() {
+                if env.get_function(*spec_qid).is_target() {
                     eprintln!(
                         "lean: prove spec `{}` targets `{}`, which has no IR FunId -- \
                          NO OBLIGATION EMITTED",
@@ -844,7 +844,7 @@ impl ProgramBuilder {
                 continue; // spec-only helper with no target -- nothing to axiomatize
             };
             let Some(reason) = classifier.classify(pt, spec_qid) else {
-                if env.get_function(*spec_qid).module_env.is_target() {
+                if env.get_function(*spec_qid).is_target() {
                     eprintln!(
                         "lean: skipped spec `{}` targets `{}`, which a checked spec also \
                          targets -- its body stays transparent, so the unchecked skip spec is \
@@ -863,7 +863,7 @@ impl ProgramBuilder {
                 // `prover::drop_spec`, framework specs) stay silent: they
                 // translate only when reachability pulls them in, and
                 // their semantics live in the hand-written natives.
-                if env.get_function(*spec_qid).module_env.is_target() {
+                if env.get_function(*spec_qid).is_target() {
                     eprintln!(
                         "lean: trusted spec `{}` has no translated wrapper -- no axiom emitted",
                         env.get_function(*spec_qid).get_full_name_str()
