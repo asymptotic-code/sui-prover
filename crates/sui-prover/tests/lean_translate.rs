@@ -92,6 +92,7 @@ fun observed_spec(): u64 {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -222,6 +223,7 @@ fn generation_modes_pin_the_toolchain() {
             audit_strict_statements: false,
             audit_clean_room: false,
             clean_room_generation: false,
+            generation_cache_only: false,
             dump_ir: None,
             dump_ir_stages: None,
             dump_ir_function: None,
@@ -283,6 +285,7 @@ fn generate_playground_source(
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -379,6 +382,7 @@ fn playground_lake_builds() {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -520,6 +524,7 @@ public fun find_validator_spec(
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -649,6 +654,7 @@ public fun set_at_spec(v: &mut vector<u64>, i: u64, x: u64) {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -753,6 +759,7 @@ public fun ins_spec(m: &mut VecMap<u64, u64>, k: u64, v: u64) {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -869,6 +876,7 @@ public fun set_a_spec<T>(batch: Batch, a: u64): Batch {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -1006,6 +1014,7 @@ public fun quoted_fee_probe_spec(p: &Pool, amount: u64): u64 {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -1252,6 +1261,7 @@ public fun always_aborts_spec(a: u64): u64 {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -1439,6 +1449,7 @@ public fun ident_spec(x: u64): u64 {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -1599,6 +1610,7 @@ fun public_transfer_spec<T: key + store>(obj: T, recipient: address) {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -1717,6 +1729,7 @@ public fun new_spec(ctx: &mut TxContext): UID {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -1817,6 +1830,7 @@ fn generate_one_module_package(
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -2835,6 +2849,7 @@ public fun keep_or_fill_spec(o: &mut Option<u64>, v: u64) {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -2989,6 +3004,7 @@ fn proof_audit_rejects_seeded_sorries() {
         // behavior); the cached default path is covered by audit.rs unit tests.
         audit_clean_room: true,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -3064,6 +3080,7 @@ fn proof_audit_of_selected_functions_keeps_generation_whole() {
         audit_strict_statements: true,
         audit_clean_room: true,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -3174,6 +3191,7 @@ public fun allocate_spec(ctx: &mut TxContext): address {
         audit_strict_statements: false,
         audit_clean_room: false,
         clean_room_generation: false,
+        generation_cache_only: false,
         dump_ir: None,
         dump_ir_stages: None,
         dump_ir_function: None,
@@ -3505,6 +3523,7 @@ fn client_regression_shapes_lake_build() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -4010,6 +4029,7 @@ fn generic_struct_df_key_writeback_lake_builds() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -4165,6 +4185,7 @@ fn monomorphic_caller_of_generic_df_key_writeback_lake_builds() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -4434,6 +4455,7 @@ fn generic_struct_map_key_writeback_lake_builds() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -4624,6 +4646,7 @@ fn generic_struct_map_key_from_lemma_package_stays_unrendered() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -6321,6 +6344,7 @@ fn random_generate_bytes_model_lake_builds() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -6489,6 +6513,7 @@ fn bcs_peel_vec_length_evaluates_concretely() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -6779,6 +6804,7 @@ fn loop_exit_shapes_evaluate_concretely() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -9648,6 +9674,7 @@ fn framework_enum_field_borrow_aborts_lake_builds() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -9872,6 +9899,7 @@ fn spec_only_pure_models_lake_build() {
                 audit_strict_statements: false,
                 audit_clean_room: false,
                 clean_room_generation: false,
+                generation_cache_only: false,
                 dump_ir: None,
                 dump_ir_stages: None,
                 dump_ir_function: None,
@@ -9937,8 +9965,12 @@ fn generation_cache_package(root: &Path) -> PathBuf {
 }
 
 /// `--generation-mode all --generate-only`, with the project's Lake store when
-/// one is given and with no store otherwise. Returns stderr.
-fn generate_all(package: &Path, store: Option<&Path>, extra: &[(&str, &str)]) -> String {
+/// one is given and with no store otherwise.
+fn generate_all_command(
+    package: &Path,
+    store: Option<&Path>,
+    extra: &[(&str, &str)],
+) -> std::process::Command {
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_sui-prover"));
     command
         .arg("--path")
@@ -9961,7 +9993,14 @@ fn generate_all(package: &Path, store: Option<&Path>, extra: &[(&str, &str)]) ->
             .env("LAKE_CACHE_DIR", store)
             .env("LAKE_ARTIFACT_CACHE", "true");
     }
-    let output = command.output().expect("run sui-prover");
+    command
+}
+
+/// Runs `generate_all_command`. Returns stderr.
+fn generate_all(package: &Path, store: Option<&Path>, extra: &[(&str, &str)]) -> String {
+    let output = generate_all_command(package, store, extra)
+        .output()
+        .expect("run sui-prover");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(output.status.success(), "generation failed:\n{stderr}");
     stderr
@@ -10015,6 +10054,7 @@ fn generation_cache_hit_in_a_second_checkout_matches_an_uncached_generation() {
     let second = generation_cache_package(&temp.path().join("somewhere/else/second"));
     let uncached = generation_cache_package(&temp.path().join("uncached"));
     let switched_off = generation_cache_package(&temp.path().join("switched-off"));
+    let asking = generation_cache_package(&temp.path().join("asking"));
 
     let off = generate_all(
         &switched_off,
@@ -10027,10 +10067,35 @@ fn generation_cache_hit_in_a_second_checkout_matches_an_uncached_generation() {
     );
     assert!(!entries.exists(), "a switched-off run stores nothing");
 
+    let cache_only = |package: &Path, extra: &[(&str, &str)]| {
+        let output = generate_all_command(package, Some(&store), extra)
+            .arg("--generation-cache-only")
+            .output()
+            .expect("run sui-prover");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(!said.contains("IR pipeline took"), "{said}");
+        (output.status.success(), said)
+    };
+    let (published, said) = cache_only(&asking, &[]);
+    assert!(!published, "{said}");
+    assert!(said.contains("generation cache: miss"), "{said}");
+    assert!(said.contains("no kept project was published"), "{said}");
+    assert!(!entries.exists() && !asking.join("output").exists());
+
     let miss = generate_all(&first, Some(&store), &[]);
     assert!(miss.contains("generation cache: miss"), "{miss}");
     assert!(miss.contains("generation cache: stored"), "{miss}");
     assert_eq!(std::fs::read_dir(&entries).expect("entries").count(), 1);
+
+    let (published, said) = cache_only(&asking, &[("SUI_LEAN_GENERATION_CACHE", "off")]);
+    assert!(!published, "{said}");
+    let (published, said) = cache_only(&asking, &[]);
+    assert!(published, "{said}");
+    assert!(said.contains("generation cache: hit"), "{said}");
 
     let hit = generate_all(&second, Some(&store), &[]);
     assert!(hit.contains("generation cache: hit"), "{hit}");
@@ -10060,6 +10125,7 @@ fn generation_cache_hit_in_a_second_checkout_matches_an_uncached_generation() {
         .any(|path| path.starts_with("lean") && path.extension().is_some_and(|e| e == "lean")));
     assert!(generated.contains_key(Path::new("output/lakefile.lean")));
     assert_eq!(generated_tree(&first), generated);
+    assert_eq!(generated_tree(&asking), generated);
 
     std::fs::write(
         second.join("sources").join("math.move"),
