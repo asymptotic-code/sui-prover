@@ -9393,6 +9393,75 @@ fn string_index_of_is_modelled() {
     );
 }
 
+const RECEIVING_OBJECT_ID_SOURCE: &str = r#"module ticketid::m;
+
+use sui::transfer::Receiving;
+#[spec_only]
+use prover::prover::asserts;
+
+public struct Item has key { id: UID }
+
+public fun ticket_id<T: key>(ticket: &Receiving<T>): ID {
+    transfer::receiving_object_id(ticket)
+}
+
+public fun is_ticket_for(ticket: &Receiving<Item>, expected: ID): bool {
+    ticket_id(ticket) == expected
+}
+
+public fun check_ticket(ticket: &Receiving<Item>, expected: ID) {
+    assert!(transfer::receiving_object_id(ticket) == expected, 0);
+}
+
+#[spec(prove, target = ticketid::m::ticket_id)]
+fun ticket_id_spec<T: key>(ticket: &Receiving<T>): ID {
+    ticket_id(ticket)
+}
+
+#[spec(prove, target = ticketid::m::is_ticket_for)]
+fun is_ticket_for_spec(ticket: &Receiving<Item>, expected: ID): bool {
+    is_ticket_for(ticket, expected)
+}
+
+#[spec(prove, target = ticketid::m::check_ticket)]
+fun check_ticket_spec(ticket: &Receiving<Item>, expected: ID) {
+    asserts(transfer::receiving_object_id(ticket) == expected);
+    check_ticket(ticket, expected)
+}
+"#;
+
+const RECEIVING_OBJECT_ID_PROOFS: &str = r#"import ticketid.M
+
+variable (id expected : Object.ID) (version : BoundedNat (2^64))
+
+example : ticketid.M.is_ticket_for ⟨id, version⟩ id = true := by
+  simp [ticketid.M.is_ticket_for, ticketid.M.ticket_id, Transfer.receiving_object_id]
+
+example (h : id ≠ expected) : ticketid.M.is_ticket_for ⟨id, version⟩ expected = false := by
+  simp [ticketid.M.is_ticket_for, ticketid.M.ticket_id, Transfer.receiving_object_id, h]
+
+example : ticketid.M.check_ticket.aborts ⟨id, version⟩ id = .NoAbort := by
+  simp [ticketid.M.check_ticket.aborts, Transfer.receiving_object_id]
+
+example (h : id ≠ expected) :
+    ticketid.M.check_ticket.aborts ⟨id, version⟩ expected ≠ .NoAbort := by
+  simp [ticketid.M.check_ticket.aborts, Transfer.receiving_object_id, h]
+"#;
+
+/// Regression: `transfer::receiving_object_id` is in the native registry but
+/// had no Lean model, so a package calling it failed to generate. Its value is
+/// the ticket's own id, which is all these proofs use.
+#[test]
+fn receiving_object_id_is_modelled() {
+    generate_and_evaluate(
+        "ticketid",
+        "m",
+        RECEIVING_OBJECT_ID_SOURCE,
+        "ticketid.M",
+        RECEIVING_OBJECT_ID_PROOFS,
+    );
+}
+
 const TABLE_DF_WRITE_SOURCE: &str = r#"module tablewb::m;
 
 use sui::dynamic_field as df;

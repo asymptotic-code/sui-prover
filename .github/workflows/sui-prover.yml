@@ -221,7 +221,7 @@ jobs:
 
       - name: Build the generated Lean playground
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture playground_lake_builds more_plain_types lean_keyword_names generic_struct_map_key random_generate_bytes string_index_of
+        run: cargo test --locked -p sui-prover --test lean_translate -- --nocapture playground_lake_builds more_plain_types lean_keyword_names generic_struct_map_key random_generate_bytes string_index_of receiving_object_id
 
       - name: Exercise proof seeding and the proof audit
         if: ${{ !cancelled() }}
