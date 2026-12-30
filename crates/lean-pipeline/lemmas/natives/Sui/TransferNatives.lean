@@ -85,6 +85,12 @@ def make_receiver
     (world : World) : (Receiving tv0 × World) :=
   (⟨id, version⟩, world)
 
+-- `transfer::receiving_object_id<T: key>(receiving: &Receiving<T>): ID` and
+-- its `#[test_only]` twin `receiving_id`. Both Move bodies are exactly
+-- `receiving.id`: a field read, so no world and no abort.
+def receiving_object_id (tv0 : Type) (receiving : Receiving tv0) : Object.ID := receiving.id
+def receiving_id (tv0 : Type) (r : Receiving tv0) : Object.ID := r.id
+
 -- ---- Polymorphic `_impl` stubs (used by SuiSpecs and by Move-defined wrappers) ----
 
 def freeze_object_impl (tv0 : Type) [BEq tv0] [Inhabited tv0] (_obj : tv0) (world : World) : World := world

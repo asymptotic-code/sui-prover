@@ -1498,6 +1498,9 @@ pub fn native_effects(package: &str, module_name: &str, function_name: &str) -> 
         ("Sui", "transfer", "public_share_object") => Some(EFF_TDM_GLOBAL),
         ("Sui", "transfer", "freeze_object") => Some(EFF_TDM_GLOBAL),
         ("Sui", "transfer", "public_freeze_object") => Some(EFF_TDM_GLOBAL),
+        // Field reads of the `Receiving` ticket: pure and total.
+        ("Sui", "transfer", "receiving_id") => Some(EFF_TDN),
+        ("Sui", "transfer", "receiving_object_id") => Some(EFF_TDN),
         ("Sui", "event", "emit") => Some(EFF_TDM_GLOBAL),
         ("Sui", "test_utils", "create_one_time_witness") => Some(Effects::WORLD),
         ("Sui", "types", "is_one_time_witness") => Some(EFF_TDN),
@@ -2516,8 +2519,6 @@ mod tests {
             ),
             ("Sui", "transfer", "party_transfer", KNOWN_GAP),
             ("Sui", "transfer", "public_party_transfer", KNOWN_GAP),
-            ("Sui", "transfer", "receiving_id", KNOWN_GAP),
-            ("Sui", "transfer", "receiving_object_id", KNOWN_GAP),
             ("Sui", "tx_context", "create", KNOWN_GAP),
             ("Sui", "tx_context", "dummy_tx_hash_with_hint", KNOWN_GAP),
             ("Sui", "tx_context", "gas_budget", KNOWN_GAP),
@@ -4060,6 +4061,8 @@ end MoveString
         ("Sui", "transfer", "public_share_object"),
         ("Sui", "transfer", "freeze_object"),
         ("Sui", "transfer", "public_freeze_object"),
+        ("Sui", "transfer", "receiving_id"),
+        ("Sui", "transfer", "receiving_object_id"),
         ("Sui", "event", "emit"),
         ("Sui", "test_utils", "create_one_time_witness"),
         ("Sui", "types", "is_one_time_witness"),
@@ -4166,6 +4169,6 @@ end MoveString
         }
         // The exact count is whatever the table currently has --
         // pin it so we notice churn.
-        assert_eq!(covered, 327);
+        assert_eq!(covered, 329);
     }
 }
