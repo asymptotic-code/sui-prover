@@ -4905,6 +4905,161 @@ fn chosen_reference_writes_reach_the_chosen_place() {
     );
 }
 
+const REASSIGNED_REFERENCE_SOURCE: &str = r#"module ledger::m;
+
+public struct Slot has copy, drop, store { due: u64, paid: u64 }
+
+fun slot(n: u64): Slot { Slot { due: n, paid: 0 } }
+
+public fun in_one_branch(c: bool): vector<u64> {
+    let mut x = slot(1);
+    let mut y = slot(2);
+    let mut r = &mut x;
+    r.due = 7;
+    if (c) { r = &mut y };
+    r.paid = 8;
+    vector[x.due, x.paid, y.due, y.paid]
+}
+
+public fun borrowed_before(c: bool): vector<u64> {
+    let mut x = slot(1);
+    let mut y = slot(2);
+    let mut z = slot(3);
+    let mut r = &mut x;
+    r.paid = 1;
+    let p = &mut r.due;
+    if (c) { r = &mut y } else { r = &mut z };
+    *p = 7;
+    r.paid = 8;
+    vector[x.due, x.paid, y.due, y.paid, z.due, z.paid]
+}
+
+fun swap(x: &mut Slot, y: &mut Slot) {
+    let mut lo = x;
+    let mut hi = y;
+    if (lo.due > hi.due) { let t = lo; lo = hi; hi = t; };
+    lo.paid = 1;
+    hi.paid = 2;
+}
+
+public fun swapped(a: u64, b: u64): vector<u64> {
+    let mut x = slot(a);
+    let mut y = slot(b);
+    swap(&mut x, &mut y);
+    vector[x.due, x.paid, y.due, y.paid]
+}
+
+fun take(a: &mut Slot, b: &mut Slot, w: &mut Slot, n: &mut u64, c: bool, d: bool) {
+    let cur;
+    let mut best = w;
+    if (c) {
+        if (d) { cur = a; cur.due = 7; best = cur } else { cur = b; cur.due = 9; best = cur };
+        *n = 1;
+    };
+    best.paid = 8;
+}
+
+public fun taken_from_another(c: bool, d: bool): vector<u64> {
+    let mut a = slot(1);
+    let mut b = slot(2);
+    let mut w = slot(3);
+    let mut n = 0;
+    take(&mut a, &mut b, &mut w, &mut n, c, d);
+    vector[a.due, a.paid, b.due, b.paid, w.due, w.paid]
+}
+
+#[spec(prove, target = ledger::m::in_one_branch, ignore_abort)]
+fun in_one_branch_spec(c: bool): vector<u64> { in_one_branch(c) }
+
+#[spec(prove, target = ledger::m::borrowed_before, ignore_abort)]
+fun borrowed_before_spec(c: bool): vector<u64> { borrowed_before(c) }
+
+#[spec(prove, target = ledger::m::swapped, ignore_abort)]
+fun swapped_spec(a: u64, b: u64): vector<u64> { swapped(a, b) }
+
+#[spec(prove, target = ledger::m::taken_from_another, ignore_abort)]
+fun taken_from_another_spec(c: bool, d: bool): vector<u64> { taken_from_another(c, d) }
+"#;
+
+const REASSIGNED_REFERENCE_EVAL: &str = r#"import ledger.M
+
+open ledger.M
+
+-- What Move returns for each.
+#guard in_one_branch true = [7, 0, 2, 8]
+#guard in_one_branch false = [7, 8, 2, 0]
+#guard borrowed_before true = [7, 1, 2, 8, 3, 0]
+#guard borrowed_before false = [7, 1, 2, 0, 3, 8]
+#guard swapped 5 3 = [5, 2, 3, 1]
+#guard swapped 3 5 = [3, 1, 5, 2]
+#guard taken_from_another true true = [7, 8, 2, 0, 3, 0]
+#guard taken_from_another true false = [1, 0, 9, 8, 3, 0]
+#guard taken_from_another false true = [1, 0, 2, 0, 3, 8]
+"#;
+
+/// Regression: a reference assigned again in one branch. The write made
+/// through it before the branch was lost.
+#[test]
+fn chosen_reference_assigned_again_keeps_earlier_writes() {
+    generate_and_evaluate(
+        "ledger",
+        "m",
+        REASSIGNED_REFERENCE_SOURCE,
+        "ledger.M",
+        REASSIGNED_REFERENCE_EVAL,
+    );
+}
+
+const REASSIGNED_IN_LOOP_SOURCE: &str = r#"module ledger::m;
+
+public struct Slot has copy, drop, store { due: u64, paid: u64 }
+
+fun steps(x: &mut Slot, y: &mut Slot, n: u64) {
+    let mut r = x;
+    r.due = 7;
+    let mut i = 0;
+    while (i < n) {
+        r.paid = i;
+        if (i == 1) { r = y };
+        i = i + 1;
+    };
+    r.paid = 8;
+}
+
+public fun in_a_loop(n: u64): vector<u64> {
+    let mut x = Slot { due: 1, paid: 0 };
+    let mut y = Slot { due: 2, paid: 0 };
+    steps(&mut x, &mut y, n);
+    vector[x.due, x.paid, y.due, y.paid]
+}
+
+#[spec(prove, target = ledger::m::in_a_loop, ignore_abort)]
+fun in_a_loop_spec(n: u64): vector<u64> { in_a_loop(n) }
+"#;
+
+const REASSIGNED_IN_LOOP_EVAL: &str = r#"import ledger.M
+
+open ledger.M
+
+-- What Move returns for each.
+#guard in_a_loop 0 = [7, 8, 2, 0]
+#guard in_a_loop 1 = [7, 8, 2, 0]
+#guard in_a_loop 2 = [7, 1, 2, 8]
+#guard in_a_loop 3 = [7, 1, 2, 8]
+"#;
+
+/// Regression: the same in a loop, where the reference has another source in the next step.
+#[test]
+fn chosen_reference_assigned_again_in_a_loop() {
+    generate_and_evaluate(
+        "ledger",
+        "m",
+        REASSIGNED_IN_LOOP_SOURCE,
+        "ledger.M",
+        REASSIGNED_IN_LOOP_EVAL,
+    );
+}
+
 const ENTRY_AFTER_UNIT_CALL_SOURCE: &str = r#"module ledger::m;
 
 use sui::object_table::ObjectTable;
