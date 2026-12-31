@@ -7219,41 +7219,41 @@ use sui::dynamic_field as df;
 
 public struct Depot has key { id: UID, visits: u64 }
 
-fun stamp(depot: &Depot): Option<u64> {
-    if (df::exists_(&depot.id, 0u64)) option::some(*df::borrow<u64, u64>(&depot.id, 0u64))
+fun stamp(store: &Depot): Option<u64> {
+    if (df::exists_(&store.id, 0u64)) option::some(*df::borrow<u64, u64>(&store.id, 0u64))
     else option::none()
 }
 
 #[ext(pure)]
-fun has_lot(depot: &Depot, key: u64): bool {
-    df::exists_with_type<u64, u64>(&depot.id, key)
+fun has_lot(store: &Depot, key: u64): bool {
+    df::exists_with_type<u64, u64>(&store.id, key)
 }
 
 #[ext(pure)]
-fun lot(depot: &Depot, key: u64): &u64 { df::borrow<u64, u64>(&depot.id, key) }
+fun lot(store: &Depot, key: u64): &u64 { df::borrow<u64, u64>(&store.id, key) }
 
-public fun visit(depot: &mut Depot, key: u64) { depot.visits = key }
+public fun visit(store: &mut Depot, key: u64) { store.visits = key }
 
 /// The branch drops what it reads.
-public fun stamp_after_branch(depot: &Depot, key: u64, look: bool): Option<u64> {
-    if (look) { lot(depot, key); };
-    stamp(depot)
+public fun stamp_after_branch(store: &Depot, key: u64, look: bool): Option<u64> {
+    if (look) { lot(store, key); };
+    stamp(store)
 }
 
 #[ext(backend = b"boogie")]
 #[spec(prove, target = depot::m::visit)]
-fun visit_spec(depot: &mut Depot, key: u64) {
-    let old_stamp = stamp(depot);
-    let present = has_lot(depot, key);
-    let old_lot = if (present) { *lot(depot, key) } else { 0 };
-    visit(depot, key);
-    if (present) { ensures(*lot(depot, key) == old_lot); };
-    ensures(stamp(depot) == old_stamp);
+fun visit_spec(store: &mut Depot, key: u64) {
+    let old_stamp = stamp(store);
+    let present = has_lot(store, key);
+    let old_lot = if (present) { *lot(store, key) } else { 0 };
+    visit(store, key);
+    if (present) { ensures(*lot(store, key) == old_lot); };
+    ensures(stamp(store) == old_stamp);
 }
 
 #[spec(prove, target = depot::m::stamp_after_branch, ignore_abort)]
-fun stamp_after_branch_spec(depot: &Depot, key: u64, look: bool): Option<u64> {
-    stamp_after_branch(depot, key, look)
+fun stamp_after_branch_spec(store: &Depot, key: u64, look: bool): Option<u64> {
+    stamp_after_branch(store, key, look)
 }
 "#;
 
