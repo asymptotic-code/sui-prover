@@ -82,18 +82,39 @@ def get_with_original_ids {U : Type} [Universe U] [Repr U] (T : Type) [BEq T] [I
 def with_original_ids {U : Type} [Universe U] [Repr U] (T : Type) [BEq T] [Inhabited T] [HasCode U T] : TypeName :=
   fromCode (U := U) T
 
-@[reducible] def is_primitive (_t : TypeName) : Bool :=
-  false
+/-- Move's own definition: the name is one of the primitive keywords, or starts
+with `vector`. -/
+def is_primitive (t : TypeName) : Bool :=
+  let bytes := t.name.bytes.map (·.val)
+  ([ [98, 111, 111, 108],               -- "bool"
+     [117, 56],                         -- "u8"
+     [117, 49, 54],                     -- "u16"
+     [117, 51, 50],                     -- "u32"
+     [117, 54, 52],                     -- "u64"
+     [117, 49, 50, 56],                 -- "u128"
+     [117, 50, 53, 54],                 -- "u256"
+     [97, 100, 100, 114, 101, 115, 115] -- "address"
+   ] : List (List Nat)).contains bytes ||
+    ([118, 101, 99, 116, 111, 114] : List Nat).isPrefixOf bytes -- "vector"
 
 def is_primitive.aborts (_t : TypeName) : Bool :=
   False
 
--- Stub: real address depends on runtime type info. Returns a default address.
-def defining_id (_tv0 : Type) [BEq _tv0] [Inhabited _tv0] : Address :=
-  default
+/-- The address `defining_id<T>()` returns. Uninterpreted: a proof learns that
+one type has one address, and nothing about which address it is or whether two
+types share it.
 
-def original_id (_tv0 : Type) [BEq _tv0] [Inhabited _tv0] : Address :=
-  default
+`noncomputable` keeps `native_decide` from reading the `Inhabited` witness. -/
+noncomputable opaque definingAddress (T : Type) : Address
+
+/-- The address `original_id<T>()` returns, uninterpreted in the same way. -/
+noncomputable opaque originalAddress (T : Type) : Address
+
+@[reducible] noncomputable def defining_id (T : Type) [BEq T] [Inhabited T] : Address :=
+  definingAddress T
+
+@[reducible] noncomputable def original_id (T : Type) [BEq T] [Inhabited T] : Address :=
+  originalAddress T
 
 -- `type_name::address_string` / `::module_string` extract substrings of
 -- the FQN `TypeName.name` (`<64hex-addr>::<module>::<Type...>`). The
