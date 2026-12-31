@@ -165,3 +165,52 @@ fn fixpoint_converges_quickly_on_synthetic_chain() {
 fn var(s: &str) -> Expr {
     super::fixtures::var(s)
 }
+
+/// `let world_2 = if flag { let (_, world_1) = lot(world); world_1 } else { world };
+/// stamp(world_2)`, where `lot` is `#[ext(pure)]`: the merge is pure and used
+/// once, and the call after it still takes its World as a variable.
+#[test]
+fn the_world_a_branch_merges_stays_a_variable_in_the_next_call() {
+    let mut program = empty_program();
+    let world_id = crate::stage_04_effects::ensure_world_struct(&mut program);
+    let world_ty = crate::stage_04_effects::world_type(world_id);
+    let returns = Type::Tuple(vec![Type::UInt(64), world_ty.clone()]);
+
+    let mut lot = stub_callee("lot", crate::ir::Effects::PURE, returns.clone());
+    lot.signature.params = vec![param("world", world_ty.clone())];
+    lot.body = block_value(vec![], tuple(vec![u64_const(7), var("world")]));
+    lot.explicit_pure = true;
+    let mut stamp = stub_callee("stamp", crate::ir::Effects::CONSERVATIVE, returns.clone());
+    stamp.signature.params = vec![param("world", world_ty.clone())];
+    stamp.body = block_value(vec![], tuple(vec![u64_const(9), var("world")]));
+    let mut caller = stub_callee("caller", crate::ir::Effects::CONSERVATIVE, returns);
+    caller.signature.params = vec![param("flag", Type::Bool), param("world", world_ty)];
+    caller.body = block_value(
+        vec![
+            let_stmt(
+                "world_2",
+                if_expr(
+                    var("flag"),
+                    block_value(
+                        vec![Stmt::Let {
+                            pattern: vec![None, Some(vid("world_1"))],
+                            value: call(1, vec![var("world")]),
+                        }],
+                        var("world_1"),
+                    ),
+                    block_value(vec![], var("world")),
+                ),
+            ),
+            let_tuple(&["x", "world_3"], call(2, vec![var("world_2")])),
+        ],
+        tuple(vec![var("x"), var("world_3")]),
+    );
+    program.functions.insert(1, lot);
+    program.functions.insert(2, stamp);
+    program.functions.insert(3, caller);
+
+    crate::stage_04_effects::postcondition::check(&program, world_id).expect("valid input");
+    run(&mut program).expect("stage 6 run");
+    crate::stage_04_effects::postcondition::check(&program, world_id)
+        .expect("stage 6 keeps the World threading");
+}

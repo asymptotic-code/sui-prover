@@ -4,7 +4,7 @@
 //!
 //! - No trivial-copy Let `Stmt::Let { pattern: [Some(v)], value: Var(_) | Const(_) }`.
 //! - No single-use pure-and-total Let `Stmt::Let { pattern: [Some(v)], value: <pure-total> }`
-//!   where `use_count(v) == 1`.
+//!   where `use_count(v) == 1` and `v` is not the World argument of a call.
 //! - No identity Let `Stmt::Let { pattern: [Some(v)], value: Var(v) }`.
 //! - No fully-wildcard Let `Stmt::Let { pattern: [None, None, ...], value: _ }`.
 //! - No `Stmt::Eval(<pure-and-total>)`.
@@ -12,13 +12,16 @@
 //! Each violation maps to a specific `PostconditionError` variant so
 //! tests can `assert_matches!` on the precise reason.
 
+use std::collections::BTreeSet;
+
 use crate::ir::{
     validate::{validate_program, ValidationError},
     visit::{walk_block_default, walk_expr_default, walk_stmt_default, Visitor},
-    Block, Expr, FunId, Program, Stmt,
+    Block, Expr, FunId, Program, Stmt, VarId,
 };
 
 use super::effects_predicate::is_pure_total;
+use super::single_use::{inline_candidate, world_args};
 use super::use_count::count_uses;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,9 +61,11 @@ pub fn check(program: &Program) -> Result<(), PostconditionError> {
     validate_program(program)?;
     for (&fid, func) in &program.functions {
         let counts = count_uses(&func.body);
+        let world_args = world_args(&func.body, program);
         let mut w = ChecksWalker {
             program,
             counts: &counts,
+            world_args: &world_args,
             found: None,
             function: fid,
         };
@@ -75,6 +80,7 @@ pub fn check(program: &Program) -> Result<(), PostconditionError> {
 struct ChecksWalker<'a> {
     program: &'a Program,
     counts: &'a super::use_count::UseCount,
+    world_args: &'a BTreeSet<VarId>,
     found: Option<PostconditionError>,
     function: FunId,
 }
@@ -128,31 +134,13 @@ impl<'a> ChecksWalker<'a> {
                         }
                     }
                 }
-                // Single-use pure-total Let.
-                //
-                // Mirror `single_use::inline_candidate`'s gating: the
-                // inliner deliberately skips a Let whose binder `v`
-                // is referenced via `Expr::BorrowLoc(v)` or
-                // `Expr::WriteBack { child: v, .. }` -- those VarId
-                // slots are not substitutable by an `Expr`, so the
-                // Let must survive to keep `v` bound. The
-                // postcondition has to skip them too, or it
-                // false-positives on well-formed pattern-4b shapes
-                // like
-                //   let v = Pack { ... };
-                //   let _ = WriteBack { ..., child: v };
-                if pattern.len() == 1 {
-                    if let Some(v) = &pattern[0] {
-                        if self.counts.get(v) == 1
-                            && !self.counts.has_borrow_use(v)
-                            && is_pure_total(value, self.program)
-                            && !matches!(value, Expr::Var(_) | Expr::Const(_))
-                        {
-                            self.fail(PostconditionError::SingleUsePureTotalLet {
-                                function: self.function,
-                            });
-                        }
-                    }
+                // Single-use pure-total Let: whatever sub-pass 2b would still
+                // inline. It leaves the Lets whose binder has to stay a
+                // variable (a borrow position, a call's World argument).
+                if inline_candidate(s, self.counts, self.world_args, self.program).is_some() {
+                    self.fail(PostconditionError::SingleUsePureTotalLet {
+                        function: self.function,
+                    });
                 }
                 // Note: fully-wildcard Lets (every pattern position
                 // is `None`) are rejected by the base IR validator
