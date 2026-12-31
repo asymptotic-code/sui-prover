@@ -247,6 +247,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --locked -p sui-prover --test lean_translate chosen_reference -- --nocapture
 
+      - name: Check what a proof can learn about a type's package and name
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p sui-prover --test lean_translate type_ids -- --nocapture
+
   internal-tests-stackless-bytecode:
     needs: build-prover
     runs-on: macos-latest

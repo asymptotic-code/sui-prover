@@ -3771,6 +3771,158 @@ fn deny_list_reads_lake_build() {
     );
 }
 
+const TYPE_IDS_SOURCE: &str = r#"module typeids::m;
+
+use std::type_name;
+#[spec_only]
+use prover::prover::asserts;
+
+public struct Badge has drop {}
+public struct Pair<phantom X, phantom Y> has drop {}
+
+public fun check_same_package<A, B>(x: u64): u64 {
+    assert!(type_name::original_id<A>() == type_name::original_id<B>(), 0);
+    x
+}
+
+public fun check_same_definer<A, B>(x: u64): u64 {
+    assert!(type_name::defining_id<A>() == type_name::defining_id<B>(), 0);
+    x
+}
+
+public fun check_not_primitive<T>(x: u64): u64 {
+    assert!(!type_name::with_defining_ids<T>().is_primitive(), 1);
+    x
+}
+
+public fun names_a_primitive<T>(): bool {
+    type_name::with_defining_ids<T>().is_primitive()
+}
+
+public fun answers(): vector<bool> {
+    vector[
+        names_a_primitive<bool>(),
+        names_a_primitive<u64>(),
+        names_a_primitive<u256>(),
+        names_a_primitive<address>(),
+        names_a_primitive<vector<u8>>(),
+        names_a_primitive<vector<Badge>>(),
+        names_a_primitive<Badge>(),
+        names_a_primitive<Pair<u64, Badge>>(),
+    ]
+}
+
+#[spec(prove, target = typeids::m::check_same_package)]
+fun check_same_package_spec<A, B>(x: u64): u64 {
+    asserts(type_name::original_id<A>() == type_name::original_id<B>());
+    check_same_package<A, B>(x)
+}
+
+#[spec(prove, target = typeids::m::check_same_definer)]
+fun check_same_definer_spec<A, B>(x: u64): u64 {
+    asserts(type_name::defining_id<A>() == type_name::defining_id<B>());
+    check_same_definer<A, B>(x)
+}
+
+#[spec(prove, target = typeids::m::check_not_primitive)]
+fun check_not_primitive_spec<T>(x: u64): u64 {
+    asserts(!type_name::with_defining_ids<T>().is_primitive());
+    check_not_primitive<T>(x)
+}
+
+#[spec(prove, target = typeids::m::answers)]
+fun answers_spec(): vector<bool> { answers() }
+"#;
+
+const TYPE_IDS_PROOFS: &str = r#"import typeids.M
+
+open typeids.M
+
+abbrev N := BoundedNat (2^64)
+
+-- The first line fails on a claim that does not elaborate.
+macro "no_tactic_proves " claim:term : tactic => `(tactic| (
+  have : Prop := $claim
+  fail_if_success (have : $claim := by rfl)
+  fail_if_success (have : $claim := by decide)
+  fail_if_success (have : $claim := by simp)
+  fail_if_success (have : $claim := by native_decide)))
+
+-- Neither that two types share a package, nor which package it is.
+example : True := by
+  no_tactic_proves (Type_name.original_id Badge = Type_name.original_id N)
+  no_tactic_proves (Type_name.original_id Badge = default)
+  no_tactic_proves (Type_name.defining_id Badge = Type_name.defining_id N)
+  no_tactic_proves (Type_name.defining_id Badge = default)
+  trivial
+
+-- One type has one address, whichever instances a call site found.
+example (A : Type) (i j : BEq A) (k : Inhabited A) :
+    @Type_name.original_id A i k = @Type_name.original_id A j k := rfl
+example (A : Type) (i j : BEq A) (k : Inhabited A) :
+    @Type_name.defining_id A i k = @Type_name.defining_id A j k := rfl
+
+section
+variable (A B : Type) [DecidableEq A] [Inhabited A] [HasCode TyCode A]
+  [DecidableEq B] [Inhabited B] [HasCode TyCode B] (x : N)
+
+-- A guard on the two addresses passes exactly when they are equal.
+example (h : Type_name.original_id A = Type_name.original_id B) :
+    check_same_package.aborts A B x = .NoAbort := by
+  fail_if_success rfl
+  fail_if_success (simp [check_same_package.aborts]; done)
+  simp [check_same_package.aborts, h]
+example (h : Type_name.original_id A ≠ Type_name.original_id B) :
+    check_same_package.aborts A B x ≠ .NoAbort := by
+  simp [check_same_package.aborts, h]
+example (h : Type_name.defining_id A = Type_name.defining_id B) :
+    check_same_definer.aborts A B x = .NoAbort := by
+  fail_if_success rfl
+  fail_if_success (simp [check_same_definer.aborts]; done)
+  simp [check_same_definer.aborts, h]
+example (h : Type_name.defining_id A ≠ Type_name.defining_id B) :
+    check_same_definer.aborts A B x ≠ .NoAbort := by
+  simp [check_same_definer.aborts, h]
+end
+
+-- A type parameter may stand for a primitive.
+example (A : Type) [DecidableEq A] [Inhabited A] [HasCode TyCode A] : True := by
+  no_tactic_proves (names_a_primitive A = false)
+  trivial
+
+private def named (l : List Nat) : Type_name.TypeName :=
+  { name := { bytes := l.map fun n => ⟨n % 2^8, Nat.mod_lt _ (by decide)⟩ } }
+
+-- "u8", "vector<u8>", "vecto", "0a::m::T"
+example : Type_name.is_primitive (named [117, 56]) = true := by decide
+example : Type_name.is_primitive
+    (named [118, 101, 99, 116, 111, 114, 60, 117, 56, 62]) = true := by decide
+example : Type_name.is_primitive (named [118, 101, 99, 116, 111]) = false := by decide
+example : Type_name.is_primitive
+    (named [48, 97, 58, 58, 109, 58, 58, 84]) = false := by decide
+
+-- The names the universe gives, in the order of `answers`.
+#guard answers = [true, true, true, true, true, true, false, false]
+#guard check_not_primitive.aborts N 0 matches .Aborted _
+#guard check_not_primitive.aborts Badge 0 matches .NoAbort
+"#;
+
+/// `type_name::original_id` and `defining_id` were the constant `default` and
+/// `is_primitive` the constant `false`. A guard on any of them passed by
+/// definition, so its spec proved with the guard deleted, and two arbitrary
+/// types provably came from one package. The addresses are uninterpreted now,
+/// one per type, and `is_primitive` reads the name.
+#[test]
+fn type_ids_are_uninterpreted_and_primitive_names_are_read() {
+    generate_and_evaluate(
+        "typeids",
+        "m",
+        TYPE_IDS_SOURCE,
+        "typeids.M",
+        TYPE_IDS_PROOFS,
+    );
+}
+
 /// 250 plain types and 150 generic ones. With the plain types first in
 /// `TyCode`, every generic one is past Lean's last tag for a constructor that
 /// carries fields; and one definition over 400 types needs more than Lean's
