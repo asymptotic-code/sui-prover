@@ -48,7 +48,7 @@ pub fn tuple_simplify_once(body: &mut Block, program: &Program) -> bool {
 /// Look up the synthetic World struct id, if stage 4 registered one.
 /// `None` for hand-built programs (unit tests) or programs that never
 /// went through stage 4.
-fn find_world_struct_id(program: &Program) -> Option<StructId> {
+pub(super) fn find_world_struct_id(program: &Program) -> Option<StructId> {
     program.struct_id_by_qualified_name(crate::stage_04_effects::WORLD_QUALIFIED_NAME)
 }
 

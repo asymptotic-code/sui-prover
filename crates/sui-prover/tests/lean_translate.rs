@@ -7211,6 +7211,82 @@ fn labeled_block_hands_on_the_world_its_reads_left() {
     generate_and_evaluate("rates", "m", RATES_SOURCE, "rates.M", RATES_EVAL);
 }
 
+const READ_AFTER_BRANCH_SOURCE: &str = r#"module depot::m;
+
+#[spec_only]
+use prover::prover::ensures;
+use sui::dynamic_field as df;
+
+public struct Depot has key { id: UID, visits: u64 }
+
+fun stamp(depot: &Depot): Option<u64> {
+    if (df::exists_(&depot.id, 0u64)) option::some(*df::borrow<u64, u64>(&depot.id, 0u64))
+    else option::none()
+}
+
+#[ext(pure)]
+fun has_lot(depot: &Depot, key: u64): bool {
+    df::exists_with_type<u64, u64>(&depot.id, key)
+}
+
+#[ext(pure)]
+fun lot(depot: &Depot, key: u64): &u64 { df::borrow<u64, u64>(&depot.id, key) }
+
+public fun visit(depot: &mut Depot, key: u64) { depot.visits = key }
+
+/// The branch drops what it reads.
+public fun stamp_after_branch(depot: &Depot, key: u64, look: bool): Option<u64> {
+    if (look) { lot(depot, key); };
+    stamp(depot)
+}
+
+#[ext(backend = b"boogie")]
+#[spec(prove, target = depot::m::visit)]
+fun visit_spec(depot: &mut Depot, key: u64) {
+    let old_stamp = stamp(depot);
+    let present = has_lot(depot, key);
+    let old_lot = if (present) { *lot(depot, key) } else { 0 };
+    visit(depot, key);
+    if (present) { ensures(*lot(depot, key) == old_lot); };
+    ensures(stamp(depot) == old_stamp);
+}
+
+#[spec(prove, target = depot::m::stamp_after_branch, ignore_abort)]
+fun stamp_after_branch_spec(depot: &Depot, key: u64, look: bool): Option<u64> {
+    stamp_after_branch(depot, key, look)
+}
+"#;
+
+const READ_AFTER_BRANCH_EVAL: &str = r#"import depot.M
+
+open depot.M
+
+abbrev N := BoundedNat (2^64)
+abbrev d : Depot := { id := default, visits := 0 }
+/-- The stamp is 7, and key 1 holds a lot of 10. -/
+abbrev world : World :=
+  Dynamic_field.add N N default 0 7 (Dynamic_field.add N N default 1 10 default)
+
+-- With the branch taken and not taken.
+example : (stamp_after_branch d 1 true world).1 = MoveOption.some N 7 := by rfl
+example : (stamp_after_branch d 1 false world).1 = MoveOption.some N 7 := by rfl
+"#;
+
+/// Regression: a branch that only reads World through `#[ext(pure)]` helpers,
+/// then another World read. The merge of the two arms' Worlds was folded into
+/// the World argument of that read, and the World check stopped the generation
+/// of the whole package with `LingeringUnthreadedCall`.
+#[test]
+fn world_read_after_a_branch_keeps_its_world() {
+    generate_and_evaluate(
+        "depot",
+        "m",
+        READ_AFTER_BRANCH_SOURCE,
+        "depot.M",
+        READ_AFTER_BRANCH_EVAL,
+    );
+}
+
 const BLOCK_EXITS_SOURCE: &str = r#"module exits::m;
 
 /// A hit leaves before `other` is written, after `seen`, which nothing after
